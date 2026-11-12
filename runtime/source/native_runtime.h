@@ -1,0 +1,58 @@
+#ifndef BREAD_NATIVE_RUNTIME_H
+#define BREAD_NATIVE_RUNTIME_H
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct BrtRuntime BrtRuntime;
+typedef struct { uint32_t id; const char *label; } BrtRow;
+typedef struct { uint64_t generation; int focused; int root_current;
+    unsigned native_depth, focus_transition; uint64_t focus_epoch; } BrtState;
+enum BrtSurfaceFlags { BRT_CAN_BACK=1, BRT_DISMISS_ANY=2, BRT_RAW_TERMINAL=4, BRT_EDITING=8 };
+typedef struct { unsigned flags; } BrtSurfaceOptions;
+enum BrtInputKind { BRT_INPUT_COMMAND=1, BRT_INPUT_TEXT=2, BRT_INPUT_RAW=3, BRT_INPUT_STATE=4,
+    BRT_INPUT_ROUTE=5 };
+enum BrtCommand { BRT_COMMAND_NONE=0, BRT_COMMAND_PREVIOUS, BRT_COMMAND_NEXT,
+    BRT_COMMAND_FIRST, BRT_COMMAND_LAST, BRT_COMMAND_SELECT, BRT_COMMAND_BACK,
+    BRT_COMMAND_PAN_LEFT, BRT_COMMAND_PAN_RIGHT, BRT_COMMAND_DISMISS,
+    BRT_COMMAND_BACKSPACE, BRT_COMMAND_DELETE, BRT_COMMAND_TAB };
+typedef struct { enum BrtInputKind kind; enum BrtCommand command;
+    unsigned char type, state, aux, source; uint32_t value; uint64_t generation,focus_epoch; } BrtInput;
+/* ROUTE value is a zero-based physical cell index. The surface consumer checks
+ * its current width and occupied cells. RAW retains normalized terminal metadata;
+ * duplicate type0 reports and non-ordinary releases never reach a C surface. */
+/* Pure file inspection. It neither loads vendor code nor connects to D-Bus. */
+const char *brt_probe(const char *library_directory);
+/* Construction has native configuration/service side effects; never implicit. */
+BrtRuntime *brt_open(const char *library_directory, const char *name, int activity);
+int brt_claim_name(BrtRuntime *, const char *service_name);
+/* Call public methods on the opening thread. Native keys run on a vendor worker;
+ * focus callbacks run on the bus dispatcher. Snapshot locks never cover vendor
+ * calls. Live widget updates are disabled after start (return 1) until a safe
+ * native worker mutation boundary is established; 0 means applied before start. */
+int brt_set_rows(BrtRuntime *, const BrtRow *, size_t);
+int brt_set_label(BrtRuntime *, size_t, const char *);
+int brt_state(BrtRuntime *, BrtState *);
+/* Native toolkit cache revision, including language/profile/table changes. */
+int brt_translation_revision(BrtRuntime *, uint32_t *);
+int brt_start(BrtRuntime *); /* The explicit Baker registration boundary. */
+/* Generic semantic surface mode; native framework continues to manage globals and
+ * native dialogs. No model callbacks run on vendor threads. Pending inputs are
+ * invalidated by a surface change or focus loss; generation is assigned on poll. */
+int brt_set_surface(BrtRuntime *, const BrtSurfaceOptions *);
+int brt_poll_input(BrtRuntime *, int milliseconds, BrtInput *);
+/* 1 applied, 0 deferred/stale, -1 invalid/error. No native RPC holds a state lock. */
+int brt_surface_write(BrtRuntime *, uint64_t lease, const uint8_t *cells, size_t width);
+int brt_speak(BrtRuntime *, uint64_t lease, const char *text);
+int brt_home(BrtRuntime *);
+int brt_poll(BrtRuntime *, int milliseconds, uint32_t *activated_row);
+void brt_close(BrtRuntime *);
+/* 0 destroyed, 1 close deferred until in-flight native callbacks unwind, -1 error.
+ * A deferred runtime may still pump native focus ACKs; app events are suppressed. */
+int brt_try_close(BrtRuntime *);
+const char *brt_error(void);
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -1,0 +1,69 @@
+#pragma once
+#include <cstddef>
+/* One inspected whole-file profile inventory for runtime and native key ABI.
+ * NLS: app 0x4f0, UI +0x118, Baker +0x4a0.
+ * Braille Reader 2.6: app 0x570, UI +0x118, Baker +0x51c.
+ * PlatformBaseApp deleting destructors pass these exact sizes to sized delete:
+ * NLS libBreadCommon 0xe8d4 -> 0xe8e2 (0x4f0), Braille Reader 2.6 0x39d48 -> 0x39d56 (0x570).
+ * NLS constructor 0x11574 calls registerApplication at 0x1173e and initConfigs
+ * at 0x11744; its name-existence wait uses 0x7530 (30,000 ms).
+ * These are static ABI findings. */
+namespace bread_native {
+inline constexpr const char *files[] = {"libBaseApp.so", "libBreadCommon.so", "libhwcommon.so", "libsdbus-c++.so.1.2.0"};
+inline constexpr const char *input_file = "libInputHandler.so";
+/* hwlabel/container_bytes/prompt_bytes/action_words/activate_slot carry the
+ * per-firmware toolkit ABI that the runtime hand-constructs. 3.0.1/2.6 share the
+ * classic Label ABI (240/112/28, activate slot 26); 3.1 uses the HWLabel value
+ * ABI with larger objects (248/120) and a 29-word BasicAction vtable whose pure
+ * virtual (activate) slot is word 27. Key/focus handling (install_guards) is
+ * identical across all three: observer offsets app+176/+184, Container onFocus
+ * slot 30 / onKey slot 33, confirmed on 3.1. */
+struct Profile { const char *name; size_t app_bytes; const char *hash[4]; const char *input; size_t ui,baker;
+    bool hwlabel; size_t container_bytes, prompt_bytes; int action_words, activate_slot; };
+inline constexpr Profile profiles[] = {
+    {"nls", 0x4f0, {
+        "f1737d8912db4367c478fbb0eda4045f41b524323eade9c18f21dc1f83853bc0",
+        "8e869be5a5d36c7e895a8422a7955fcc8a693c9efaf163c1e5cd1eb406175a95",
+        "857d8bd56524b69944961d2e1722bc288fd7caf56a3c0b7c7986150dce570a1f",
+        "1ea40b8d02e55d797a7f735971f1a91141df467561a1f2c6413af7fe1ebe20e3"},
+     "d5ac1637b189efc1f9e1e7bf2d370ff13b764e61804c75bee9ddfbbc4163b28f",0x118,0x4a0, false,240,112,28,26},
+    {"braille-reader-2.6", 0x570, {
+        "6a4549e1891f451394d54c4c10383b311b6e253d77d7074f49e3443510b07f87",
+        "75ded9ad4a3ff43d9635487ace5c7590d0c9d88a590c8cde45d60ddc4bc5175a",
+        "ed2af3491191ae88fe818d0387c5c8f8a8072b7a66d751e971e889b8c83f20f7",
+        "bb6c8f0599feec8ed07f1618d723febf5de8a087a551db423f94abb37f3f10ad"},
+     "d39b8fb5091de92bc99b72bca3882c7598d372bdc7c859737a5bf50a297ee971",0x118,0x51c, false,240,112,28,26},
+    {"nls-menuext", 0x4f0, {
+        "e4ed258f7be7d2753ed50a99827f7042c1f5e8bbcc1566c24a7c153c9fdd7a8e",
+        "8e869be5a5d36c7e895a8422a7955fcc8a693c9efaf163c1e5cd1eb406175a95",
+        "857d8bd56524b69944961d2e1722bc288fd7caf56a3c0b7c7986150dce570a1f",
+        "1ea40b8d02e55d797a7f735971f1a91141df467561a1f2c6413af7fe1ebe20e3"},
+     "d5ac1637b189efc1f9e1e7bf2d370ff13b764e61804c75bee9ddfbbc4163b28f",0x118,0x4a0, false,240,112,28,26},
+    {"braille-reader-2.6-menuext", 0x570, {
+        "f745bbb0760ea39a58e0e33a187be1b7a6a25189d4a402500f3a7834fe30c517",
+        "75ded9ad4a3ff43d9635487ace5c7590d0c9d88a590c8cde45d60ddc4bc5175a",
+        "ed2af3491191ae88fe818d0387c5c8f8a8072b7a66d751e971e889b8c83f20f7",
+        "bb6c8f0599feec8ed07f1618d723febf5de8a087a551db423f94abb37f3f10ad"},
+     "d39b8fb5091de92bc99b72bca3882c7598d372bdc7c859737a5bf50a297ee971",0x118,0x51c, false,240,112,28,26},
+    /* NLS_eReader 3.1.0_build4432. libBaseApp.so is the first fingerprint file,
+     * so two entries: stock, and the bread-menuext-patched copy that the menuext
+     * boot hook bind-mounts over /usr/lib/libBaseApp.so (sha 2bf9889b). The other
+     * four libraries, and the ABI sizes, are identical between them. app_bytes
+     * 0x588 is the size PlatformBaseApp's deleting destructor passes to sized
+     * delete (libBreadCommon 0x42e88 -> 0x42e96). ui 0x118 and baker 0x538 are the
+     * two KeyMapManager members, read from initConfigs' setLocale sites (this+0x118,
+     * this+0x538) and confirmed against handleKeyCombination (this+0x118). */
+    {"nls-3.1", 0x588, {
+        "fd34a7ccc11acac71ecfca48266ca39b1f6a008c7a9c575bd12986c743740e22",
+        "e2d9e62c3291287fde1560806297fce6415d62dbaedcf2365ad2702478ba5408",
+        "367863df1b7c3a241006cbca92e0c2748d766a701891d1d7eb9c23ff2d176efb",
+        "bb6c8f0599feec8ed07f1618d723febf5de8a087a551db423f94abb37f3f10ad"},
+     "a03cfea68969b2db1b1dfb8ffc5abc7652cf6bf759fc903aa912719d591a22b3",0x118,0x538, true,248,120,29,27},
+    {"nls-3.1-menuext", 0x588, {
+        "2bf9889b13c798bdab92a2107a6789d7383eb990a83580820e8d8e7c93b14b2e",
+        "e2d9e62c3291287fde1560806297fce6415d62dbaedcf2365ad2702478ba5408",
+        "367863df1b7c3a241006cbca92e0c2748d766a701891d1d7eb9c23ff2d176efb",
+        "bb6c8f0599feec8ed07f1618d723febf5de8a087a551db423f94abb37f3f10ad"},
+     "a03cfea68969b2db1b1dfb8ffc5abc7652cf6bf759fc903aa912719d591a22b3",0x118,0x538, true,248,120,29,27}
+};
+}

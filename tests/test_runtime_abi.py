@@ -1,0 +1,74 @@
+"""Deployment metadata and version providers are part of the shared ABI contract."""
+import struct
+import unittest
+from test_shared_runtime import ROOT, load
+
+
+def valid_library():
+    return {'elf_type': 'ET_DYN', 'interpreter': None, 'soname': 'libbread-app.so',
+            'runpath': '/opt/lib/bread-app-runtime', 'rpath': None,
+            'needed': ['ld-linux-armhf.so.3', 'libc.so.6', 'libdl.so.2', 'libgcc_s.so.1', 'libpthread.so.0', 'libstdc++.so.6'],
+            'versions': ['GLIBC_2.4', 'GLIBCXX_3.4.21', 'CXXABI_1.3.8', 'GCC_3.5'],
+            'version_needs': {'libc.so.6': ['GLIBC_2.4'], 'libstdc++.so.6': ['GLIBCXX_3.4.21', 'CXXABI_1.3.8'],
+                              'libgcc_s.so.1': ['GCC_3.5']}}
+
+
+class RuntimeAbi(unittest.TestCase):
+    def test_rejects_non_executable_non_shared_elf_types(self):
+        from test_payload_provenance import DynamicAbiEvidence
+        for elf_type in (0, 1, 4, 0xffff):
+            data = bytearray(DynamicAbiEvidence.binary())
+            struct.pack_into('<H', data, 16, elf_type)
+            with self.subTest(elf_type=elf_type), self.assertRaisesRegex(ValueError, 'ELF type'):
+                self.abi.inspect_abi(bytes(data))
+    def setUp(self):
+        self.abi = load('strict_runtime_abi', ROOT / 'build/check-target-abi.py')
+
+    def test_library_type_soname_runpath_and_provider_are_enforced(self):
+        self.abi.validate_abi(valid_library(), policy='library')
+        for field, wrong in (('elf_type', 'ET_EXEC'), ('soname', 'other.so'),
+                             ('runpath', '/opt/lib/bread-app-runtime:/tmp'),
+                             ('rpath', '/opt/lib/bread-app-runtime')):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.abi.validate_abi(dict(valid_library(), **{field: wrong}), policy='library')
+        wrong = valid_library()
+        wrong['version_needs']['libc.so.6'].append('GLIBCXX_3.4.21')
+        with self.assertRaisesRegex(ValueError, 'provider'):
+            self.abi.validate_abi(wrong, policy='library')
+        wrong = valid_library()
+        wrong['version_needs']['unknown.so'] = ['GLIBC_2.4']
+        with self.assertRaises(ValueError):
+            self.abi.validate_abi(wrong, policy='library')
+
+    def test_consumer_requires_exec_type_and_deployment_path(self):
+        consumer = {'elf_type': 'ET_EXEC', 'interpreter': '/lib/ld-linux-armhf.so.3',
+                    'soname': None, 'runpath': '/opt/lib/bread-app-runtime', 'rpath': None,
+                    'needed': ['libbread-app.so', 'libc.so.6', 'libdl.so.2'],
+                    'versions': ['GLIBC_2.4'], 'version_needs': {'libc.so.6': ['GLIBC_2.4']}}
+        self.abi.validate_abi(consumer, policy='consumer')
+        for field, wrong in (('elf_type', 'ET_DYN'), ('soname', 'consumer'), ('runpath', None), ('rpath', '/opt/lib')):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.abi.validate_abi(dict(consumer, **{field: wrong}), policy='consumer')
+
+    def test_library_rejects_threading_dependency_deferred_until_dlopen(self):
+        library = valid_library()
+        library['needed'].remove('libpthread.so.0')
+        with self.assertRaisesRegex(ValueError, 'dynamic libraries'):
+            self.abi.validate_abi(library, policy='library')
+
+    def test_real_elf_inspection_records_deployment_and_provider_metadata(self):
+        binary = ROOT / 'dist/payload/libbread-app.so'
+        if not binary.is_file():
+            self.skipTest('build native outputs first')
+        record = self.abi.inspect_abi(binary.read_bytes())
+        self.assertEqual(record['elf_type'], 'ET_DYN')
+        self.assertEqual(record['soname'], 'libbread-app.so')
+        self.assertEqual(record['runpath'], '/opt/lib/bread-app-runtime')
+        self.assertIsNone(record['rpath'])
+        self.assertIn('GLIBCXX_3.4.21', record['version_needs']['libstdc++.so.6'])
+
+
+
+
+if __name__ == '__main__':
+    unittest.main()

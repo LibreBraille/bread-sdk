@@ -1,0 +1,169 @@
+#define _GNU_SOURCE
+#include "app.h"
+#include "view.h"
+#include "translation.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+struct BreadApp {
+ BrtRuntime *native;BreadTranslation *translation;BreadView *view;size_t width;
+ uint64_t lease,epoch,view_id,frame_epoch,seen_epoch,pending_epoch,queued_epoch;
+ uint32_t translation_revision;int has_translation_revision;
+ unsigned flags;int has_view,started,has_frame,seen_focused,seen_root,cursor_visible,home_requested,busy;size_t cursor,cursor_limit;
+ uint8_t frame[40];BrtInput pending[32],queued;size_t pending_read,pending_count;int has_queued;
+};
+static char last_error[512];
+/* Only one native runtime can exist. A failed open still retains its allocation
+ * until the documented deferred-close contract has completed. Retrying an open
+ * retries that normal cleanup before constructing a replacement. */
+static BreadApp *failed_open;
+static char failed_error[512];
+static void close_failed_open(BreadApp *self){if(bread_app_close(self)){failed_open=self;snprintf(failed_error,sizeof failed_error,"%s",last_error);}}
+static void error(const char *text){snprintf(last_error,sizeof last_error,"%s",text?text:"native runtime failed");}
+const char *bread_app_error(void){return last_error;}
+unsigned bread_app_abi_version(void){return BREAD_APP_ABI_VERSION;}
+int bread_app_cells(void){
+ FILE *file=fopen("/sys/class/braille_display/brailledisplay/nb_cells","r");if(!file)return 0;
+ char line[32];int width=0,good=fgets(line,sizeof line,file)!=NULL;fclose(file);if(!good)return 0;
+ size_t i=0;while(line[i]>='0'&&line[i]<='9'&&width<100)width=width*10+line[i++]-'0';
+ return (line[i]=='\n'||!line[i])&&(width==20||width==40)?width:0;
+}
+int bread_app_probe(void){
+ if(!brt_probe("/usr/lib")){error(brt_error());return 0;}
+ BreadTranslation *t=bread_translation_open();if(!t){error("translator connection failed");return 0;}
+ unsigned char *cells=NULL;size_t count=0;
+ int good=bread_translation_forward(t,"Package manager",0,&cells,&count)&&count>0;free(cells);cells=NULL;
+ if(good)good=bread_translation_forward(t,"100%",1,&cells,&count)&&count==4;
+ free(cells);bread_translation_close(t);return good;
+}
+static int current(void *user,unsigned long epoch){
+ BreadApp *self=user;BrtState s;uint32_t revision;
+ return !brt_translation_revision(self->native,&revision)&&revision==self->translation_revision&&
+  !brt_state(self->native,&s)&&s.focused&&s.root_current&&!s.native_depth&&!s.focus_transition&&
+  s.generation==self->lease&&(unsigned long)s.focus_epoch==epoch;
+}
+static int translated(void *user,const char *text,int computer,unsigned char **cells,size_t *count){
+ BreadApp *self=user;return bread_translation_forward(self->translation,text,computer,cells,count);
+}
+static int commit(void *user,const uint8_t *cells,size_t width,unsigned long epoch){
+ BreadApp *self=user;if(!current(user,epoch))return 0;
+ uint8_t output[40];memcpy(output,cells,width);
+ size_t cursor_limit=self->cursor_limit;
+ if(self->busy){size_t occupied=bread_view_occupied(self->view);if(occupied<cursor_limit)cursor_limit=occupied;}
+ if(self->cursor_visible&&self->cursor<cursor_limit)output[self->cursor]|=0xc0;
+ if(self->has_frame&&self->frame_epoch==epoch&&!memcmp(self->frame,output,width))return 1;
+ if(brt_surface_write(self->native,self->lease,output,width)!=1)return 0;
+ memcpy(self->frame,output,width);self->frame_epoch=epoch;self->has_frame=1;return 1;
+}
+static void announce(void *user,const char *text,unsigned long context,unsigned long epoch){
+ BreadApp *self=user;(void)context;if(current(user,epoch))(void)brt_speak(self->native,self->lease,text);
+}
+BreadApp *bread_app_open(const BreadAppOptions *options){
+ if(failed_open){if(bread_app_close(failed_open)){snprintf(last_error,sizeof last_error,"prior failed open is still closing; original error: %.440s",failed_error);return NULL;}failed_open=NULL;}
+ if(!options||!options->name||!options->service_name||options->activity<=0){error("invalid app metadata");return NULL;}
+ size_t width=options->width?options->width:(size_t)bread_app_cells();
+ if(width!=20&&width!=40){error("unsupported braille width");return NULL;}
+ BreadApp *self=calloc(1,sizeof *self);if(!self)return NULL;self->width=width;
+ self->native=brt_open("/usr/lib",options->name,options->activity);
+ if(!self->native){error(brt_error());free(self);return NULL;}
+ fprintf(stderr,"shared app: claim stable service\n");
+ if(brt_claim_name(self->native,options->service_name)){error(brt_error());close_failed_open(self);return NULL;}
+ fprintf(stderr,"shared app: connect translator\n");
+ self->translation=bread_translation_open();
+ if(!self->translation){error("translator connection failed");close_failed_open(self);return NULL;}
+ BreadViewBackend backend={self,translated,current,commit,announce};self->view=bread_view_new(&backend,width);
+ if(!self->view){error("view creation failed");close_failed_open(self);return NULL;}
+ BrtSurfaceOptions surface={0};
+ fprintf(stderr,"shared app: register native surface\n");
+ if(brt_set_surface(self->native,&surface)||brt_start(self->native)){error(brt_error());close_failed_open(self);return NULL;}
+ self->started=1;BrtState initial;
+ fprintf(stderr,"shared app: ready\n");
+ if(!brt_state(self->native,&initial)){self->seen_epoch=initial.focus_epoch;self->seen_focused=initial.focused;self->seen_root=initial.root_current;}
+ return self;
+}
+int bread_app_surface(BreadApp *self,uint64_t id,unsigned flags){
+ if(!self)return -1;
+ if(self->has_view&&self->view_id==id&&self->flags==flags)return 0;
+ BrtSurfaceOptions options={flags};int result=brt_set_surface(self->native,&options);
+ if(result<0){error(brt_error());return -1;}
+ if(result>0)return result;
+ self->pending_read=self->pending_count=0;self->has_queued=0;
+ self->view_id=id;self->flags=flags;self->has_view=1;return result;
+}
+static int decode_text(BreadApp *self,BrtInput *input,const BrtState *state){
+ if(input->kind!=BRT_INPUT_TEXT||input->value<0x2800||input->value>0x28ff)return 1;
+ unsigned dots=input->value-0x2800;
+ if(!dots){input->value=' ';return 1;}
+ if(dots==0x80||dots==0x40){input->kind=BRT_INPUT_COMMAND;input->command=dots==0x80?BRT_COMMAND_SELECT:BRT_COMMAND_BACKSPACE;return 1;}
+ uint32_t chars[32];int count=bread_translation_backward(self->translation,dots,chars,32);if(count<=0)return 0;
+ BrtState after;if(brt_state(self->native,&after)||!after.focused||!after.root_current||after.focus_epoch!=state->focus_epoch)return 0;
+ input->generation=after.generation;
+ self->pending_read=0;self->pending_count=(size_t)count;self->pending_epoch=state->focus_epoch;
+ for(int i=0;i<count;i++){self->pending[i]=*input;self->pending[i].value=chars[i];}
+ if(after.native_depth||after.focus_transition)return 0;
+ *input=self->pending[self->pending_read++];return 1;
+}
+int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
+ if(!self||!input)return -1;
+ /* Always dispatch native callbacks, including while local text or a saved key
+  * waits for a modal to finish. Leave new SDK inputs queued until then. */
+ int ready=0;
+ if(self->has_queued||self->pending_read<self->pending_count){
+  uint32_t ignored;int result=brt_poll(self->native,ms,&ignored);if(result<0)return result;
+ }else ready=brt_poll_input(self->native,ms,input);
+ if(ready<0)return ready;
+ BrtState state;
+ if(brt_state(self->native,&state))return -1;
+ if(ready&&input->focus_epoch!=state.focus_epoch)ready=0;
+ if(self->has_queued&&(!state.focused||!state.root_current||state.focus_epoch!=self->queued_epoch))self->has_queued=0;
+ if(!state.focused||!state.root_current||state.focus_epoch!=self->pending_epoch)self->pending_read=self->pending_count=0;
+ if(state.focus_epoch!=self->seen_epoch||state.focused!=self->seen_focused||state.root_current!=self->seen_root){
+  self->seen_epoch=state.focus_epoch;self->seen_focused=state.focused;self->seen_root=state.root_current;
+  if(ready&&state.focused&&state.root_current){self->queued=*input;self->queued_epoch=state.focus_epoch;self->has_queued=1;}
+  *input=(BrtInput){.kind=BRT_INPUT_STATE,.generation=state.generation,.focus_epoch=state.focus_epoch};return 1;
+ }
+ if(!state.focused||!state.root_current)return 0;
+ if(state.native_depth||state.focus_transition){
+  if(ready){self->queued=*input;self->queued_epoch=input->focus_epoch;self->has_queued=1;}
+  return 0;
+ }
+ if(self->pending_read<self->pending_count){*input=self->pending[self->pending_read++];input->generation=state.generation;return 1;}
+ if(self->has_queued){*input=self->queued;self->has_queued=0;ready=1;}
+ if(!ready)return 0;
+ input->generation=state.generation;
+ return decode_text(self,input,&state);
+}
+int bread_app_state(BreadApp *self,BrtState *state){return self?brt_state(self->native,state):-1;}
+size_t bread_app_content_width(BreadApp *self,int busy,int percent){return self?bread_view_content_width(self->view,busy,percent):0;}
+int bread_app_present(BreadApp *self,const BreadAppFrame *row,size_t *extent,size_t *occupied){
+ if(extent)*extent=0;
+ if(occupied)*occupied=0;
+ if(!self||!row||!extent||!occupied)return 0;
+ BrtState state;if(brt_state(self->native,&state)||!state.focused||!state.root_current||state.native_depth||state.focus_transition)return 0;
+ uint32_t revision;if(brt_translation_revision(self->native,&revision))return 0;
+ if(!self->has_translation_revision||self->translation_revision!=revision){
+  bread_view_invalidate(self->view);self->has_frame=0;self->translation_revision=revision;self->has_translation_revision=1;
+ }
+ self->lease=state.generation;self->epoch=state.focus_epoch;uint8_t frame[40];
+ self->cursor_visible=row->cursor_visible;self->cursor=row->cursor;self->busy=row->busy!=0;
+ self->cursor_limit=bread_view_content_width(self->view,row->busy,row->percent);
+ return bread_view_present(self->view,row->text,row->speech_text,row->computer,row->pan,row->context,
+  (unsigned long)self->epoch,row->busy,row->percent,frame,extent,occupied);
+}
+int bread_app_backtranslate(BreadApp *self,unsigned dots,uint32_t *text,size_t cap){return self?bread_translation_backward(self->translation,dots,text,cap):-1;}
+int bread_app_home(BreadApp *self){return self?brt_home(self->native):-1;}
+int bread_app_close(BreadApp *self){
+ if(!self)return 0;
+ if(self->native){
+  BrtState state;
+  if(self->started){
+   if(brt_state(self->native,&state))return -1;
+   if(state.focused||state.focus_transition){
+    if(!self->home_requested&&brt_home(self->native)==1)self->home_requested=1;
+    return 1; /* Poll until the genuine native pause handshake has completed. */
+   }
+  }
+  int closed=brt_try_close(self->native);if(closed)return closed;
+ }
+ bread_view_free(self->view);bread_translation_close(self->translation);free(self);return 0;
+}

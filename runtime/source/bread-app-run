@@ -1,0 +1,57 @@
+#!/bin/sh
+# One framework launcher: adapters discover and verify their installed ABI.
+# It never starts services or changes speech preferences.
+set -eu
+fail() { printf 'bread-app-run: %s\n' "$*" >&2; exit 126; }
+if [ "$#" -eq 0 ]; then
+    printf 'Usage: bread-app-run /absolute/application [arguments...]\n' >&2
+    exit 2
+fi
+case "$1" in
+    /*) ;;
+    *) printf 'bread-app-run: application must be an absolute path\n' >&2; exit 2 ;;
+esac
+[ -f "$1" ] && [ -x "$1" ] || fail "application is missing or not executable: $1"
+
+if [ -e /etc/init.d/S00bread_boot ] || [ -L /etc/init.d/S00bread_boot ]; then
+    coordinator=/usr/lib/bread-boot/bread-boot
+    [ -f "$coordinator" ] && [ ! -L "$coordinator" ] && [ -x "$coordinator" ] \
+        || fail 'boot coordinator unavailable; activation denied'
+    /usr/bin/busybox env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C \
+        "$coordinator" activation-allowed || fail 'activation denied by boot coordinator'
+fi
+
+preload=${LD_PRELOAD:-}
+for name in nls-speech nls-audio; do
+    helper=/opt/bin/$name
+    directory=/opt/lib/$name
+    if [ -e "$helper" ] || [ -L "$helper" ] || [ -d "$directory" ]; then
+        [ -x "$helper" ] || fail "$name is installed but its preload helper is unavailable"
+        adapter=$(
+            # Query the real installation, independently of inherited test
+            # roots and loader overrides. Preserve the app's preload below.
+            unset NLS_AUDIO_ROOT LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT GLIBC_TUNABLES
+            "$helper" preload
+        ) || fail "$name preload verification failed; application was not started"
+        case "$adapter" in
+            "$directory/"*) filename=${adapter#"$directory/"} ;;
+            *) fail "$name preload returned an invalid adapter path" ;;
+        esac
+        case "$filename" in
+            ''|*[!A-Za-z0-9_.+-]*) fail "$name preload returned an invalid adapter filename" ;;
+        esac
+        case "$filename" in
+            adapter-*.so) ;;
+            *) fail "$name preload returned an unsupported adapter filename" ;;
+        esac
+        [ -f "$adapter" ] && [ -r "$adapter" ] || fail "$name preload adapter is missing or unreadable"
+        preload=${preload:+$preload:}$adapter
+    fi
+done
+if [ -n "$preload" ]; then
+    LD_PRELOAD=$preload
+    export LD_PRELOAD
+fi
+: "${NLS_AUDIO_CAPTURE_PROMPTS:=1}"
+export NLS_AUDIO_CAPTURE_PROMPTS
+exec "$@"

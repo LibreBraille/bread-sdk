@@ -1,0 +1,110 @@
+#!/bin/sh
+# bread-menuext boot hook (installed as /etc/init.d/S61bread-menuext).
+#
+# Brings up baker and appmenu with the unlimited-menu changes WITHOUT modifying
+# the firmware on disk. Everything is assembled in /run (tmpfs) and bind-mounted
+# over the stock paths, so booting without this hook — or after `stop` — is fully
+# stock. Two mechanisms are combined:
+#
+#   * Binary patches (per-firmware, from patches/<product>_<version>/manifest):
+#     a stock copy is taken, our patch bytes are applied at fixed offsets, the
+#     result hash is verified, and the copy is bind-mounted. libBaseApp resolves
+#     our org.bread.menutest.* app_ids -> numeric ids; appmenu delegates those
+#     ids to baker at launch. Only our bytes ship; vendor binaries stay on-device.
+#   * LD_PRELOAD (bread-menuext.so): injects baker's activity exec map so baker
+#     can launch our ids. baker and appmenu run through a preload wrapper.
+#
+# If anything does not match (unknown firmware, wrong hash, copy/patch failure),
+# that piece falls back to stock and the device still boots.
+lib=/opt/lib/bread-menuext/bread-menuext.so
+run=/run/bread-menuext
+patches=/opt/lib/bread-menuext/patches
+log() { logger -t bread-menuext "$*" 2>/dev/null || :; }
+
+fw_dir() {
+    read -r product version _ < /etc/sw-versions 2>/dev/null || return 1
+    d=$patches/${product}_${version}
+    [ -f "$d/manifest" ] && echo "$d"
+}
+
+is_bound() { grep -q " $1 " /proc/mounts 2>/dev/null; }
+
+# apply_one PDIR NAME TARGET KIND SRCSHA RESSHA SPEC...   -> echoes patched copy
+apply_one() {
+    pdir=$1 name=$2 target=$3 kind=$4 srcsha=$5 ressha=$6; shift 6
+    [ -f "$target" ] || { log "$name: target missing"; return 1; }
+    got=$(sha256sum "$target" 2>/dev/null | cut -d' ' -f1)
+    [ "$got" = "$srcsha" ] || { log "$name: hash $got != expected; stock"; return 1; }
+    out=$run/patched/$name
+    cp "$target" "$out.tmp" || return 1
+    for spec in "$@"; do
+        spec=$(printf %s "$spec" | tr -d '\r')   # tolerate CRLF manifests
+        off=${spec%%:*}; file=${spec#*:}
+        dd if="$pdir/$file" of="$out.tmp" bs=1 seek="$((off))" conv=notrunc 2>/dev/null \
+            || { rm -f "$out.tmp"; log "$name: dd failed"; return 1; }
+    done
+    res=$(sha256sum "$out.tmp" 2>/dev/null | cut -d' ' -f1)
+    [ "$res" = "$ressha" ] || { log "$name: result $res != $ressha; stock"; rm -f "$out.tmp"; return 1; }
+    chmod 755 "$out.tmp"; mv -f "$out.tmp" "$out"; echo "$out"
+}
+
+case "$1" in
+    start)
+        [ -f "$lib" ] || { log 'library missing; stock startup'; exit 0; }
+        [ -e /opt/etc/bread-menu/disable ] && { log 'disabled; stock startup'; exit 0; }
+        # The persistent start guard must be present on a fresh installation.
+        for directory in /opt/etc /opt/etc/bread-menu /opt/etc/bread-menu/state /opt/etc/bread-menu/apps.d; do
+            [ ! -L "$directory" ] || { log 'unsafe registry directory; stock startup'; exit 0; }
+        done
+        mkdir -p /opt/etc/bread-menu/state /opt/etc/bread-menu/apps.d || exit 0
+        chmod 755 /opt/etc/bread-menu /opt/etc/bread-menu/apps.d || exit 0
+        chmod 700 /opt/etc/bread-menu/state || exit 0
+        mkdir -p "$run/bin" "$run/patched" || exit 0
+        chmod 755 "$run" "$run/bin" "$run/patched"
+
+        patched_appmenu=''
+        pdir=$(fw_dir) || log 'no patch set for this firmware; menu resolution stays stock'
+        if [ -n "${pdir:-}" ]; then
+            while read -r name target kind srcsha ressha rest; do
+                case "$name" in ''|\#*) continue ;; esac
+                out=$(apply_one "$pdir" "$name" "$target" "$kind" "$srcsha" "$ressha" $rest) || continue
+                case "$kind" in
+                    lib)
+                        is_bound "$target" || mount --bind "$out" "$target" \
+                            || log "cannot bind $target; stays stock"
+                        ;;
+                    exec)
+                        [ "$name" = appmenu ] && patched_appmenu=$out
+                        ;;
+                esac
+            done < "$pdir/manifest"
+        fi
+
+        # Preload-wrap baker and appmenu; appmenu execs its patched copy if built.
+        for name in baker appmenu; do
+            target=/usr/bin/$name wrapper=$run/wrap-$name copy=$run/bin/$name
+            if [ -f "$wrapper" ] && cmp -s "$target" "$wrapper"; then continue; fi
+            if [ "$name" = appmenu ] && [ -n "$patched_appmenu" ]; then
+                copy=$patched_appmenu
+            else
+                cp -p "$target" "$copy.new" && cmp -s "$target" "$copy.new" && mv -f "$copy.new" "$copy" \
+                    || { rm -f "$copy.new"; log "cannot copy $target; $name stays stock"; continue; }
+            fi
+            printf '#!/bin/sh\nLD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}%s"\nexport LD_PRELOAD\nexec %s "$@"\n' \
+                "$lib" "$copy" >"$wrapper"
+            chmod 755 "$wrapper"
+            mount --bind "$wrapper" "$target" || log "cannot bind $target; $name stays stock"
+        done
+        ;;
+    stop)
+        for name in baker appmenu; do
+            if [ -f "$run/wrap-$name" ] && cmp -s "/usr/bin/$name" "$run/wrap-$name"; then
+                umount "/usr/bin/$name" 2>/dev/null || :
+            fi
+        done
+        for t in /usr/lib/libBaseApp.so; do
+            is_bound "$t" && umount "$t" 2>/dev/null || :
+        done
+        ;;
+esac
+exit 0

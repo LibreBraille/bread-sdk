@@ -1,0 +1,7 @@
+# bread-menuext patch manifest — NLS_eReader 3.1.0_build4432
+# Only our patch bytes + offsets ship here; the vendor binaries never leave the
+# device. Format, one line per patched binary:
+#   <name> <target-path> <kind> <src-sha256> <result-sha256> <off>:<bytes-file> ...
+#   kind = lib (bind-mount the patched copy directly) | exec (run via preload wrapper)
+libBaseApp /usr/lib/libBaseApp.so lib fd34a7ccc11acac71ecfca48266ca39b1f6a008c7a9c575bd12986c743740e22 2bf9889b13c798bdab92a2107a6789d7383eb990a83580820e8d8e7c93b14b2e 0x70e14:libBaseApp-0x70e14.bin 0x7018a:libBaseApp-0x7018a.bin
+appmenu /usr/bin/appmenu exec 978de3a6d92277dbeb033c785a6dcddac0b83a37aec81a537690e15b605e4ac8 24bc6c5dac9db7104b52bcd326c0ac16baea6e81545b4854400e0461aa7bb926 0x12b80:appmenu-0x12b80.bin 0x12e46:appmenu-0x12e46.bin
