@@ -13,38 +13,55 @@ case "$1" in
 esac
 [ -f "$1" ] && [ -x "$1" ] || fail "application is missing or not executable: $1"
 
-if [ -e /etc/init.d/S00bread_boot ] || [ -L /etc/init.d/S00bread_boot ]; then
-    coordinator=/usr/lib/bread-boot/bread-boot
-    [ -f "$coordinator" ] && [ ! -L "$coordinator" ] && [ -x "$coordinator" ] \
-        || fail 'boot coordinator unavailable; activation denied'
-    /usr/bin/busybox env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C \
-        "$coordinator" activation-allowed || fail 'activation denied by boot coordinator'
-fi
+coordinator=/usr/lib/bread-boot/bread-boot
+[ -f "$coordinator" ] && [ ! -L "$coordinator" ] && [ -x "$coordinator" ] \
+    || fail 'boot coordinator unavailable; activation denied'
+/usr/bin/busybox env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C \
+    "$coordinator" activation-allowed || fail 'activation denied by boot coordinator'
 
 preload=${LD_PRELOAD:-}
+optional_adapter() {
+    # Redirect before starting the helper: descendants must not hold the
+    # command-substitution pipe open after the helper's deadline expires.
+    output=$(mktemp /run/bread-adapter.XXXXXX) || return 1
+    result=0
+    case "$(/usr/bin/busybox timeout --help 2>&1)" in
+        *'-t SECS'*) /usr/bin/busybox timeout -t 5 -s KILL "$helper" preload >"$output" </dev/null || result=$? ;;
+        *) /usr/bin/busybox timeout -s KILL 5 "$helper" preload >"$output" </dev/null || result=$? ;;
+    esac
+    [ "$result" != 0 ] || cat "$output"
+    rm -f "$output"
+    return "$result"
+}
 for name in nls-speech nls-audio; do
     helper=/opt/bin/$name
     directory=/opt/lib/$name
     if [ -e "$helper" ] || [ -L "$helper" ] || [ -d "$directory" ]; then
-        [ -x "$helper" ] || fail "$name is installed but its preload helper is unavailable"
+        if [ ! -x "$helper" ]; then
+            printf 'bread-app-run: optional %s helper unavailable; continuing without it\n' "$name" >&2
+            continue
+        fi
         adapter=$(
             # Query the real installation, independently of inherited test
             # roots and loader overrides. Preserve the app's preload below.
             unset NLS_AUDIO_ROOT LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT GLIBC_TUNABLES
-            "$helper" preload
-        ) || fail "$name preload verification failed; application was not started"
+            optional_adapter
+        ) || {
+            printf 'bread-app-run: optional %s unavailable; continuing without it\n' "$name" >&2
+            continue
+        }
         case "$adapter" in
             "$directory/"*) filename=${adapter#"$directory/"} ;;
-            *) fail "$name preload returned an invalid adapter path" ;;
+            *) printf 'bread-app-run: invalid optional adapter path\n' >&2; continue ;;
         esac
         case "$filename" in
-            ''|*[!A-Za-z0-9_.+-]*) fail "$name preload returned an invalid adapter filename" ;;
+            ''|*[!A-Za-z0-9_.+-]*) continue ;;
         esac
         case "$filename" in
             adapter-*.so) ;;
-            *) fail "$name preload returned an unsupported adapter filename" ;;
+            *) continue ;;
         esac
-        [ -f "$adapter" ] && [ -r "$adapter" ] || fail "$name preload adapter is missing or unreadable"
+        [ -f "$adapter" ] && [ -r "$adapter" ] || continue
         preload=${preload:+$preload:}$adapter
     fi
 done

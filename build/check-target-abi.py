@@ -48,11 +48,11 @@ def inspect_abi(data):
             tag, value = struct.unpack_from('<II', data, off)
             if tag == 0:
                 break
-            if tag in (5, 10, 14, 15, 29, 0x6ffffffe, 0x6fffffff):
+            if tag in (5, 6, 10, 14, 15, 29, 0x6ffffff0, 0x6ffffffe, 0x6fffffff):
                 if tag in dynamic:
                     raise ValueError('Duplicate ELF version dynamic tag')
                 dynamic[tag] = value
-    versions, providers = set(), {}
+    versions, providers, version_indices = set(), {}, {}
     strings = b''
     if 5 in dynamic and 10 in dynamic:
         offset = mapped(dynamic[5], dynamic[10])
@@ -85,10 +85,11 @@ def inspect_abi(data):
             aux_address = address + aux
             for aux_index in range(aux_count):
                 aux_offset = mapped(aux_address, 16)
-                _, _, _, name, next_aux = struct.unpack_from('<IHHII', data, aux_offset)
+                _, _, version_index, name, next_aux = struct.unpack_from('<IHHII', data, aux_offset)
                 value = string_at(name)
                 versions.add(value)
                 providers[provider].add(value)
+                version_indices[version_index & 0x7fff] = (provider, value)
                 if aux_index + 1 < aux_count:
                     if next_aux < 16:
                         raise ValueError('Invalid ELF version auxiliary chain')
@@ -101,7 +102,40 @@ def inspect_abi(data):
                 address += next_need
             elif next_need:
                 raise ValueError('Invalid ELF version need terminator')
+    # A GLIBC version number does not identify its provider. Modern libc
+    # exports historical libdl/libpthread versions too, which silently creates
+    # imports that the older firmware cannot satisfy.
+    imports = {}
+    shoff = struct.unpack_from('<I', data, 32)[0]
+    shentsize, shnum = struct.unpack_from('<HH', data, 46)
+    if 6 in dynamic and (shentsize != 40 or not shnum or shoff + shnum * 40 > len(data)):
+        raise ValueError('Missing ELF symbol table evidence')
+    symbol_table_found = False
+    for index in range(shnum):
+        section = struct.unpack_from('<10I', data, shoff + index * 40)
+        if section[1] != 11:
+            continue
+        if symbol_table_found or section[3] != dynamic.get(6):
+            raise ValueError('Inconsistent ELF dynamic symbol table')
+        symbol_table_found = True
+        offset, size, entry_size = section[4], section[5], section[9]
+        if entry_size != 16 or size % 16 or offset + size > len(data):
+            raise ValueError('Invalid ELF dynamic symbol table')
+        for symbol_index in range(size // 16):
+            name, _, _, _, _, defined = struct.unpack_from('<IIIBBH', data, offset + symbol_index * 16)
+            if not name or defined:
+                continue
+            symbol = string_at(name)
+            version_index = (struct.unpack_from('<H', data, mapped(dynamic[0x6ffffff0] + symbol_index * 2, 2))[0] & 0x7fff) if 0x6ffffff0 in dynamic else 0
+            provider, value = version_indices.get(version_index, (None, None))
+            imports[symbol] = {'provider': provider, 'version': value}
+            expected = 'libdl.so.2' if symbol in ('dlopen', 'dlclose', 'dlsym', 'dlerror', 'dladdr') else 'libpthread.so.0' if symbol.startswith('pthread_') else None
+            if expected and provider != expected:
+                raise ValueError(f'{symbol} must import from {expected}, observed {provider}')
+    if 6 in dynamic and not symbol_table_found:
+        raise ValueError('Missing ELF dynamic symbol table')
     return {'interpreter': info['interpreter'], 'needed': sorted(info['needed']), 'versions': sorted(versions),
+            'symbol_imports': imports,
             'elf_type': 'ET_DYN' if struct.unpack_from('<H', data, 16)[0] == 3 else 'ET_EXEC',
             'soname': string_at(dynamic[14]) if 14 in dynamic else None,
             'rpath': string_at(dynamic[15]) if 15 in dynamic else None,
@@ -166,12 +200,13 @@ def validate_abi(record, policy='legacy'):
 def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--policy', choices=('legacy', 'consumer', 'library'), default='legacy')
+    parser.add_argument('--policy', choices=('legacy', 'consumer', 'library', 'providers'), default='legacy')
     parser.add_argument('files', nargs='+')
     args = parser.parse_args()
     for filename in args.files:
         record = inspect_abi(Path(filename).read_bytes())
-        validate_abi(record, policy=args.policy)
+        if args.policy != 'providers':
+            validate_abi(record, policy=args.policy)
         print(f'{filename}: {json.dumps(record, sort_keys=True)}')
 
 

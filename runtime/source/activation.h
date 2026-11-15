@@ -18,7 +18,7 @@ __asm__(".symver fcntl,fcntl@GLIBC_2.4");
 /* Only the private supervisor controls child signal policy. The application may
  * ignore/reap SIGCHLD; a bounded result pipe carries the coordinator decision. */
 #ifndef BREAD_BOOT_HOOK
-#define BREAD_BOOT_HOOK "/etc/init.d/S00bread_boot"
+#define BREAD_BOOT_HOOK "/usr/lib/bread-boot/allowed.sh"
 #endif
 #ifndef BREAD_BOOT_COORDINATOR
 #define BREAD_BOOT_COORDINATOR "/usr/lib/bread-boot/bread-boot"
@@ -174,7 +174,7 @@ static inline int bread_activation_allowed(void) {
     char target[1];
     ssize_t linked = readlink(BREAD_BOOT_HOOK, target, sizeof target);
     if (linked < 0 && errno == ENOENT && access(BREAD_BOOT_HOOK, F_OK) < 0 && errno == ENOENT)
-        return 1; /* Legacy installations have no selector. */
+        return 0; /* Missing system activation infrastructure leaves retained apps dormant. */
     if (readlink(BREAD_BOOT_COORDINATOR, target, sizeof target) >= 0 ||
             errno != EINVAL || access(BREAD_BOOT_COORDINATOR, X_OK)) return 0;
     char command[] = BREAD_BOOT_COORDINATOR;

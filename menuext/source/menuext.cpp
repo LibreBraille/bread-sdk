@@ -107,6 +107,11 @@ constexpr Pin pins[] = {
     {"978de3a6d92277dbeb033c785a6dcddac0b83a37aec81a537690e15b605e4ac8", "nls-3.1.0 appmenu"},
     {"d485659b3b68c7345b255b9edfdca7b5f582a129683c8b9dcd5b8e29bd9c449c", "commercial-2.6 baker"},
     {"5a742ae229b641c211a951aae58c9f5124a78443bcb00527953b003c26d45a65", "commercial-2.6 appmenu"},
+    // Exact outputs of the bundled boot-hook patch manifests. The preload runs
+    // inside these copies, so checking only the stock hashes disables injection.
+    {"1c6183bcd449bcdcdf075c592d04796fc348ab562d82312363c52235fe042755", "nls-3.0.1 patched appmenu"},
+    {"24bc6c5dac9db7104b52bcd326c0ac16baea6e81545b4854400e0461aa7bb926", "nls-3.1.0 patched appmenu"},
+    {"f4ed399de32d23206351365002a358efb20e6ca16748156803425b05c2485fc5", "commercial-2.6 patched appmenu"},
 };
 
 constexpr const char *default_dir = "/opt/etc/bread-menu/apps.d";
@@ -195,6 +200,7 @@ constexpr MapTarget appmenu_31_maps[] = {{kAppId, 0x160be8}, {kName, 0x160bd0}, 
 constexpr ExeTarget exe_targets[] = {
     {"6ee4576bab78bdb43f897521305c8944ba0937868ebf362005145d3496b4bd6a", "", baker_31_maps, 2},
     {"978de3a6d92277dbeb033c785a6dcddac0b83a37aec81a537690e15b605e4ac8", "libBaseApp", appmenu_31_maps, 3},
+    {"24bc6c5dac9db7104b52bcd326c0ac16baea6e81545b4854400e0461aa7bb926", "libBaseApp", appmenu_31_maps, 3},
 };
 
 const ExeTarget *find_target(const std::string &sha) {

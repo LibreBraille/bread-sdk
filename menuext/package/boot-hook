@@ -50,8 +50,22 @@ apply_one() {
 
 case "$1" in
     start)
+        [ -f /usr/lib/bread-boot/allowed.sh ] && [ ! -L /usr/lib/bread-boot/allowed.sh ] || exit 0
+        . /usr/lib/bread-boot/allowed.sh
+        bread_boot_allowed || { log 'firmware activation absent; stock startup'; exit 0; }
         [ -f "$lib" ] || { log 'library missing; stock startup'; exit 0; }
         [ -e /opt/etc/bread-menu/disable ] && { log 'disabled; stock startup'; exit 0; }
+        # Validate every relocation before wrapping monitored stock services.
+        # A version-compatible symbol can still name the wrong provider DSO.
+        # Use the firmware's dynamically linked Bash (BusyBox may be static).
+        # Bash is not an injection target, so this performs no menu edits.
+        loader_log=$(mktemp "$run-loader.XXXXXX") || exit 0
+        if ! LD_BIND_NOW=1 LD_PRELOAD="$lib" /bin/bash -c ':' 2>"$loader_log" || [ -s "$loader_log" ]; then
+            rm -f "$loader_log"
+            log 'library cannot load on this firmware; stock startup'
+            exit 0
+        fi
+        rm -f "$loader_log"
         # The persistent start guard must be present on a fresh installation.
         for directory in /opt/etc /opt/etc/bread-menu /opt/etc/bread-menu/state /opt/etc/bread-menu/apps.d; do
             [ ! -L "$directory" ] || { log 'unsafe registry directory; stock startup'; exit 0; }
