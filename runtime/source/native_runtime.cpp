@@ -89,6 +89,7 @@ struct BrtRuntime {
     std::vector<Action> actions;
     std::vector<uint32_t> activated;
     std::vector<BrtInput> inputs;
+    bool input_overflow = false;
     bool surface = false;
     unsigned surface_flags = 0;
     uint64_t surface_epoch = 0;
@@ -211,7 +212,13 @@ struct BrtRuntime {
         }
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
         if (closing || !focused || focus_transition || epoch != surface_epoch) return false;
-        if (inputs.size() == 128) return false;
+        /* Losing even one character can turn a terminal command into another
+         * command. Latch the fault until this runtime is destroyed; consuming
+         * subsequent keys also prevents native fallback from acting on them. */
+        if (input_overflow) return true;
+        if (inputs.size() == 128) {
+            inputs.clear(); input_overflow = true; return true;
+        }
         input.focus_epoch=focus_epoch;inputs.push_back(input); return true;
     }
     static void key(void *observer, const void *event) {
@@ -569,6 +576,10 @@ extern "C" int brt_poll(BrtRuntime *self, int milliseconds, uint32_t *row) {
         self->check();
         for (unsigned i = 0; i < 64 && self->dispatch(self->connection.get()); ++i) {}
         {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            if (self->input_overflow) throw std::runtime_error("native input queue overflow; restart application");
+        }
+        {
             std::lock_guard<std::mutex> lock(self->activated_mutex);
             if (!self->activated.empty()) {
                 *row = self->activated.front(); self->activated.erase(self->activated.begin()); return 1;
@@ -595,6 +606,7 @@ extern "C" int brt_poll_input(BrtRuntime *self, int milliseconds, BrtInput *inpu
         for (unsigned i=0; i<64 && self->dispatch(self->connection.get()); ++i) {}
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            if (self->input_overflow) throw std::runtime_error("native input queue overflow; restart application");
             if (!self->inputs.empty() && !self->native_depth && !self->focus_transition) {
                 *input=self->inputs.front(); self->inputs.erase(self->inputs.begin());
                 input->generation=self->generation; return 1;
