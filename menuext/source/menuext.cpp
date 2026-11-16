@@ -356,11 +356,32 @@ bool write_count(const std::string &path, int value) {
     return true;
 }
 
+// The timer must survive daemonizing: DAEMONIZE_APPS makes baker fork after this
+// preload has started it, which leaves the thread in the exiting parent. Every
+// fork child therefore re-arms a fresh timer, and a child that execs discards it
+// with the rest of the process image.
+volatile int guard_pending = 0;
+
 void *confirm_start(void *) {
     unsigned left = guard_seconds;
     while (left) left = sleep(left);
     write_count(guard_path, 0);
+    guard_pending = 0;
     return nullptr;
+}
+
+bool start_timer() {
+    pthread_attr_t attr; pthread_t thread;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 64 * 1024);
+    int failed = pthread_create(&thread, &attr, confirm_start, nullptr);
+    pthread_attr_destroy(&attr);
+    return !failed;
+}
+
+void rearm_in_child() {
+    if (guard_pending) start_timer();
 }
 
 bool start_guard(const std::string &parent, const char *process) {
@@ -388,12 +409,9 @@ bool start_guard(const std::string &parent, const char *process) {
         return false;
     }
     if (!write_count(guard_path, count + 1)) { note(LOG_ERR, "cannot record start attempt; inert"); return false; }
-    pthread_attr_t attr; pthread_t thread;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&attr, 64 * 1024);
-    if (pthread_create(&thread, &attr, confirm_start, nullptr)) note(LOG_WARNING, "cannot start confirmation timer");
-    pthread_attr_destroy(&attr);
+    guard_pending = 1;
+    if (!start_timer()) note(LOG_WARNING, "cannot start confirmation timer");
+    pthread_atfork(nullptr, nullptr, rearm_in_child);
     return true;
 }
 
