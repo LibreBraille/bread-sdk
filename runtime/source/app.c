@@ -152,6 +152,7 @@ int bread_app_present(BreadApp *self,const BreadAppFrame *row,size_t *extent,siz
 }
 int bread_app_backtranslate(BreadApp *self,unsigned dots,uint32_t *text,size_t cap){return self?bread_translation_backward(self->translation,dots,text,cap):-1;}
 int bread_app_home(BreadApp *self){return self?brt_home(self->native):-1;}
+int bread_app_focus(BreadApp *self,int activity){return self?brt_focus(self->native,activity):-1;}
 int bread_app_close(BreadApp *self){
  if(!self)return 0;
  if(self->native){

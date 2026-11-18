@@ -46,6 +46,7 @@ int brt_poll_input(BrtRuntime *, int milliseconds, BrtInput *);
 int brt_surface_write(BrtRuntime *, uint64_t lease, const uint8_t *cells, size_t width);
 int brt_speak(BrtRuntime *, uint64_t lease, const char *text);
 int brt_home(BrtRuntime *);
+int brt_focus(BrtRuntime *, int activity);
 int brt_poll(BrtRuntime *, int milliseconds, uint32_t *activated_row);
 void brt_close(BrtRuntime *);
 /* 0 destroyed, 1 close deferred until in-flight native callbacks unwind, -1 error.

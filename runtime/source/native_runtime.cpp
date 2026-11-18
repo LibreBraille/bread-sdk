@@ -651,9 +651,9 @@ extern "C" int brt_speak(BrtRuntime *self, uint64_t lease, const char *text) {
         speak(instance,phrase,true,true,language,0); return 1;
     } catch (const std::exception &e) { error=e.what(); return -1; }
 }
-extern "C" int brt_home(BrtRuntime *self) {
+static int request_focus(BrtRuntime *self, int activity) {
     try {
-        error.clear(); if (!self) throw std::runtime_error("invalid native home request");
+        error.clear(); if (!self || activity < 0) throw std::runtime_error("invalid native focus request");
         self->check();
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
@@ -662,7 +662,7 @@ extern "C" int brt_home(BrtRuntime *self) {
         std::string argument;
         symbol<void(*)(void*,int,const std::string&)>(self->libraries[0],
             "_ZN7BaseApp18requestFocusChangeEiRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")
-            (self->app,0,argument);
+            (self->app,activity,argument);
         /* requestFocusChange is asynchronous: baker drives the transition and
          * calls our native pause as it moves focus back to the menu. If the app
          * tears down before that pause is delivered, baker is left mid-transition
@@ -681,6 +681,9 @@ extern "C" int brt_home(BrtRuntime *self) {
         return 1;
     } catch (const std::exception &e) { error=e.what(); return -1; }
 }
+extern "C" int brt_home(BrtRuntime *self) { return request_focus(self, 0); }
+/* Activity is a menu activity ID; the menu starts its application if needed. */
+extern "C" int brt_focus(BrtRuntime *self, int activity) { return request_focus(self, activity); }
 extern "C" int brt_try_close(BrtRuntime *self) {
     try {
         error.clear(); if (!self) return 0;

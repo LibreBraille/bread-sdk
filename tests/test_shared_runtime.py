@@ -142,15 +142,20 @@ class SharedConsumer(unittest.TestCase):
         sources = [str(adapter / (name + '.c')) for name in ('sdk', 'input', 'session')] + [str(vterm)]
         cls.environment = dict(os.environ, LD_LIBRARY_PATH=str(cls.output))
         cls.binaries = {}
+        flags.append('-I' + str(DEPENDENCY / 'ssh-unlock/native'))
         for name, source, linked in (
             ('consumer', ROOT / 'apps/development-tools/development-tools.c', True),
+            ('shell', ROOT / 'packages/braille-shell/source/main.c', True),
             ('semantics', DEPENDENCY / 'ssh-unlock/native/test-sdk-toggle.c', False),
+            ('shell-semantics', ROOT / 'packages/braille-shell/tests/test-app.c', False),
             ('pty', DEPENDENCY / 'ssh-unlock/native/test-sdk-shell.c', True),
         ):
             binary = cls.output / name
             linkage = ['-L' + str(cls.output), '-lbread-app', '-ldl'] if linked else []
             variant = ['-DBREAD_TOOLS_CONSUMER_SOURCE="' + str(ROOT / 'apps/development-tools/development-tools.c') + '"'] if name == 'semantics' else []
-            subprocess.run(['gcc', *flags, *variant, str(source), *sources, *linkage, '-o', str(binary)], check=True)
+            # Development Tools no longer contains the shell; only the shell consumers link it.
+            shell_sources = [] if name in ('consumer', 'semantics') else sources
+            subprocess.run(['gcc', *flags, *variant, str(source), *shell_sources, *linkage, '-o', str(binary)], check=True)
             cls.binaries[name] = binary
 
     def run_fixture(self, name, *arguments):
@@ -159,13 +164,27 @@ class SharedConsumer(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
-    def test_real_sdk_linked_consumer_license_and_shell_self_test(self):
-        needed = subprocess.check_output(['readelf', '-d', str(self.binaries['consumer'])], text=True)
-        self.assertIn('libbread-app.so', needed)
-        license_text = self.run_fixture('consumer', '--license')
+    def test_real_sdk_linked_shell_license_and_self_test(self):
+        for name in ('consumer', 'shell'):
+            needed = subprocess.check_output(['readelf', '-d', str(self.binaries[name])], text=True)
+            self.assertIn('libbread-app.so', needed)
+        license_text = self.run_fixture('shell', '--license')
         self.assertIn('Permission is hereby granted', license_text)
         self.assertIn('libvterm 0.3.3', license_text)
-        self.run_fixture('consumer', '--shell-self-test')
+        self.run_fixture('shell', '--shell-self-test')
+        self.assertEqual(self.run_fixture('shell', '--sdk-abi').strip(), '1')
+
+    def test_development_tools_no_longer_contains_the_shell(self):
+        # Only the shell consumer links the terminal engine and PTY session code.
+        tools = subprocess.check_output(['nm', str(self.binaries['consumer'])], text=True)
+        shell = subprocess.check_output(['nm', str(self.binaries['shell'])], text=True)
+        for name in ('bread_shell_new', 'shell_start', 'vterm_new'):
+            self.assertNotIn(name, tools)
+            self.assertIn(name, shell)
+        self.assertIn('bread_app_focus', tools)
+
+    def test_braille_shell_application_focus_back_and_exit(self):
+        self.assertIn('tests passed', self.run_fixture('shell-semantics'))
 
     def test_loaded_sdk_abi_check_needs_no_firmware_framework(self):
         self.assertEqual(self.run_fixture('consumer', '--sdk-abi').strip(), '1')
