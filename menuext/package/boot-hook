@@ -13,12 +13,18 @@
 #     ids to baker at launch. Only our bytes ship; vendor binaries stay on-device.
 #   * LD_PRELOAD (bread-menuext.so): injects baker's activity exec map so baker
 #     can launch our ids. baker and appmenu run through a preload wrapper.
+#     The stock file manager is wrapped too (never patched), but only when its
+#     hash is one the preload pins; it then opens registry-claimed file types.
 #
 # If anything does not match (unknown firmware, wrong hash, copy/patch failure),
 # that piece falls back to stock and the device still boots.
 lib=/opt/lib/bread-menuext/bread-menuext.so
 run=/run/bread-menuext
 patches=/opt/lib/bread-menuext/patches
+# Stock /usr/bin/filemanager builds pinned in menuext.cpp (NLS 3.0.1, NLS 3.1.0, 2.6).
+filemanager_sha='03afe62d19eda785807ae716c45e43629a93c327c816713fc826c073d33554f4
+2e1ac52c67d789e5f789af281dc1b4da0b18edcd12386856df1c68fb033148f1
+654f7090728f71162d962fe68bcaaee24b200239dbd1738fb0f23d2e6351e189'
 log() { logger -t bread-menuext "$*" 2>/dev/null || :; }
 
 fw_dir() {
@@ -73,6 +79,12 @@ case "$1" in
         mkdir -p /opt/etc/bread-menu/state /opt/etc/bread-menu/apps.d || exit 0
         chmod 755 /opt/etc/bread-menu /opt/etc/bread-menu/apps.d || exit 0
         chmod 700 /opt/etc/bread-menu/state || exit 0
+        # Generate menu rows, launchers and policies for apps.d entries that ask
+        # for them. Its outcome never decides whether the wrappers below mount.
+        if [ -f /opt/lib/bread-menuext/bread-menu ] && [ ! -L /opt/lib/bread-menuext/bread-menu ]; then
+            /bin/sh /opt/lib/bread-menuext/bread-menu sync --boot </dev/null >/dev/null 2>&1 \
+                || log "menu sync exited $?; see /tmp/bread-menuext.sync.status"
+        fi
         mkdir -p "$run/bin" "$run/patched" || exit 0
         chmod 755 "$run" "$run/bin" "$run/patched"
 
@@ -95,9 +107,17 @@ case "$1" in
         fi
 
         # Preload-wrap baker and appmenu; appmenu execs its patched copy if built.
-        for name in baker appmenu; do
+        # filemanager is wrapped only when the stock binary is a pinned build.
+        for name in baker appmenu filemanager; do
             target=/usr/bin/$name wrapper=$run/wrap-$name copy=$run/bin/$name
             if [ -f "$wrapper" ] && cmp -s "$target" "$wrapper"; then continue; fi
+            if [ "$name" = filemanager ]; then
+                got=$(sha256sum "$target" 2>/dev/null | cut -d' ' -f1)
+                case " $(echo $filemanager_sha) " in
+                    *" ${got:-none} "*) ;;
+                    *) log "filemanager ${got:-missing} not pinned; stays stock"; continue ;;
+                esac
+            fi
             if [ "$name" = appmenu ] && [ -n "$patched_appmenu" ]; then
                 copy=$patched_appmenu
             else
@@ -111,7 +131,7 @@ case "$1" in
         done
         ;;
     stop)
-        for name in baker appmenu; do
+        for name in baker appmenu filemanager; do
             if [ -f "$run/wrap-$name" ] && cmp -s "/usr/bin/$name" "$run/wrap-$name"; then
                 umount "/usr/bin/$name" 2>/dev/null || :
             fi

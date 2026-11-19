@@ -1,0 +1,1109 @@
+"""bread-menu sync: generated menu apps, their removal, and the migration from integrate.sh.
+
+Every case runs against a disposable --root tree under sh, bash --posix (the
+Mantis /bin/sh) and, when installed, BusyBox sh with only BusyBox applets
+(through BREAD_MENU_TEST_PATH), as on the readers. The mount table is faked
+with ROOT/proc/mounts or BREAD_MENU_MOUNTS.
+"""
+import atexit
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from test_menuext_pins import SHELLS
+
+
+def applet_directory():
+    """A directory of BusyBox applet links, or None without BusyBox."""
+    busybox = shutil.which('busybox')
+    if not busybox:
+        return None
+    directory = tempfile.mkdtemp(prefix='menu-sync-applets-')
+    atexit.register(shutil.rmtree, directory, True)
+    applets = subprocess.run([busybox, '--list'], capture_output=True, text=True, check=True).stdout.split()
+    for applet in applets:
+        os.symlink(busybox, os.path.join(directory, applet))
+    return directory
+
+
+APPLETS = applet_directory()
+# (label, shell command, extra environment)
+VARIANTS = [(' '.join(shell), shell, {}) for shell in SHELLS if shell != ['busybox', 'sh']]
+if shutil.which('bash') and ['bash', '--posix'] not in SHELLS:
+    VARIANTS.append(('bash --posix', ['bash', '--posix'], {}))
+if APPLETS:
+    VARIANTS.append(('busybox sh + applets', ['busybox', 'sh'], {'BREAD_MENU_TEST_PATH': APPLETS}))
+
+BASE = Path(__file__).resolve().parents[1]
+SCRIPT = BASE / 'packages/menuext/package/bread-menu'
+FIXTURES = BASE / 'tests/fixtures'
+LEGACY = {
+    'package-manager': FIXTURES / 'legacy-package-manager-integrate.sh',
+    'braille-shell': FIXTURES / 'legacy-braille-shell-integrate.sh',
+}
+LEGACY_STOCK = FIXTURES / 'legacy-package-manager-stock-integrate.sh'
+MENU = ('<version>0.60</version>\n<appmenu>\n<product id="_APHQT40">\n'
+        '<app id="com.humanware.clock"/>\n</product>\n</appmenu>\n')
+PM = ('id=1001\napp_id=org.bread.menutest.1001\nname=package manager\n'
+      'exec=/opt/bin/bread-app-run /opt/lib/package-manager/package-manager --daemon\n'
+      'menu=package manager\nservice=package_manager\n')
+BS = ('id=1004\napp_id=org.bread.menutest.1004\nname=braille shell\n'
+      'exec=/opt/bin/bread-app-run /opt/lib/braille-shell/braille-shell --daemon\n'
+      'menu=braille shell\nservice=braille_shell\n')
+PM_ROW = ('<app id="org.bread.menutest.1001" xml="package_manager.xml" name="package manager" '
+          'locName="package manager" active="true" optional="true" switchToOnBoot="false" bootFlags="3"/>')
+BS_ROW = ('<app id="org.bread.menutest.1004" xml="braille_shell.xml" name="braille shell" '
+          'locName="braille shell" active="true" optional="true" switchToOnBoot="false" bootFlags="3"/>')
+GENERATED = {
+    'braille_shell': ('usr/bin/bread-braille-shell', 'mnt/profile/appsConfigs/braille_shell.xml',
+                      'etc/dbus-1/system.d/braille-shell.conf'),
+    'package_manager': ('usr/bin/bread-package-manager', 'mnt/profile/appsConfigs/package_manager.xml',
+                        'etc/dbus-1/system.d/package-manager.conf'),
+}
+STATE = 'opt/var/lib/bread-menu'
+APPS_D = 'opt/etc/bread-menu/apps.d'
+
+
+def each_shell(test):
+    """Runs the test body once per shell, each time in a fresh tree."""
+    def run(self):
+        for label, shell, tools in VARIANTS:
+            with self.subTest(shell=label):
+                self.shell, self.tools = shell, tools
+                self.fresh()
+                test(self)
+    run.__name__ = test.__name__
+    return run
+
+
+@unittest.skipUnless(shutil.which('sh') and shutil.which('awk'), 'needs a POSIX shell and awk')
+class SyncBase(unittest.TestCase):
+    shell = ['sh']
+    tools = {}
+
+    def setUp(self):
+        self.work = tempfile.TemporaryDirectory(prefix='menu-sync-')
+        self.addCleanup(self.work.cleanup)
+        self.count = 0
+        self.fresh()
+
+    def fresh(self, firmware='Braille_Reader 2.6.0_build5120', model='_APHQT40', menu=MENU):
+        self.count += 1
+        self.root = Path(self.work.name) / f'root{self.count}'
+        for name in ('usr/bin', 'usr/sbin', 'etc/init.d', 'mnt/profile/userprofile', 'mnt/profile/appsConfigs',
+                     'opt/lib/bread-menuext', APPS_D, 'proc'):
+            (self.root / name).mkdir(parents=True)
+        (self.root / APPS_D).chmod(0o755)
+        (self.root / 'opt/lib/bread-menuext/bread-menuext.so').touch()
+        (self.root / 'etc/init.d/S61bread-menuext').touch()
+        (self.root / 'etc/sw-versions').write_text(firmware + '\n')
+        (self.root / 'etc/ssh-unlock-model').write_text(model + '\n')
+        self.menu = menu
+        for name in ('appmenu.xml', 'userprofile/appmenu.xml'):
+            (self.root / 'mnt/profile' / name).write_text(menu)
+        (self.root / 'proc/mounts').write_text('rootfs / rootfs rw 0 0\n/dev/root / ext4 rw,relatime 0 0\n')
+        self.reload_log = self.root / 'dbus.log'
+        self.executable('usr/bin/dbus-send', f'echo "$*" >>"{self.reload_log}"')
+
+    def executable(self, name, body):
+        path = self.root / name
+        path.write_text('#!/bin/sh\n' + body + '\n')
+        path.chmod(0o755)
+
+    def conf(self, name, text, directory=APPS_D):
+        path = self.root / directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.chmod(0o755)
+        path.write_text(text)
+        path.chmod(0o644)
+        return path
+
+    def run_menu(self, *arguments, env=None, root=True):
+        environment = dict(os.environ)
+        environment.pop('BREAD_MENU_MOUNTS', None)
+        environment.update(self.tools)
+        environment.update(env or {})
+        command = [*self.shell, str(SCRIPT), *arguments]
+        if root:
+            command += ['--root', str(self.root)]
+        return subprocess.run(command, capture_output=True, text=True, env=environment, timeout=120)
+
+    def sync(self, *arguments, expect=0, env=None):
+        result = self.run_menu('sync', *arguments, env=env)
+        self.assertEqual(result.returncode, expect, f'stdout: {result.stdout}\nstderr: {result.stderr}\n'
+                                                    f'status: {self.status()}')
+        return result
+
+    def status(self):
+        path = self.root / 'tmp/bread-menuext.sync.status'
+        return path.read_text() if path.exists() else ''
+
+    def read(self, relative):
+        return (self.root / relative).read_text()
+
+    def exists(self, relative):
+        return (self.root / relative).exists()
+
+    def snapshot(self, root=None):
+        """Bytes, modes and identities of every file a sync could touch."""
+        root = root or self.root
+        result = {}
+        for path in sorted(root.rglob('*')):
+            relative = path.relative_to(root).as_posix()
+            if relative.startswith(('tmp/', STATE + '/lock')) or relative == 'dbus.log' or not path.is_file():
+                continue
+            stat = path.stat()
+            result[relative] = (path.read_bytes(), stat.st_mode, stat.st_ino, stat.st_mtime_ns)
+        return result
+
+    def contents(self, root=None):
+        return {name: value[:2] for name, value in self.snapshot(root).items()}
+
+    def assert_installed(self, service, row):
+        launcher, config, policy = GENERATED[service]
+        self.assertTrue(self.exists(launcher))
+        self.assertEqual((self.root / launcher).stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.root / config).stat().st_mode & 0o777, 0o644)
+        self.assertIn(f'com.humanware.app.{service}', self.read(policy))
+        for menu in ('mnt/profile/appmenu.xml', 'mnt/profile/userprofile/appmenu.xml'):
+            self.assertEqual(self.read(menu).splitlines().count(row), 1, menu)
+        self.assertTrue(self.exists(f'{STATE}/apps/{service}/installed'))
+
+    def assert_absent(self, service):
+        for relative in GENERATED[service]:
+            self.assertFalse(self.exists(relative), relative)
+        self.assertFalse(self.exists(f'{STATE}/apps/{service}'))
+
+
+class Install(SyncBase):
+    @each_shell
+    def test_fresh_install_writes_everything_in_registry_order(self):
+        self.conf('package-manager.conf', PM)
+        self.conf('braille-shell.conf', BS)
+        self.sync()
+        self.assert_installed('package_manager', PM_ROW)
+        self.assert_installed('braille_shell', BS_ROW)
+        self.assertEqual(self.read('usr/bin/bread-braille-shell'),
+                         '#!/bin/sh\nexec /opt/bin/bread-app-run /opt/lib/braille-shell/braille-shell --daemon\n')
+        self.assertEqual(self.read('mnt/profile/appsConfigs/braille_shell.xml'),
+                         '<version>0.60</version>\n<app id="org.bread.menutest.1004"><type>app</type>'
+                         '<exec>bread-braille-shell</exec></app>\n')
+        # Sorted conf names: braille-shell.conf before package-manager.conf, both before the clock.
+        lines = self.read('mnt/profile/appmenu.xml').splitlines()
+        self.assertLess(lines.index(BS_ROW), lines.index(PM_ROW))
+        self.assertEqual(lines[lines.index(PM_ROW) + 1], '<app id="com.humanware.clock"/>')
+        self.assertEqual(self.read('mnt/profile/userprofile/appmenu.xml'), self.read('mnt/profile/appmenu.xml'))
+        self.assertEqual((self.root / STATE).stat().st_mode & 0o777, 0o700)
+        self.assertIn('result 0 ok', self.status())
+        self.assertIn('app braille_shell installed', self.status())
+        self.assertIn('ReloadConfig', self.reload_log.read_text())
+        self.assertEqual(self.read(f'{STATE}/env'), 'runtime=commercial-2.6\nmodel=_APHQT40\nmenu_version=0.60\n')
+        self.assertFalse(self.exists(f'{STATE}/journal'))
+        self.assertFalse(self.exists(f'{STATE}/lock'))
+
+    @each_shell
+    def test_second_run_writes_nothing(self):
+        self.conf('package-manager.conf', PM)
+        self.conf('braille-shell.conf', BS)
+        self.sync()
+        self.reload_log.unlink()
+        before = self.snapshot()
+        self.sync()
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(self.reload_log.exists())
+        self.assertIn('app braille_shell ok', self.status())
+
+    @each_shell
+    def test_nothing_to_manage_is_a_quiet_no_op(self):
+        before = self.snapshot()
+        (self.root / 'etc/sw-versions').unlink()  # never consulted without managed apps
+        self.sync()
+        self.assertEqual(self.status(), 'result 0 ok\n')
+        self.assertEqual({k for k in self.snapshot() if not k.startswith(STATE)}, set(before) - {'etc/sw-versions'})
+
+    @each_shell
+    def test_changed_conf_rewrites_unchanged_files_and_row(self):
+        self.conf('braille-shell.conf', BS)
+        self.sync()
+        self.conf('braille-shell.conf', BS.replace('menu=braille shell', 'menu=shell')
+                  .replace('--daemon', '--daemon --verbose'))
+        self.sync()
+        self.assertIn('--verbose', self.read('usr/bin/bread-braille-shell'))
+        row = BS_ROW.replace('name="braille shell" locName="braille shell"', 'name="shell" locName="shell"')
+        for menu in ('mnt/profile/appmenu.xml', 'mnt/profile/userprofile/appmenu.xml'):
+            self.assertIn(row, self.read(menu).splitlines())
+            self.assertNotIn(BS_ROW, self.read(menu).splitlines())
+        self.assertIn('app braille_shell updated', self.status())
+
+    @each_shell
+    def test_reflashed_files_are_recreated(self):
+        self.conf('braille-shell.conf', BS)
+        self.sync()
+        for relative in GENERATED['braille_shell']:
+            (self.root / relative).unlink()
+        for menu in ('appmenu.xml', 'userprofile/appmenu.xml'):
+            (self.root / 'mnt/profile' / menu).write_text(MENU)
+        self.sync()
+        self.assert_installed('braille_shell', BS_ROW)
+
+
+class Removal(SyncBase):
+    @each_shell
+    def test_deleting_the_conf_removes_everything(self):
+        self.conf('braille-shell.conf', BS)
+        self.conf('package-manager.conf', PM)
+        self.sync()
+        (self.root / APPS_D / 'braille-shell.conf').unlink()
+        self.sync()
+        self.assert_absent('braille_shell')
+        self.assert_installed('package_manager', PM_ROW)
+        self.assertIn('app braille_shell removed', self.status())
+        (self.root / APPS_D / 'package-manager.conf').unlink()
+        self.sync()
+        self.assert_absent('package_manager')
+        for menu in ('appmenu.xml', 'userprofile/appmenu.xml'):
+            self.assertEqual(self.read('mnt/profile/' + menu), MENU)
+        self.assertFalse(self.exists(f'{STATE}/env'))
+
+    @each_shell
+    def test_renamed_removing_conf_is_removed(self):
+        # The package prerm renames its conf to .removing before syncing.
+        path = self.conf('braille-shell.conf', BS)
+        self.sync()
+        path.rename(path.with_name('braille-shell.conf.removing'))
+        self.sync('--require', 'braille_shell')
+        self.assert_absent('braille_shell')
+
+    @each_shell
+    def test_user_edits_are_preserved(self):
+        self.conf('braille-shell.conf', BS)
+        self.sync()
+        launcher = self.root / 'usr/bin/bread-braille-shell'
+        launcher.write_text('#!/bin/sh\nexec my-own-shell\n')
+        self.sync()
+        self.assertEqual(launcher.read_text(), '#!/bin/sh\nexec my-own-shell\n')
+        self.assertIn('app braille_shell diverged', self.status())
+        # A changed conf still leaves the edited file alone.
+        self.conf('braille-shell.conf', BS.replace('--daemon', '--daemon --x'))
+        self.sync()
+        self.assertEqual(launcher.read_text(), '#!/bin/sh\nexec my-own-shell\n')
+        self.assertIn('app braille_shell diverged', self.status())
+        (self.root / APPS_D / 'braille-shell.conf').unlink()
+        result = self.sync()
+        self.assertEqual(launcher.read_text(), '#!/bin/sh\nexec my-own-shell\n')
+        self.assertIn('preserving changed file', result.stderr)
+        self.assertFalse(self.exists('mnt/profile/appsConfigs/braille_shell.xml'))
+        self.assertNotIn('menutest.1004', self.read('mnt/profile/appmenu.xml'))
+
+    @each_shell
+    def test_an_invalid_conf_keeps_its_files(self):
+        self.conf('braille-shell.conf', BS)
+        self.sync()
+        before = self.contents()
+        self.conf('braille-shell.conf', BS + 'color=blue\n')
+        self.sync(expect=4)
+        after = self.contents()
+        del after[APPS_D + '/braille-shell.conf'], before[APPS_D + '/braille-shell.conf']
+        self.assertEqual(after, before)
+        self.assertIn('app braille_shell kept invalid conf: unknown key color', self.status())
+        # Without menu= the conf is valid but no longer asks for the app.
+        self.conf('braille-shell.conf', BS.replace('menu=braille shell\nservice=braille_shell\n', ''))
+        self.sync()
+        self.assert_absent('braille_shell')
+
+    @each_shell
+    def test_unmanaged_and_system_confs_are_untouched(self):
+        fmarg = 'id=1010\napp_id=org.bread.fmarg.1010\nname=fmarg\nexec=/opt/bin/fmarg\nextensions=.txt\n'
+        self.conf('fmarg.conf', fmarg)
+        self.conf('development-tools.conf', 'id=1000\napp_id=org.bread.menutest.1000\nname=development tools\n'
+                  'exec=/opt/bin/bread-app-run /usr/sbin/development-tools --daemon\n', 'etc/bread-menu/apps.d')
+        before = self.contents()
+        self.sync()
+        self.assertEqual({k: v for k, v in self.contents().items() if not k.startswith(STATE)}, before)
+        # A system conf asking for generation is reported, never acted on.
+        self.conf('system.conf', BS.replace('1004', '1020').replace('braille_shell', 'system_app'),
+                  'etc/bread-menu/apps.d')
+        self.sync(expect=4)
+        self.assertIn('conf system.conf skipped', self.status())
+        self.assertFalse(self.exists('usr/bin/bread-system-app'))
+
+
+class Conflicts(SyncBase):
+    @each_shell
+    def test_clash_with_the_system_registry_adds_nothing_but_still_removes(self):
+        self.conf('package-manager.conf', PM)
+        self.sync()
+        self.conf('braille-shell.conf', BS)
+        system = self.conf('other.conf', 'id=1004\napp_id=org.example.other\nname=other\nexec=/bin/other\n',
+                           'etc/bread-menu/apps.d')
+        self.sync(expect=4)
+        self.assertIn('registry clash', self.status())
+        self.assertFalse(self.exists('usr/bin/bread-braille-shell'))
+        self.assert_installed('package_manager', PM_ROW)
+        (self.root / APPS_D / 'package-manager.conf').unlink()
+        self.sync(expect=4)
+        self.assert_absent('package_manager')
+        system.unlink()
+        self.sync()
+        self.assert_installed('braille_shell', BS_ROW)
+
+    @each_shell
+    def test_occupied_files_and_rows_are_per_app_conflicts(self):
+        self.conf('braille-shell.conf', BS)
+        self.conf('package-manager.conf', PM)
+        occupied = self.root / 'usr/bin/bread-braille-shell'
+        occupied.write_text('someone else\n')
+        self.sync(expect=4)
+        self.assertEqual(occupied.read_text(), 'someone else\n')
+        self.assertIn('app braille_shell conflict occupied /usr/bin/bread-braille-shell', self.status())
+        self.assertNotIn('menutest.1004', self.read('mnt/profile/appmenu.xml'))
+        self.assertFalse(self.exists('mnt/profile/appsConfigs/braille_shell.xml'))
+        self.assert_installed('package_manager', PM_ROW)
+        result = self.sync('--require', 'braille_shell', expect=5)
+        self.assertEqual(result.returncode, 5)
+        self.sync('--require', 'package_manager')
+        occupied.unlink()
+        self.sync()
+        self.assert_installed('braille_shell', BS_ROW)
+
+    @each_shell
+    def test_a_different_untracked_row_is_a_conflict_and_an_exact_one_is_adopted(self):
+        self.conf('braille-shell.conf', BS)
+        different = BS_ROW.replace('active="true"', 'active="false"')
+        menu = MENU.replace('<app id="com.humanware.clock"/>', different + '\n<app id="com.humanware.clock"/>')
+        (self.root / 'mnt/profile/appmenu.xml').write_text(menu)
+        self.sync(expect=4)
+        self.assertIn('menu row for org.bread.menutest.1004 is occupied', self.status())
+        self.assertFalse(self.exists('usr/bin/bread-braille-shell'))
+        exact = MENU.replace('<app id="com.humanware.clock"/>', BS_ROW + '\n<app id="com.humanware.clock"/>')
+        (self.root / 'mnt/profile/appmenu.xml').write_text(exact)
+        self.sync()
+        self.assertEqual(self.read('mnt/profile/appmenu.xml'), exact)
+        self.assert_installed('braille_shell', BS_ROW)
+
+    @each_shell
+    def test_an_unsupported_menu_is_a_conflict(self):
+        self.conf('braille-shell.conf', BS)
+        (self.root / 'mnt/profile/userprofile/appmenu.xml').write_text(MENU.replace('0.60', '0.61'))
+        self.sync(expect=4)
+        self.assertIn('unsupported menu', self.status())
+        self.assertEqual(self.read('mnt/profile/appmenu.xml'), MENU)
+
+    @each_shell
+    def test_rows_are_removed_only_as_single_elements(self):
+        self.conf('braille-shell.conf', BS)
+        self.sync()
+        menu = self.root / 'mnt/profile/appmenu.xml'
+        shared = menu.read_text().replace(BS_ROW + '\n<app id="com.humanware.clock"/>',
+                                          BS_ROW + '<app id="com.humanware.clock"/>')
+        menu.write_text(shared)
+        before = self.contents()
+        (self.root / APPS_D / 'braille-shell.conf').rename(self.root / APPS_D / 'braille-shell.conf.removing')
+        self.sync(expect=4)
+        self.assertIn('app braille_shell conflict menu line for org.bread.menutest.1004 is not a single', self.status())
+        after = self.contents()
+        del before[APPS_D + '/braille-shell.conf'], after[APPS_D + '/braille-shell.conf.removing']
+        self.assertEqual(after, before)
+        self.sync('--require', 'braille_shell', expect=5)
+        # A trailing comment still makes a single element.
+        menu.write_text(MENU.replace('<app id="com.humanware.clock"/>',
+                                     BS_ROW + ' <!-- mine -->\n<app id="com.humanware.clock"/>'))
+        self.sync('--require', 'braille_shell')
+        self.assertEqual(menu.read_text(), MENU)
+        self.assert_absent('braille_shell')
+
+    EDITORS = ('<version>0.60</version>\n<appmenu>\n<product id="_APHBT20">\n<app id="com.humanware.clock"/>\n'
+               '</product>\n<product id="_APHQT40">\n'
+               '<app id="org.bread.menutest.1000" xml="development_tools.xml" name="development tools" '
+               'locName="development tools" active="true" optional="true" switchToOnBoot="false" bootFlags="3"/>\n'
+               '<app id="org.bread.menutest.1002" xml="keypad.xml" name="keypad"/> <!-- nls-editor:Keypad -->\n'
+               '<app id="org.bread.menutest.1003" xml="keybrf.xml" name="keybrf"/><!--nls-editor:Keybrf-->\n'
+               '<app id="com.humanware.clock"/>\n</product>\n</appmenu>\n')
+
+    @each_shell
+    def test_other_extension_rows_survive_install_and_removal(self):
+        for name in ('appmenu.xml', 'userprofile/appmenu.xml'):
+            (self.root / 'mnt/profile' / name).write_text(self.EDITORS)
+        self.conf('development-tools.conf', 'id=1000\napp_id=org.bread.menutest.1000\nname=development tools\n'
+                  'exec=/opt/bin/bread-app-run /usr/sbin/development-tools --daemon\n', 'etc/bread-menu/apps.d')
+        self.conf('nls-keypad.conf', 'id=1002\napp_id=org.bread.menutest.1002\nname=Keypad\nexec=/opt/bin/Keypad\n')
+        self.conf('nls-keybrf.conf', 'id=1003\napp_id=org.bread.menutest.1003\nname=Keybrf\nexec=/opt/bin/Keybrf\n')
+        self.conf('braille-shell.conf', BS)
+        self.conf('package-manager.conf', PM)
+        self.sync()
+        lines = self.read('mnt/profile/appmenu.xml').splitlines()
+        self.assertEqual(lines[-5:-3], [BS_ROW, PM_ROW])
+        for name in ('braille-shell.conf', 'package-manager.conf'):
+            (self.root / APPS_D / name).unlink()
+        self.sync()
+        for name in ('appmenu.xml', 'userprofile/appmenu.xml'):
+            self.assertEqual(self.read('mnt/profile/' + name), self.EDITORS, name)
+
+    @each_shell
+    def test_duplicate_service_keeps_the_first(self):
+        self.conf('a.conf', BS)
+        self.conf('b.conf', BS.replace('1004', '1005').replace('braille shell\n', 'second\n'))
+        self.sync(expect=4)
+        self.assertIn('conf b.conf skipped duplicate service braille_shell', self.status())
+        self.assertNotIn('menutest.1005', self.read('mnt/profile/appmenu.xml'))
+        self.assert_installed('braille_shell', BS_ROW)
+        # The tracked conf keeps its service even when a new one sorts first.
+        self.conf('0.conf', BS.replace('1004', '1006'))
+        self.sync(expect=4)
+        self.assertIn('conf 0.conf skipped duplicate service braille_shell', self.status())
+        self.assertIn(BS_ROW, self.read('mnt/profile/appmenu.xml'))
+
+    @each_shell
+    def test_id_digits_rule(self):
+        for text, verdict in (
+                (BS, 'ok'),
+                (BS.replace('app_id=org.bread.menutest.1004', 'app_id=org.bread.menutest.1005'),
+                 'reject: org.bread. app_id must end in id'),
+                ('id=1010\napp_id=org.bread.fmarg\nname=f\nexec=/bin/f\n', 'reject: org.bread. app_id must end in id'),
+                ('id=01010\napp_id=org.bread.fmarg.1010\nname=f\nexec=/bin/f\n', 'ok'),
+                ('id=1010\napp_id=org.bread.fmarg.01010\nname=f\nexec=/bin/f\n', 'reject: org.bread. app_id must end in id'),
+                ('id=1010\napp_id=org.example.x5\nname=f\nexec=/bin/f\n', 'ok'),
+                (BS.replace('app_id=org.bread.menutest.1004', 'app_id=org.example.app'),
+                 'reject: menu requires app_id org.bread.menutest.<id>')):
+            path = self.conf('probe.conf', text)
+            result = self.run_menu('check', str(path), root=False)
+            self.assertEqual(result.stdout.strip(), verdict, text)
+            self.assertEqual(result.returncode, 0 if verdict == 'ok' else 1)
+        path.unlink()
+        self.conf('braille-shell.conf', BS.replace('app_id=org.bread.menutest.1004', 'app_id=org.bread.menutest.1005'))
+        self.sync(expect=4)
+        self.assertIn('conf braille-shell.conf invalid org.bread. app_id must end in id', self.status())
+        self.assertFalse(self.exists('usr/bin/bread-braille-shell'))
+
+
+class UserMenu(SyncBase):
+    def assert_synthesized_user_menu_cleaned_up(self, first, second):
+        user = self.root / 'mnt/profile/userprofile/appmenu.xml'
+        user.unlink()
+        self.conf('package-manager.conf', PM)
+        self.conf('braille-shell.conf', BS)
+        self.sync()
+        self.assertTrue(self.exists(f'{STATE}/menus/synthesized'))
+        self.assertEqual(user.read_text(), self.read('mnt/profile/appmenu.xml'))
+        (self.root / APPS_D / first).unlink()
+        self.sync()
+        self.assertTrue(user.exists(), 'the remaining app keeps the synthesized menu')
+        self.sync()
+        (self.root / APPS_D / second).unlink()
+        self.sync()
+        self.assertFalse(user.exists())
+        self.assertEqual(self.read('mnt/profile/appmenu.xml'), MENU)
+        self.assertFalse(self.exists(f'{STATE}/menus/synthesized'))
+
+    @each_shell
+    def test_synthesized_user_menu_is_removed_with_package_manager_first(self):
+        self.assert_synthesized_user_menu_cleaned_up('package-manager.conf', 'braille-shell.conf')
+
+    @each_shell
+    def test_synthesized_user_menu_is_removed_with_braille_shell_first(self):
+        self.assert_synthesized_user_menu_cleaned_up('braille-shell.conf', 'package-manager.conf')
+
+    @each_shell
+    def test_an_edited_synthesized_user_menu_stays(self):
+        user = self.root / 'mnt/profile/userprofile/appmenu.xml'
+        user.unlink()
+        self.conf('braille-shell.conf', BS)
+        self.sync()
+        user.write_text(user.read_text().replace('<app id="com.humanware.clock"/>',
+                                                 '<app id="com.humanware.notes"/>\n<app id="com.humanware.clock"/>'))
+        (self.root / APPS_D / 'braille-shell.conf').unlink()
+        self.sync()
+        self.assertIn('com.humanware.notes', user.read_text())
+        self.assertNotIn('menutest.1004', user.read_text())
+
+
+class Environments(SyncBase):
+    @each_shell
+    def test_nls_3_0_1(self):
+        self.fresh('NLS_eReader 3.0.1_build3486', '_NLSBR20', MENU.replace('0.60', '0.44').replace('_APHQT40', '_NLSBR20'))
+        self.conf('braille-shell.conf', BS)
+        self.sync()
+        self.assertIn('<version>0.44</version>', self.read('mnt/profile/appsConfigs/braille_shell.xml'))
+        self.assert_installed('braille_shell', BS_ROW)
+
+    @each_shell
+    def test_nls_3_1_reads_the_menu_version(self):
+        self.fresh('NLS_eReader 3.1.0_build4432', '_NLSBR20', MENU.replace('0.60', '0.71').replace('_APHQT40', '_NLSBR20'))
+        self.conf('braille-shell.conf', BS)
+        self.sync()
+        self.assertIn('<version>0.71</version>', self.read('mnt/profile/appsConfigs/braille_shell.xml'))
+        self.assertIn('runtime=nls-3.1\n', self.read(f'{STATE}/env'))
+
+    @each_shell
+    def test_model_falls_back_to_the_eeprom(self):
+        (self.root / 'etc/ssh-unlock-model').unlink()
+        self.executable('usr/sbin/readEeprom', 'echo _APHQT40')
+        self.conf('braille-shell.conf', BS)
+        self.sync()
+        self.assert_installed('braille_shell', BS_ROW)
+
+    @each_shell
+    def test_environment_change_freezes_apps_but_not_removals(self):
+        self.conf('braille-shell.conf', BS)
+        self.conf('package-manager.conf', PM)
+        self.sync()
+        (self.root / 'etc/ssh-unlock-model').write_text('_HWQT40\n')
+        self.conf('braille-shell.conf', BS.replace('--daemon', '--daemon --new'))
+        before = self.snapshot()
+        self.sync(expect=4)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIn('result 4 environment-changed', self.status())
+        self.assertIn('app braille_shell kept environment-changed', self.status())
+        self.sync('--require', 'braille_shell', expect=5)
+        # opkg remove after a reflash: the prerm's sync must still remove the app.
+        (self.root / APPS_D / 'package-manager.conf').rename(self.root / APPS_D / 'package-manager.conf.removing')
+        self.sync('--require', 'package_manager')
+        self.assert_absent('package_manager')
+        self.assertNotIn('menutest.1001', self.read('mnt/profile/appmenu.xml'))
+        self.assertIn(BS_ROW, self.read('mnt/profile/appmenu.xml'))
+        self.assertNotIn('--new', self.read('usr/bin/bread-braille-shell'))
+        self.assertEqual(self.read(f'{STATE}/env'), 'runtime=commercial-2.6\nmodel=_APHQT40\nmenu_version=0.60\n')
+        # With every conf gone nothing needs the environment.
+        (self.root / APPS_D / 'braille-shell.conf').unlink()
+        self.sync()
+        self.assert_absent('braille_shell')
+
+    @each_shell
+    def test_purge_does_not_depend_on_the_environment(self):
+        self.conf('braille-shell.conf', BS)
+        self.sync()
+        (self.root / 'etc/sw-versions').write_text('Braille_Reader 9.9\n')
+        result = self.run_menu('purge')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_absent('braille_shell')
+
+    @each_shell
+    def test_a_damaged_environment_record_does_not_block_anything(self):
+        self.conf('braille-shell.conf', BS)
+        self.conf('package-manager.conf', PM)
+        self.sync()
+        env = self.root / STATE / 'env'
+        for damaged in ('', 'runtime=commercial-2.6\nmod'):
+            with self.subTest(damaged=damaged):
+                env.write_text(damaged)
+                before = {k: v for k, v in self.contents().items() if not k.startswith(STATE)}
+                self.sync()
+                self.assertEqual({k: v for k, v in self.contents().items() if not k.startswith(STATE)}, before)
+                self.assertEqual(env.read_text(), 'runtime=commercial-2.6\nmodel=_APHQT40\nmenu_version=0.60\n')
+        env.write_text('')
+        (self.root / APPS_D / 'braille-shell.conf').rename(self.root / APPS_D / 'braille-shell.conf.removing')
+        self.sync('--require', 'braille_shell')
+        self.assert_absent('braille_shell')
+
+    @each_shell
+    def test_unsupported_firmware_changes_nothing(self):
+        (self.root / 'etc/sw-versions').write_text('Braille_Reader 9.9\n')
+        self.conf('braille-shell.conf', BS)
+        self.sync(expect=4)
+        self.assertFalse(self.exists('usr/bin/bread-braille-shell'))
+
+
+class ReadOnly(SyncBase):
+    def assert_read_only(self, mounts):
+        self.conf('braille-shell.conf', BS)
+        (self.root / 'proc/mounts').write_text(mounts)
+        before = self.contents()
+        self.sync(expect=3)
+        self.assertEqual({k: v for k, v in self.contents().items() if not k.startswith(STATE)}, before)
+        self.assertFalse(self.exists(f'{STATE}/apps'))
+        self.assertIn('result 3 read-only', self.status())
+
+    @each_shell
+    def test_read_only_root(self):
+        self.assert_read_only('/dev/root / ext4 ro,relatime 0 0\n')
+
+    @each_shell
+    def test_last_root_mount_decides(self):
+        self.assert_read_only('rootfs / rootfs rw 0 0\n/dev/root / ext4 ro,relatime 0 0\n')
+        (self.root / 'proc/mounts').write_text('rootfs / rootfs ro 0 0\n/dev/root / ext4 rw,relatime 0 0\n')
+        self.sync()
+        self.assert_installed('braille_shell', BS_ROW)
+
+    @each_shell
+    def test_separate_read_only_profile(self):
+        self.assert_read_only('/dev/root / ext4 rw 0 0\n/dev/mmcblk0p5 /mnt/profile ext4 ro 0 0\n')
+
+    @each_shell
+    def test_environment_variable_overrides_the_mount_table(self):
+        self.conf('braille-shell.conf', BS)
+        fake = Path(self.work.name) / f'mounts{self.count}'
+        fake.write_text('/dev/root / ext4 ro 0 0\n')
+        self.sync(expect=3, env={'BREAD_MENU_MOUNTS': str(fake)})
+
+
+class Transactions(SyncBase):
+    @each_shell
+    def test_failure_rolls_everything_back(self):
+        self.conf('braille-shell.conf', BS)
+        self.conf('package-manager.conf', PM)
+        before = self.contents()
+        for step in ('1', '4', '8'):
+            result = self.sync(env={'BREAD_MENU_FAIL_AFTER': step}, expect=1)
+            self.assertIn('injected failure', result.stderr)
+            self.assertEqual({k: v for k, v in self.contents().items() if not k.startswith(STATE)}, before)
+            self.assertFalse(self.exists(f'{STATE}/apps'))
+            self.assertFalse(self.exists(f'{STATE}/journal'))
+            self.assertIn('result 1 error', self.status())
+            self.assertEqual(list(self.root.rglob('*.bread-menu-new')), [])
+        self.sync()
+        self.assert_installed('braille_shell', BS_ROW)
+
+    @each_shell
+    def test_crash_is_rolled_back_or_finished_on_the_next_run(self):
+        self.conf('braille-shell.conf', BS)
+        before = self.contents()
+        # Five file steps (three files and two menus), then the state swap.
+        for step, finished in (('2', False), ('6', True)):
+            result = self.run_menu('sync', env={'BREAD_MENU_CRASH_AFTER': step})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(self.exists(f'{STATE}/journal'))
+            self.assertTrue(self.exists(f'{STATE}/lock'), 'the killed run leaves its lock behind')
+            # A different boot: the lock is stale even if the PID is reused.
+            (self.root / STATE / 'lock/pid').write_text('1 another-boot\n')
+            self.sync()
+            self.assertFalse(self.exists(f'{STATE}/journal'))
+            self.assert_installed('braille_shell', BS_ROW)
+            if not finished:
+                (self.root / APPS_D / 'braille-shell.conf').unlink()
+                self.sync()
+                # Bytes only: rewritten menus are mode 600, as integrate.sh left them.
+                self.assertEqual({k: v[0] for k, v in self.contents().items() if not k.startswith(STATE)},
+                                 {k: v[0] for k, v in before.items() if k != APPS_D + '/braille-shell.conf'})
+                self.conf('braille-shell.conf', BS)
+
+    @each_shell
+    def test_journal_rollback_restores_previous_bytes(self):
+        self.conf('braille-shell.conf', BS)
+        result = self.run_menu('sync', env={'BREAD_MENU_CRASH_AFTER': '3'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.exists('usr/bin/bread-braille-shell'))
+        shutil.rmtree(self.root / STATE / 'lock')
+        (self.root / APPS_D / 'braille-shell.conf').unlink()
+        self.sync()
+        self.assertFalse(self.exists('usr/bin/bread-braille-shell'))
+        self.assertFalse(self.exists('etc/dbus-1/system.d/braille-shell.conf'))
+        self.assertEqual(self.read('mnt/profile/appmenu.xml'), MENU)
+
+    def relabel_and_crash(self, **env):
+        self.conf('braille-shell.conf', BS)
+        self.sync()
+        self.conf('braille-shell.conf', BS.replace('menu=braille shell', 'menu=shell'))
+        return self.run_menu('sync', env=env)
+
+    RELABELLED = BS_ROW.replace('name="braille shell" locName="braille shell"', 'name="shell" locName="shell"')
+
+    def crash_and_damage(self, damage_staged):
+        """Relabel (two menu rewrites), crash after the first, then damage the journal."""
+        result = self.relabel_and_crash(BREAD_MENU_CRASH_AFTER='1')
+        self.assertNotEqual(result.returncode, 0)
+        shutil.rmtree(self.root / STATE / 'lock')
+        journal = self.root / STATE / 'journal'
+        backups = [p for p in (journal / 'before').iterdir() if not p.name.endswith('.absent')]
+        self.assertEqual(len(backups), 2)
+        backups[0].write_bytes(b'')
+        backups[1].write_bytes(b'x' * len(MENU))
+        if damage_staged:
+            staged = sorted((journal / 'new').iterdir())
+            self.assertEqual(len(staged), 2)
+            staged[1].write_bytes(b'')
+
+    @each_shell
+    def test_damaged_backups_finish_the_transaction_forward(self):
+        self.crash_and_damage(damage_staged=False)
+        result = self.sync()
+        self.assertIn('finishing the interrupted transaction', result.stderr)
+        self.assertFalse(self.exists(f'{STATE}/journal'))
+        self.assert_installed('braille_shell', self.RELABELLED)
+        self.assertEqual(self.read(f'{STATE}/apps/braille_shell/row'), self.RELABELLED + '\n')
+        snapshot = self.snapshot()
+        self.sync()
+        self.assertEqual(self.snapshot(), snapshot)
+
+    @each_shell
+    def test_damaged_backups_and_staged_files_keep_the_journal_until_purge(self):
+        self.crash_and_damage(damage_staged=True)
+        before = self.contents()
+        result = self.sync(expect=1)
+        self.assertIn('backups and staged files are damaged', result.stderr)
+        self.assertEqual(self.contents(), before, 'nothing changed')
+        self.assertTrue(self.exists(f'{STATE}/journal'))
+        self.assertGreater(len(self.read('mnt/profile/appmenu.xml')), 0)
+        result = self.run_menu('purge')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('discarding the damaged journal', result.stderr)
+        self.assertFalse(self.exists(f'{STATE}/journal'))
+        self.assert_absent('braille_shell')
+        for menu in ('appmenu.xml', 'userprofile/appmenu.xml'):
+            self.assertNotIn('menutest.1004', self.read('mnt/profile/' + menu))
+        # The conf is still there: the next sync installs it from scratch.
+        self.sync()
+        self.assert_installed('braille_shell', self.RELABELLED)
+
+    @each_shell
+    def test_crash_inside_the_state_swap_is_finished(self):
+        row = BS_ROW.replace('name="braille shell" locName="braille shell"', 'name="shell" locName="shell"')
+        for point in range(1, 7):
+            with self.subTest(point=point):
+                self.fresh()
+                result = self.relabel_and_crash(BREAD_MENU_CRASH_IN_SWAP=str(point))
+                if result.returncode == 0:
+                    continue  # the swap has fewer moves than this point
+                shutil.rmtree(self.root / STATE / 'lock')
+                self.sync()
+                self.assertFalse(self.exists(f'{STATE}/journal'))
+                self.assertEqual(self.read(f'{STATE}/apps/braille_shell/row'), row + '\n')
+                self.assertTrue(self.exists(f'{STATE}/env'))
+                for menu in ('mnt/profile/appmenu.xml', 'mnt/profile/userprofile/appmenu.xml'):
+                    self.assertEqual(self.read(menu).splitlines().count(row), 1)
+                snapshot = self.snapshot()
+                self.sync()
+                self.assertEqual(self.snapshot(), snapshot)
+                self.assertIn('app braille_shell ok', self.status())
+
+    @each_shell
+    def test_crash_after_retiring_the_journal_keeps_the_finished_transaction(self):
+        # The crash leaves the journal with its backups and markers but without
+        # ops and swap, as a power loss in the middle of deleting it would.
+        result = self.relabel_and_crash(BREAD_MENU_CRASH_RETIRE='1')
+        self.assertNotEqual(result.returncode, 0)
+        journal = self.root / STATE / 'journal'
+        self.assertTrue((journal / 'before').is_dir())
+        self.assertFalse((journal / 'ops').exists())
+        self.assertFalse((journal / 'swap').exists())
+        shutil.rmtree(self.root / STATE / 'lock')
+        finished = {k: v for k, v in self.contents().items() if not k.startswith(STATE + '/journal')}
+        self.sync()
+        self.assertFalse(journal.exists())
+        self.assertEqual(self.contents(), finished, 'nothing rolled back')
+        self.assert_installed('braille_shell', self.RELABELLED)
+
+    @each_shell
+    def test_a_run_waiting_for_the_lock_leaves_the_status_alone(self):
+        boot = Path('/proc/sys/kernel/random/boot_id')
+        boot_id = boot.read_text().strip() if boot.exists() else 'none'
+        holder = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        (self.root / STATE / 'lock').mkdir(parents=True)
+        (self.root / STATE / 'lock/pid').write_text(f'{holder.pid} {boot_id}\n')
+        (self.root / 'tmp').mkdir()
+        (self.root / 'tmp/bread-menuext.sync.status').write_text('result 0 ok\nholder\n')
+        result = self.run_menu('sync', '--boot')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('holds the lock', result.stderr)
+        self.assertEqual(self.status(), 'result 0 ok\nholder\n')
+        self.assertTrue(self.exists(f'{STATE}/lock/pid'))
+
+    @each_shell
+    def test_stale_lock_from_a_dead_process_is_broken(self):
+        dead = subprocess.Popen(['true'])
+        dead.wait()
+        boot = Path('/proc/sys/kernel/random/boot_id')
+        boot_id = boot.read_text().strip() if boot.exists() else 'none'
+        (self.root / STATE / 'lock').mkdir(parents=True)
+        (self.root / STATE / 'lock/pid').write_text(f'{dead.pid} {boot_id}\n')
+        self.conf('braille-shell.conf', BS)
+        result = self.sync()
+        self.assertIn('breaking stale lock', result.stderr)
+        self.assertFalse(self.exists(f'{STATE}/lock'))
+
+
+class Commands(SyncBase):
+    @each_shell
+    def test_require_fails_for_a_rejected_or_ignored_conf(self):
+        conf = self.conf('braille-shell.conf', BS)
+        conf.chmod(0o664)
+        self.sync('--require', 'braille_shell', expect=5)
+        self.sync('--require', 'package_manager')
+        conf.chmod(0o644)
+        (self.root / APPS_D).chmod(0o775)
+        self.sync('--require', 'braille_shell', expect=5)
+        (self.root / APPS_D).chmod(0o755)
+        self.conf('braille-shell.conf', BS + 'color=blue\n')
+        self.sync('--require', 'braille_shell', expect=5)
+        # A system conf naming the service, and an activity clash, are not installs either.
+        self.conf('braille-shell.conf', BS)
+        system = self.conf('other.conf', 'id=1004\napp_id=org.example.other\nname=other\nexec=/bin/other\n',
+                           'etc/bread-menu/apps.d')
+        self.sync('--require', 'braille_shell', expect=5)
+        system.unlink()
+        self.sync('--require', 'braille_shell')
+
+    @each_shell
+    def test_require(self):
+        self.sync('--require', 'braille_shell')  # neither present nor tracked
+        self.conf('braille-shell.conf', BS)
+        self.sync('--require', 'braille_shell')
+        self.sync('--require', 'braille_shell')
+        self.sync('--require', 'package_manager')
+        (self.root / APPS_D / 'braille-shell.conf').write_text(BS + 'bad\n')
+        self.sync('--require', 'package_manager')
+        self.sync('--require', 'braille_shell', expect=5)
+
+    @each_shell
+    def test_purge_and_status(self):
+        (self.root / 'mnt/profile/userprofile/appmenu.xml').unlink()
+        self.conf('braille-shell.conf', BS)
+        self.conf('package-manager.conf', PM)
+        self.sync()
+        status = self.run_menu('status')
+        self.assertEqual(status.returncode, 0)
+        self.assertIn('tracked braille_shell activity=1004 conf=braille-shell.conf', status.stdout)
+        self.assertIn('synthesized user menu', status.stdout)
+        result = self.run_menu('purge')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_absent('braille_shell')
+        self.assert_absent('package_manager')
+        self.assertFalse(self.exists('mnt/profile/userprofile/appmenu.xml'))
+        self.assertEqual(self.read('mnt/profile/appmenu.xml'), MENU)
+        self.assertEqual(sorted(p.name for p in (self.root / STATE).iterdir()), [])
+
+    @each_shell
+    def test_purge_respects_read_only(self):
+        self.conf('braille-shell.conf', BS)
+        self.sync()
+        (self.root / 'proc/mounts').write_text('/dev/root / ext4 ro 0 0\n')
+        self.assertEqual(self.run_menu('purge').returncode, 3)
+        self.assert_installed('braille_shell', BS_ROW)
+
+    def test_usage(self):
+        for arguments in ([], ['frobnicate'], ['sync', '--require'], ['sync', '--require', 'Bad'],
+                          ['check'], ['purge', '--boot'], ['sync', '--root', 'relative']):
+            with self.subTest(arguments=arguments):
+                result = subprocess.run(['sh', str(SCRIPT), *arguments], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2, result.stderr)
+
+
+class Migration(SyncBase):
+    """Readers that ran the integrate.sh scripts keep their menu byte for byte."""
+
+    def legacy(self, package, command, script=None, root=None):
+        script = script or LEGACY[package]
+        result = subprocess.run(['sh', str(script), command, str(root or self.root)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, f'{package} {command}: {result.stderr}')
+
+    def ship_new_confs(self):
+        # The upgraded packages ship confs carrying menu= and service=.
+        self.conf('package-manager.conf', PM)
+        self.conf('braille-shell.conf', BS)
+
+    @each_shell
+    def test_generated_files_match_integrate_sh_byte_for_byte(self):
+        nls = MENU.replace('_APHQT40', '_NLSBR20')
+        for firmware, model, menu in (('Braille_Reader 2.6.0_build5120', '_APHQT40', MENU),
+                                      ('NLS_eReader 3.0.1_build3486', '_NLSBR20', nls.replace('0.60', '0.44')),
+                                      ('NLS_eReader 3.1.0_build4432', '_NLSBR20', nls.replace('0.60', '0.71'))):
+            with self.subTest(firmware=firmware):
+                self.fresh(firmware, model, menu)
+                legacy_root = self.root
+                self.legacy('braille-shell', 'install')
+                self.legacy('package-manager', 'install')
+                self.fresh(firmware, model, menu)
+                self.ship_new_confs()
+                self.sync()
+                for service, files in GENERATED.items():
+                    for relative in files:
+                        self.assertEqual((self.root / relative).read_bytes(), (legacy_root / relative).read_bytes(),
+                                         relative)
+                for name in ('mnt/profile/appmenu.xml', 'mnt/profile/userprofile/appmenu.xml'):
+                    self.assertEqual((self.root / name).read_bytes(), (legacy_root / name).read_bytes(), name)
+                # The legacy state also matches, so these readers migrate too.
+                legacy_root, self.root = self.root, legacy_root
+                self.ship_new_confs()
+                self.sync()
+                self.assertIn('app braille_shell migrated', self.status())
+                self.assertIn('app package_manager migrated', self.status())
+
+    def migrate(self, order):
+        for package in order:
+            self.legacy(package, 'install')
+        before = self.contents()
+        self.ship_new_confs()
+        self.sync()
+        after = self.contents()
+        for relative in [*GENERATED['package_manager'], *GENERATED['braille_shell'],
+                         'mnt/profile/appmenu.xml', 'mnt/profile/userprofile/appmenu.xml']:
+            if relative in before:
+                self.assertEqual(after.get(relative, (None,))[0], before[relative][0], relative)
+            else:
+                self.assertNotIn(relative, after)
+        for package in ('package-manager', 'braille-shell'):
+            state = self.root / f'opt/var/lib/{package}/integration'
+            self.assertTrue((state / 'migrated').is_file())
+            self.assertFalse((state / 'installed').exists())
+        self.assertIn('app package_manager migrated', self.status())
+        self.assertIn('app braille_shell migrated', self.status())
+        snapshot = self.snapshot()
+        self.sync()
+        self.assertEqual(self.snapshot(), snapshot)
+        return before
+
+    @each_shell
+    def test_migration_keeps_menus_and_then_removes_cleanly(self):
+        self.migrate(('package-manager', 'braille-shell'))
+        lines = self.read('mnt/profile/appmenu.xml').splitlines()
+        self.assertLess(lines.index(PM_ROW), lines.index(BS_ROW), 'adopted rows keep their order')
+        for name in ('package-manager.conf', 'braille-shell.conf'):
+            (self.root / APPS_D / name).unlink()
+        self.sync()
+        self.assert_absent('package_manager')
+        self.assert_absent('braille_shell')
+        for menu in ('appmenu.xml', 'userprofile/appmenu.xml'):
+            self.assertEqual(self.read('mnt/profile/' + menu), MENU)
+
+    @each_shell
+    def test_migration_carries_the_synthesized_user_menu(self):
+        (self.root / 'mnt/profile/userprofile/appmenu.xml').unlink()
+        self.migrate(('braille-shell', 'package-manager'))
+        self.assertTrue(self.exists(f'{STATE}/menus/synthesized'))
+        for name in ('package-manager.conf', 'braille-shell.conf'):
+            (self.root / APPS_D / name).unlink()
+        self.sync()
+        self.assertFalse(self.exists('mnt/profile/userprofile/appmenu.xml'))
+        self.assertEqual(self.read('mnt/profile/appmenu.xml'), MENU)
+
+    @each_shell
+    def test_mismatched_legacy_state_is_a_conflict(self):
+        self.legacy('braille-shell', 'install')
+        (self.root / 'opt/var/lib/braille-shell/integration/model').write_text('_HWQT40\n')
+        before = self.contents()
+        self.ship_new_confs()
+        self.sync(expect=4)
+        self.assertIn('app braille_shell conflict legacy integration was made for another firmware or model', self.status())
+        for relative in GENERATED['braille_shell']:
+            self.assertEqual(self.contents()[relative], before[relative])
+        self.assertTrue(self.exists('opt/var/lib/braille-shell/integration/installed'))
+        self.assert_installed('package_manager', PM_ROW)
+
+    @each_shell
+    def test_package_manager_stock_slot_waits_for_its_legacy_removal(self):
+        self.executable('usr/sbin/readEeprom', 'echo _APHQT40')
+        self.legacy('package-manager', 'install', LEGACY_STOCK)
+        self.assertTrue(self.exists('usr/bin/wiki'))
+        before = self.contents()
+        self.conf('package-manager.conf', PM)
+        self.sync(expect=4)
+        self.assertIn('app package_manager legacy-pending', self.status())
+        self.assertEqual({k: v for k, v in self.contents().items() if k in before}, before)
+        self.assertFalse(self.exists('usr/bin/bread-package-manager'))
+        self.sync('--require', 'package_manager', expect=5)
+        # The postinst runs the frozen legacy removal first.
+        self.legacy('package-manager', 'remove', LEGACY_STOCK)
+        self.sync('--require', 'package_manager')
+        self.assertFalse(self.exists('usr/bin/wiki'))
+        self.assert_installed('package_manager', PM_ROW)
+
+
+GXX = shutil.which('g++')
+
+
+@unittest.skipUnless(GXX and shutil.which('sh'), 'host g++ required')
+class ParserParity(unittest.TestCase):
+    """bread-menu check and the preload's parse_text agree on every conf.
+
+    Uses the `menuext-logic check FILE` harness from tests/menuext-logic.cpp
+    (or BREAD_MENU_PARSE_HARNESS); skips when it does not offer that command."""
+
+    CASES = [
+        BS, PM,
+        'id=1010\napp_id=org.bread.fmarg.1010\nname=fmarg\nexec=/opt/bin/fmarg\nextensions=.txt|.BRF\n',
+        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions_mode=override\nextensions=.txt\n',
+        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions_mode=other\nextensions=.txt\n',
+        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions_mode=fallback\n',
+        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions=\n',
+        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions=.txt|.txt\n',
+        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions=.txt||.brf\n',
+        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions=' + '|'.join(f'.e{i}' for i in range(33)) + '\n',
+        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions=.abcdefghijklmnop\n',
+        '# comment\n\nid=1010\napp_id=org.example.a\nname=a\nexec=/bin/a',
+        'id=99\napp_id=org.example.a\nname=a\nexec=/bin/a\n',
+        'id=65536\napp_id=org.example.a\nname=a\nexec=/bin/a\n',
+        'id=000000000000000000001010\napp_id=org.example.a\nname=a\nexec=/bin/a\n',
+        'id=+1010\napp_id=org.example.a\nname=a\nexec=/bin/a\n',
+        'id=1010\napp_id=com.humanware.a\nname=a\nexec=/bin/a\n',
+        'id=1010\napp_id=ab\nname=a\nexec=/bin/a\n',
+        'id=1010\napp_id=org.example.a\nname=a;b\nexec=/bin/a\n',
+        'id=1010\napp_id=org.example.a\nname=' + 'n' * 65 + '\nexec=/bin/a\n',
+        'id=1010\napp_id=org.example.a\nname=a\nexec=bin/a\n',
+        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a;reboot\n',
+        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\ncolor=blue\n',
+        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nname=b\n',
+        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nmalformed\n',
+        'id=1010\r\napp_id=org.example.a\nname=a\nexec=/bin/a\n',
+        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\n\x00\n',
+        'id=1010\napp_id=org.bread.x\nname=a\nexec=/bin/a\n',
+        'id=1010\napp_id=org.bread.x.01010\nname=a\nexec=/bin/a\n',
+        'id=01010\napp_id=org.bread.x.1010\nname=a\nexec=/bin/a\n',
+        BS.replace('service=braille_shell\n', ''),
+        BS.replace('menu=braille shell\n', ''),
+        BS.replace('menu=braille shell', 'menu='),
+        BS.replace('service=braille_shell', 'service='),
+        BS.replace('service=braille_shell', 'service=Braille'),
+        BS.replace('service=braille_shell', 'service=1braille'),
+        BS.replace('service=braille_shell', 'service=' + 'b' * 49),
+        BS.replace('service=braille_shell', 'service=' + 'b' * 48),
+        BS.replace('menu=braille shell', 'menu=braille "shell"'),
+        BS.replace('app_id=org.bread.menutest.1004', 'app_id=org.bread.other.1004'),
+        BS.replace('id=1004', 'id=01004'),
+        # BusyBox awk keeps a backslash written inside a bracket expression.
+        r'id=1010' '\n' r'app_id=org.example.a' '\n' r'name=a' '\n' r'exec=/bin/a\b' '\n',
+        r'id=1010' '\n' r'app_id=org.example.a' '\n' r'name=a' '\n' r'exec=/bin/a\/b' '\n',
+        r'id=1010' '\n' r'app_id=org.example.a\b' '\n' r'name=a' '\n' r'exec=/bin/a' '\n',
+        r'id=1010' '\n' r'app_id=org.example.a' '\n' r'name=a\b' '\n' r'exec=/bin/a' '\n',
+        r'id=1010' '\n' r'app_id=org.example.a' '\n' r'name=a' '\n' r'exec=/bin/a' '\n' r'extensions=.t\x' '\n',
+        r'id=1\010' '\n' r'app_id=org.example.a' '\n' r'name=a' '\n' r'exec=/bin/a' '\n',
+        BS.replace('menu=braille shell', r'menu=braille\shell'),
+        BS.replace('service=braille_shell', r'service=braille\_shell'),
+    ]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.build = tempfile.TemporaryDirectory(prefix='menu-parity-')
+        harness = os.environ.get('BREAD_MENU_PARSE_HARNESS')
+        if not harness:
+            harness = str(Path(cls.build.name) / 'menuext-logic')
+            source = BASE / 'packages/menuext/source'
+            built = subprocess.run([GXX, '-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror', '-I', str(source),
+                                    str(BASE / 'tests/menuext-logic.cpp'), str(source / 'menuext.cpp'),
+                                    '-ldl', '-lpthread', '-o', harness], capture_output=True, text=True)
+            cls.built = built
+        cls.harness = harness
+
+    def test_harness_builds_and_checks(self):
+        built = getattr(self, 'built', None)
+        if built is not None:
+            self.assertEqual(built.returncode, 0, 'menuext-logic does not build: ' + built.stderr[-2000:])
+        probe = Path(self.build.name) / 'probe.conf'
+        probe.write_text(BS)
+        result = subprocess.run([self.harness, 'check', str(probe)], capture_output=True, text=True)
+        self.assertEqual(result.stdout.strip(), 'ok', result.stderr)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.build.cleanup()
+
+    def test_shell_and_preload_agree(self):
+        path = Path(self.build.name) / 'case.conf'
+        for text in self.CASES:
+            path.write_bytes(text.encode())
+            path.chmod(0o644)
+            native = subprocess.run([self.harness, 'check', str(path)], capture_output=True, text=True)
+            self.assertIn(native.returncode, (0, 1), native.stdout + native.stderr)
+            for label, shell, tools in VARIANTS:
+                with self.subTest(text=text, shell=label):
+                    shell_result = subprocess.run([*shell, str(SCRIPT), 'check', str(path)],
+                                                  capture_output=True, text=True, env=dict(os.environ, **tools))
+                    self.assertEqual(shell_result.returncode, native.returncode)
+                    self.assertEqual(shell_result.stdout.strip(), native.stdout.strip())
+
+
+if __name__ == '__main__':
+    unittest.main()

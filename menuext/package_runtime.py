@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import tarfile
 
 BASE = Path(__file__).resolve().parent
-VERSION = '0.1-7'
+VERSION = '0.2-1'
 INIT = b'''#!/bin/sh
 # Bread menu extension: managed startup dispatcher.
 [ -f /opt/lib/bread-menuext/boot-hook ] || exit 0
@@ -34,6 +34,7 @@ def payload_files(library):
     files = {
         prefix + 'bread-menuext.so': (Path(library).read_bytes(), 0o755),
         prefix + 'boot-hook': ((BASE / 'package/boot-hook').read_bytes().replace(b'\r\n', b'\n'), 0o755),
+        prefix + 'bread-menu': ((BASE / 'package/bread-menu').read_bytes().replace(b'\r\n', b'\n'), 0o755),
         'etc/init.d/S61bread-menuext': (INIT, 0o755),
     }
     for directory in sorted((BASE / 'package/patches').iterdir()):

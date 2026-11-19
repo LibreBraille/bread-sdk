@@ -1,0 +1,1227 @@
+#!/bin/sh
+# bread-menu: one-file app registration for bread-menuext.
+#
+# An apps.d entry in /opt/etc/bread-menu/apps.d that carries menu= and service=
+# gets everything else generated, tracked and removed here:
+#   /usr/bin/bread-<dash>                       "exec <exec>" launcher
+#   /mnt/profile/appsConfigs/<service>.xml      activity configuration
+#   /etc/dbus-1/system.d/<dash>.conf            D-Bus policy for com.humanware.app.<service>
+#   one row in both appmenu.xml files, before com.humanware.clock in the reader's product
+# where <dash> is <service> with "_" replaced by "-".
+#
+# Usage: bread-menu sync [--boot] [--require SERVICE] [--root ROOT]
+#        bread-menu purge [--root ROOT]
+#        bread-menu status [--root ROOT]
+#        bread-menu check FILE
+# Exit:  0 ok; 1 error, rolled back; 2 usage; 3 read-only filesystem, nothing
+#        written; 4 done, some apps skipped; 5 the --require target is not in
+#        its desired state. With --require, other apps being skipped is not an
+#        error: the result is 0, 1, 2, 3 or 5.
+#
+# State (/opt/var/lib/bread-menu, mode 700):
+#   env                         runtime, model and menu version the apps were built for
+#   apps/<service>/             activity app_id row files managed.1-3 conf installed
+#   menus/synthesized           the user menu was created from the root menu
+#   journal/                    an unfinished transaction, finished on the next run
+#   lock/pid                    "<pid> <boot id>"; broken when that process is gone
+# Result: /tmp/bread-menuext.sync.status ("result <code> <word>", then one
+# "app <service> <state> [detail]" or "conf <file> <state> <why>" line each).
+#
+# ROOT is only for disposable host tests: every path is prefixed with it, and
+# dbus-send and logger run only when ROOT/usr/bin has them. The mount table is
+# $BREAD_MENU_MOUNTS when set, otherwise ROOT/proc/mounts (absent: writable).
+# BREAD_MENU_TEST_PATH is put in front of PATH, only with --root or check, so
+# tests can run against BusyBox applets.
+# BREAD_MENU_FAIL_AFTER=N / BREAD_MENU_CRASH_AFTER=N inject a failure or a
+# kill -9 after N transaction steps, for tests.
+set -u
+set -f
+umask 022
+LC_ALL=C
+export LC_ALL
+PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+say() { printf 'bread-menu: %s\n' "$*" >&2; }
+usage() {
+    echo 'Usage: bread-menu sync [--boot] [--require SERVICE] [--root ROOT] | purge [--root ROOT] | status [--root ROOT] | check FILE' >&2
+    exit 2
+}
+
+command=${1:-}
+[ $# -eq 0 ] || shift
+boot=0 require= root=
+case "$command" in
+    check) [ $# -eq 1 ] || usage ;;
+    sync|purge|status)
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --boot) [ "$command" = sync ] || usage; boot=1 ;;
+                --require) [ "$command" = sync ] && [ $# -ge 2 ] || usage; require=$2; shift
+                    case "$require" in [a-z]*) ;; *) usage ;; esac
+                    case "$require" in *[!a-z0-9_]*) usage ;; esac
+                    [ ${#require} -le 48 ] || usage ;;
+                --root) [ $# -ge 2 ] && [ -n "$2" ] || usage; root=$2; shift ;;
+                *) usage ;;
+            esac
+            shift
+        done ;;
+    *) usage ;;
+esac
+
+if [ -n "${BREAD_MENU_TEST_PATH:-}" ] && { [ -n "$root" ] || [ "$command" = check ]; }; then
+    PATH=$BREAD_MENU_TEST_PATH:$PATH
+    export PATH
+fi
+euid=$(id -u)
+
+# --- Registry parsing: mirrors menuext.cpp parse_file/check_entry/parse_extensions.
+
+# file_info PATH: sets f_perm f_uid f_size from ls -lnd, which does not follow a symlink.
+file_info() {
+    set -- $(ls -lnd "$1" 2>/dev/null)
+    [ $# -ge 5 ] || return 1
+    f_perm=$1 f_uid=$3 f_size=$5
+}
+# Owned by root or this user and writable by nobody else (menuext.cpp secure()).
+secure_path() {
+    file_info "$1" || return 1
+    [ "$f_uid" = 0 ] || [ "$f_uid" = "$euid" ] || return 1
+    case "$f_perm" in ?????w*|????????w*) return 1 ;; esac
+}
+
+conf_awk='
+function number(s,   i, v) {
+    if (s == "") return -1
+    v = 0
+    for (i = 1; i <= length(s); i++) {
+        if (substr(s, i, 1) !~ /[0-9]/) return -1
+        v = v * 10 + substr(s, i, 1)
+        if (v > 65535) return -1
+    }
+    return v
+}
+function label_ok(s) { return s != "" && length(s) <= 64 && s ~ /^[A-Za-z0-9 ._+()-]+$/ }
+function check(   v, list, rest, bar, item, n, seen, digits) {
+    # parse_text: menu/service pairing and empty values, then check_entry, then extensions.
+    if (hmenu != hsvc) { if (hmenu) return "menu without service"; return "service without menu" }
+    if (hmenu && menu == "") return "bad menu"
+    if (hsvc && svc == "") return "bad service"
+    v = number(id)
+    if (v < 100) return "id must be 100..65535"
+    idn = v ""
+    if (length(app) < 3 || length(app) > 96 || app !~ /^[A-Za-z0-9._-]+$/ || index(app, "com.humanware.") == 1) return "bad app_id"
+    # An org.bread. app_id ends in its canonical activity id.
+    if (index(app, "org.bread.") == 1) {
+        digits = ""
+        if (match(app, /[0-9]+$/)) digits = substr(app, RSTART)
+        if (digits != idn) return "org.bread. app_id must end in id"
+    }
+    if (!label_ok(name)) return "bad name"
+    if (hmenu) {
+        if (!label_ok(menu)) return "bad menu"
+        if (length(svc) > 48 || svc !~ /^[a-z][a-z0-9_]*$/) return "bad service"
+        if (app != "org.bread.menutest." idn) return "menu requires app_id org.bread.menutest.<id>"
+    }
+    if (ex == "" || length(ex) > 400 || substr(ex, 1, 1) != "/" || ex !~ "^[A-Za-z0-9 _./=:+,@%-]+$") return "bad exec"
+    if (hmode) {
+        if (!hext) return "extensions_mode without extensions"
+        if (mode != "override" && mode != "fallback") return "bad extensions_mode"
+    }
+    if (hext) {
+        list = tolower(ext)
+        if (list == "") return "empty extensions"
+        n = 0
+        rest = list
+        while (1) {
+            bar = index(rest, "|")
+            if (bar) { item = substr(rest, 1, bar - 1); rest = substr(rest, bar + 1) } else item = rest
+            if (length(item) < 2 || length(item) > 16 || substr(item, 1, 1) != "." || substr(item, 2) !~ /^[a-z0-9_+-]+$/) return "bad extension"
+            if (item in seen) return "duplicate extension " item
+            if (n >= 32) return "too many extensions"
+            seen[item] = 1; n++
+            if (!bar) break
+        }
+    }
+    return ""
+}
+BEGIN { why = "" }
+why != "" { next }
+$0 == "" || substr($0, 1, 1) == "#" { next }
+{
+    eq = index($0, "=")
+    if (!eq) { why = "malformed line"; next }
+    key = substr($0, 1, eq - 1); val = substr($0, eq + 1)
+    if (key != "id" && key != "app_id" && key != "name" && key != "exec" && key != "extensions" && key != "extensions_mode" && key != "menu" && key != "service") {
+        gsub(/[^ -~]/, "?", key); why = "unknown key " key; next
+    }
+    if (key in got) { why = "duplicate key " key; next }
+    got[key] = 1
+    if (key == "id") id = val
+    else if (key == "app_id") app = val
+    else if (key == "name") name = val
+    else if (key == "exec") ex = val
+    else if (key == "extensions") { ext = val; hext = 1 }
+    else if (key == "extensions_mode") { mode = val; hmode = 1 }
+    else if (key == "menu") { menu = val; hmenu = 1 }
+    else { svc = val; hsvc = 1 }
+}
+END {
+    if (why == "") why = check()
+    if (why != "") { print "reject: " why; exit 1 }
+    print "ok"; print idn; print app; print name; print ex; print menu; print svc
+}'
+
+# parse_conf FILE: sets c_id c_app_id c_name c_exec c_menu c_service, or c_why.
+parse_conf() {
+    c_why= c_id= c_app_id= c_name= c_exec= c_menu= c_service=
+    if [ -L "$1" ] || [ ! -e "$1" ] || [ ! -r "$1" ]; then c_why='cannot open'; return 1; fi
+    if [ ! -f "$1" ] || ! secure_path "$1"; then c_why='not a private regular file'; return 1; fi
+    case "$f_size" in ''|*[!0-9]*) c_why='unreadable or too large'; return 1 ;; esac
+    [ "$f_size" -le 4096 ] || { c_why='unreadable or too large'; return 1; }
+    # parse_text rejects a NUL byte anywhere.
+    plain=$(tr -d '\000' <"$1" | wc -c | tr -dc 0-9)
+    [ "${plain:-0}" -eq "$f_size" ] || { c_why='NUL byte'; return 1; }
+    c_out=$(awk "$conf_awk" "$1") || { c_why=${c_out#reject: }; [ -n "$c_why" ] || c_why='unreadable'; return 1; }
+    n=0
+    while IFS= read -r c_line; do
+        n=$((n+1))
+        case $n in
+            2) c_id=$c_line ;; 3) c_app_id=$c_line ;; 4) c_name=$c_line ;;
+            5) c_exec=$c_line ;; 6) c_menu=$c_line ;; 7) c_service=$c_line ;;
+        esac
+    done <<EOF
+$c_out
+EOF
+    return 0
+}
+
+if [ "$command" = check ]; then
+    if parse_conf "$1"; then echo ok; exit 0; fi
+    echo "reject: $c_why"
+    exit 1
+fi
+
+# --- Paths and safety.
+
+live=1
+if [ -n "$root" ]; then
+    live=0
+    case "$root" in /*) ;; *) say 'ROOT must be absolute.'; exit 2 ;; esac
+    root=$(cd "$root" 2>/dev/null && pwd -P) || { say 'ROOT does not exist.'; exit 2; }
+    [ "$root" != / ] || root=
+fi
+state=$root/opt/var/lib/bread-menu
+journal=$state/journal
+lock=$state/lock
+optreg=$root/opt/etc/bread-menu/apps.d
+etcreg=$root/etc/bread-menu/apps.d
+root_menu=mnt/profile/appmenu.xml
+user_menu=mnt/profile/userprofile/appmenu.xml
+status_file=$root/tmp/bread-menuext.sync.status
+
+safe_opt_anchor() {
+    # The bootstrap provisions exactly this anchor with UID 0 on real readers.
+    [ -L "$root/opt" ] || return 1
+    [ "$(readlink "$root/opt")" = "$root/mnt/user/privatedata/entware" ] || return 1
+    anchor_uid=0
+    [ -z "$root" ] || anchor_uid=$euid
+    [ "$(LC_ALL=C ls -nd "$root/opt" | awk 'NR == 1 {print $3}')" = "$anchor_uid" ] || return 1
+    for anchor_relative in mnt mnt/user mnt/user/privatedata mnt/user/privatedata/entware; do
+        [ ! -L "$root/$anchor_relative" ] && [ -d "$root/$anchor_relative" ] || return 1
+        [ "$(LC_ALL=C ls -nd "$root/$anchor_relative" | awk 'NR == 1 {print $3}')" = "$anchor_uid" ] || return 1
+    done
+}
+safe_parent() {
+    [ ! -L "$root/$1" ] || { [ "$1" = opt ] && safe_opt_anchor; }
+}
+# A symlink must never turn a write into a write elsewhere.
+path_safe() {
+    [ ! -L "$root/$1" ] || return 1
+    [ ! -e "$root/$1" ] || [ -f "$root/$1" ] || return 1
+    ps_parent=${1%/*}
+    while [ "$ps_parent" != "$1" ] && [ -n "$ps_parent" ]; do
+        safe_parent "$ps_parent" || return 1
+        [ ! -e "$root/$ps_parent" ] || [ -d "$root/$ps_parent" ] || return 1
+        case "$ps_parent" in */*) ps_parent=${ps_parent%/*} ;; *) break ;; esac
+    done
+}
+safe_dir_chain() {
+    for sd_relative in "$@"; do
+        safe_parent "$sd_relative" || return 1
+        [ ! -e "$root/$sd_relative" ] || [ -d "$root/$sd_relative" ] || return 1
+    done
+}
+
+log() {
+    if [ "$live" = 1 ]; then
+        command -v logger >/dev/null 2>&1 && logger -t bread-menu "$*" 2>/dev/null
+    elif [ -x "$root/usr/bin/logger" ]; then
+        "$root/usr/bin/logger" -t bread-menu "$*" 2>/dev/null
+    fi
+    :
+}
+
+work=
+locked=0
+in_txn=0
+finished=0
+status_written=0
+reload=0
+
+write_status() {
+    # $1 code, $2 word; app lines come from $work/report.
+    [ -n "$root" ] && [ ! -d "$root/tmp" ] && { mkdir -p "$root/tmp" 2>/dev/null || return 0; }
+    ws_tmp=$(mktemp "$status_file.XXXXXX" 2>/dev/null) || return 0
+    {
+        printf 'result %s %s\n' "$1" "$2"
+        [ -z "$work" ] || [ ! -f "$work/report" ] || cat "$work/report"
+    } >"$ws_tmp" 2>/dev/null && mv -f "$ws_tmp" "$status_file" 2>/dev/null || rm -f "$ws_tmp" 2>/dev/null
+    status_written=1
+}
+report() { printf '%s\n' "$*" >>"$work/report"; }
+
+fail() {
+    say "$*"
+    [ -z "$work" ] || report "error $*"
+    exit 1
+}
+
+# --- Journal: stage on persistent storage, move into place, swap the state.
+
+# Size and SHA-256 of a file, as recorded for each journal backup.
+file_sum() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s:sha256:%s' "$(wc -c <"$1" | tr -dc 0-9)" "$(sha256sum <"$1" | cut -d' ' -f1)"
+    else
+        printf '%s:cksum:%s' "$(wc -c <"$1" | tr -dc 0-9)" "$(cksum <"$1" | cut -d' ' -f1)"
+    fi
+}
+have_sum_tool() { command -v sha256sum >/dev/null 2>&1 || command -v cksum >/dev/null 2>&1; }
+# Flushes everything written so far; the journal relies on its ordering.
+flush() { sync; }
+# Recovery acts only on journal/ops and journal/swap. They go first, one atomic
+# unlink each (ops, then swap), so a partly deleted journal is never read as an
+# unfinished transaction that would undo a finished one. (Renaming the journal
+# directory away is not portable: some filesystems refuse to rename a directory
+# that received entries moved from elsewhere, as swap_state does.)
+retire_journal() {
+    rm -f "$journal/ops" || return 1
+    flush
+    rm -f "$journal/swap" || return 1
+    flush
+    [ "$recovering" = 1 ] || [ -z "${BREAD_MENU_CRASH_RETIRE:-}" ] || kill -9 $$
+    rm -rf "$journal"
+}
+swap_points=0
+swap_point() {
+    swap_points=$((swap_points+1))
+    [ "$recovering" = 1 ] || [ "${BREAD_MENU_CRASH_IN_SWAP:-}" != "$swap_points" ] || kill -9 $$
+}
+recovering=0
+swap_state() {
+    mkdir -p "$journal/prev" || return 1
+    for sw_part in apps menus env; do
+        if [ ! -e "$journal/$sw_part.out" ]; then
+            if [ -e "$state/$sw_part" ]; then mv "$state/$sw_part" "$journal/prev/$sw_part" || return 1; swap_point; fi
+            : >"$journal/$sw_part.out" || return 1
+        fi
+        if [ ! -e "$journal/$sw_part.in" ]; then
+            if [ -e "$journal/next/$sw_part" ]; then mv "$journal/next/$sw_part" "$state/$sw_part" || return 1; swap_point; fi
+            : >"$journal/$sw_part.in" || return 1
+        fi
+    done
+    if [ -f "$journal/legacy" ]; then
+        while IFS= read -r sw_legacy; do
+            [ -n "$sw_legacy" ] || continue
+            if [ -f "$root/$sw_legacy/installed" ]; then mv -f "$root/$sw_legacy/installed" "$root/$sw_legacy/migrated" || return 1; fi
+        done <"$journal/legacy"
+    fi
+}
+
+steps=0
+step() {
+    steps=$((steps+1))
+    [ "${BREAD_MENU_CRASH_AFTER:-}" != "$steps" ] || kill -9 $$
+    [ "${BREAD_MENU_FAIL_AFTER:-}" != "$steps" ] || fail "injected failure after step $steps"
+}
+# ops lines: kind|n|relative|mode|backup sum (or absent)|staged sum (or -), then "end".
+journal_backups_intact() {
+    while IFS='|' read -r jb_kind jb_n jb_rel jb_mode jb_sum jb_new; do
+        [ "$jb_kind" != end ] || continue
+        if [ "$jb_sum" = absent ]; then
+            [ -f "$journal/before/$jb_n.absent" ] || return 1
+        else
+            [ -f "$journal/before/$jb_n" ] && [ "$(file_sum "$journal/before/$jb_n")" = "$jb_sum" ] || return 1
+        fi
+    done <"$journal/ops"
+}
+journal_staged_intact() {
+    [ -d "$journal/next" ] || return 1
+    while IFS='|' read -r js_kind js_n js_rel js_mode js_sum js_new; do
+        [ "$js_kind" = W ] || continue
+        [ -f "$journal/new/$js_n" ] && [ "$(file_sum "$journal/new/$js_n")" = "$js_new" ] || return 1
+    done <"$journal/ops"
+}
+# Puts every staged file in place (again) and swaps the state.
+apply_journal() {
+    while IFS='|' read -r aj_kind aj_n aj_rel aj_mode aj_sum aj_new; do
+        [ "$aj_kind" != end ] || continue
+        aj_target=$root/$aj_rel
+        path_safe "$aj_rel" || { say "refusing unsafe path /$aj_rel"; return 1; }
+        if [ "$aj_kind" = W ]; then
+            mkdir -p "${aj_target%/*}" || return 1
+            rm -f "$aj_target.bread-menu-new" || return 1
+            cp "$journal/new/$aj_n" "$aj_target.bread-menu-new" && chmod "$aj_mode" "$aj_target.bread-menu-new" \
+                && mv -f "$aj_target.bread-menu-new" "$aj_target" || { say "cannot write /$aj_rel"; return 1; }
+        else
+            rm -f "$aj_target" || { say "cannot remove /$aj_rel"; return 1; }
+        fi
+        [ "$recovering" = 1 ] || step
+    done <"$journal/ops"
+}
+roll_forward() {
+    apply_journal || return 1
+    flush
+    : >"$journal/swap" || return 1
+    flush
+    swap_state || return 1
+    flush
+}
+
+# Undo the file moves of an unfinished transaction, or finish one that was
+# already swapping its state.
+recover_journal() {
+    [ -e "$journal" ] || [ -L "$journal" ] || return 0
+    [ ! -L "$journal" ] && [ -d "$journal" ] || { say 'journal is not a directory'; return 1; }
+    recovering=1
+    if [ -f "$journal/swap" ]; then
+        swap_state || { recovering=0; say 'cannot finish the interrupted transaction'; return 1; }
+        flush
+    elif [ -f "$journal/ops" ] && [ "$(tail -n 1 "$journal/ops")" = end ]; then
+        # Every backup must be the one recorded before any file is restored:
+        # after a power loss a backup can come back empty or short. Then the
+        # transaction is finished forward instead, if every staged file is intact.
+        if ! journal_backups_intact; then
+            if journal_staged_intact; then
+                say 'journal backups are damaged; finishing the interrupted transaction instead'
+                roll_forward || { recovering=0; say "cannot finish the interrupted transaction; journal kept at $journal"; return 1; }
+                retire_journal || { recovering=0; return 1; }
+                recovering=0
+                return 0
+            fi
+            recovering=0
+            say "journal backups and staged files are damaged; nothing changed, journal kept at $journal (purge clears it)"
+            return 1
+        fi
+        rj_failed=0
+        while IFS='|' read -r rj_kind rj_n rj_rel rj_mode rj_sum rj_new; do
+            [ "$rj_kind" != end ] || continue
+            rj_target=$root/$rj_rel
+            path_safe "$rj_rel" || { rj_failed=1; continue; }
+            rm -f "$rj_target.bread-menu-new"
+            if [ "$rj_sum" != absent ]; then
+                if ! cmp -s "$journal/before/$rj_n" "$rj_target"; then
+                    cp -p "$journal/before/$rj_n" "$rj_target.bread-menu-new" && mv -f "$rj_target.bread-menu-new" "$rj_target" \
+                        || { rj_failed=1; say "rollback failed for $rj_target"; }
+                fi
+            else
+                rm -f "$rj_target" || rj_failed=1
+            fi
+        done <"$journal/ops"
+        flush
+        if [ "$rj_failed" = 1 ]; then recovering=0; say "rollback incomplete; journal kept at $journal"; return 1; fi
+    fi
+    # Without a complete ops list no file was touched yet.
+    retire_journal || { recovering=0; return 1; }
+    recovering=0
+}
+
+on_exit() {
+    oe_status=$?
+    set +e
+    trap - 0 HUP INT TERM
+    if [ "$in_txn" = 1 ] && [ "$finished" != 1 ]; then
+        recover_journal || oe_status=1
+        [ "$oe_status" != 0 ] || oe_status=1
+    fi
+    if [ "$status_written" = 0 ] && [ "$command" != status ] && [ "$locked" = 1 ]; then
+        if [ "$oe_status" = 1 ]; then write_status 1 error; elif [ "$oe_status" = 2 ]; then write_status 2 usage; fi
+    fi
+    [ -z "$work" ] || rm -rf "$work"
+    [ "$locked" = 0 ] || rm -rf "$lock"
+    exit "$oe_status"
+}
+trap on_exit 0
+trap 'exit 1' HUP INT TERM
+
+boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo none; }
+take_lock() {
+    tl_tries=0 tl_broken=0
+    tl_limit=30
+    [ "$boot" = 0 ] || tl_limit=10
+    while ! mkdir "$lock" 2>/dev/null; do
+        [ ! -L "$lock" ] && [ -d "$lock" ] || fail 'lock is not a directory'
+        tl_pid= tl_boot=
+        read -r tl_pid tl_boot <"$lock/pid" 2>/dev/null || :
+        tl_stale=0
+        if [ -n "$tl_pid" ]; then
+            if [ "$tl_boot" != "$(boot_id)" ] || ! kill -0 "$tl_pid" 2>/dev/null; then tl_stale=1; fi
+        elif [ "$tl_tries" -ge 2 ]; then
+            tl_stale=1
+        fi
+        if [ "$tl_stale" = 1 ] && [ "$tl_broken" -lt 3 ]; then
+            tl_broken=$((tl_broken+1))
+            tl_seen=$(cat "$lock/pid" 2>/dev/null)
+            tl_aside=$lock.stale.$$
+            rm -rf "$tl_aside"
+            if mv "$lock" "$tl_aside" 2>/dev/null; then
+                if [ "$(cat "$tl_aside/pid" 2>/dev/null)" = "$tl_seen" ]; then
+                    say "breaking stale lock${tl_pid:+ of process $tl_pid}"
+                    rm -rf "$tl_aside"
+                elif ! mv "$tl_aside" "$lock" 2>/dev/null; then
+                    rm -rf "$tl_aside"
+                fi
+            fi
+            continue
+        fi
+        tl_tries=$((tl_tries+1))
+        [ "$tl_tries" -lt "$tl_limit" ] || fail 'another bread-menu run holds the lock'
+        sleep 1
+    done
+    locked=1
+    printf '%s %s\n' "$$" "$(boot_id)" >"$lock/pid" || fail 'cannot record the lock owner'
+}
+
+if [ "$command" = status ]; then
+    [ ! -f "$status_file" ] || cat "$status_file"
+    set +f
+    for st_app in "$state"/apps/*/installed; do
+        [ -f "$st_app" ] || continue
+        st_dir=${st_app%/installed}
+        printf 'tracked %s activity=%s conf=%s\n' "${st_dir##*/}" "$(cat "$st_dir/activity" 2>/dev/null)" "$(cat "$st_dir/conf" 2>/dev/null)"
+    done
+    set -f
+    [ ! -f "$state/menus/synthesized" ] || echo 'synthesized user menu'
+    [ ! -f "$state/env" ] || sed 's/^/env /' "$state/env"
+    exit 0
+fi
+
+# --- Setup.
+
+safe_dir_chain opt opt/var opt/var/lib opt/var/lib/bread-menu || fail 'refusing state path symlink'
+mkdir -p "$state" || fail 'cannot create the state directory'
+chmod 700 "$state" || fail 'cannot protect the state directory'
+work=$(mktemp -d "${TMPDIR:-/tmp}/bread-menu.XXXXXX") || { work=; fail 'cannot create a work directory'; }
+mkdir "$work/stage" "$work/gen" "$work/napp" "$work/next" "$work/next/apps" "$work/next/menus" || fail 'cannot prepare work directory'
+: >"$work/report"
+: >"$work/ops"
+: >"$work/menuops"
+: >"$work/legacy"
+take_lock
+discarded=
+if ! recover_journal; then
+    [ "$command" = purge ] || fail 'cannot recover the previous transaction'
+    # purge starts over: its staged files count as ours when removing.
+    say 'discarding the damaged journal'
+    discarded=$work/discarded
+    cp -R "$journal" "$discarded" 2>/dev/null || :
+    retire_journal || fail 'cannot discard the journal'
+    report "journal discarded"
+fi
+
+# --- Registry: kind|file|valid|why|id|app_id|exec|menu|service
+registry=$work/registry
+: >"$registry"
+clash=0
+skipped=0
+load_dir() {
+    ld_kind=$1 ld_dir=$2
+    [ -e "$ld_dir" ] || [ -L "$ld_dir" ] || return 0
+    if [ -L "$ld_dir" ] || [ ! -d "$ld_dir" ] || ! secure_path "$ld_dir"; then
+        say "registry $ld_dir is not private; ignored"
+        report "registry $ld_kind ignored not-private"
+        printf '%s|*|dir|not private||||||\n' "$ld_kind" >>"$registry"
+        return 0
+    fi
+    : >"$work/names"
+    set +f
+    for ld_path in "$ld_dir"/* "$ld_dir"/.[!.]* "$ld_dir"/..?*; do
+        [ -e "$ld_path" ] || [ -L "$ld_path" ] || continue
+        ld_name=${ld_path##*/}
+        case "$ld_name" in *.conf) [ ${#ld_name} -gt 5 ] && printf '%s\n' "$ld_name" >>"$work/names" ;; esac
+    done
+    set -f
+    sort "$work/names" >"$work/names.sorted"
+    while IFS= read -r ld_name; do
+        case "$ld_name" in *'|'*) printf '%s|x|no|bad file name||||||\n' "$ld_kind" >>"$registry"; continue ;; esac
+        if parse_conf "$ld_dir/$ld_name"; then
+            ld_valid=yes
+            # load_registry keeps the first of two entries sharing an id or app_id.
+            if awk -F'|' -v k="$ld_kind" -v id="$c_id" -v app="$c_app_id" \
+                '$1 == k && $3 == "yes" && ($5 == id || $6 == app) { f = 1 } END { exit !f }' "$registry"; then
+                ld_valid=dup
+            fi
+            printf '%s|%s|%s||%s|%s|%s|%s|%s\n' "$ld_kind" "$ld_name" "$ld_valid" "$c_id" "$c_app_id" "$c_exec" "$c_menu" "$c_service" >>"$registry"
+        else
+            printf '%s|%s|no|%s||||||\n' "$ld_kind" "$ld_name" "$(printf %s "$c_why" | tr -d '|\n')" >>"$registry"
+        fi
+    done <"$work/names.sorted"
+}
+if [ "$command" = sync ]; then
+    load_dir opt "$optreg"
+    load_dir etc "$etcreg"
+    # The preload rejects the whole registry when /opt and /etc share an activity.
+    if awk -F'|' '$3 == "yes" && $1 == "opt" { id[$5] = 1; app[$6] = 1 }
+                 $3 == "yes" && $1 == "etc" { e_id[$5] = 1; e_app[$6] = 1 }
+                 END { for (k in e_id) if (k in id) f = 1; for (k in e_app) if (k in app) f = 1; exit !f }' "$registry"; then
+        clash=1 skipped=1
+        report "registry clash /opt and /etc share an activity"
+        say 'apps.d shares an activity with /etc/bread-menu/apps.d; adding nothing'
+    fi
+fi
+
+# --- Tracked apps and the desired set.
+
+: >"$work/tracked"
+set +f
+for tr_marker in "$state"/apps/*/installed; do
+    [ -f "$tr_marker" ] || continue
+    tr_dir=${tr_marker%/installed}
+    [ ! -L "$tr_dir" ] || continue
+    printf '%s\n' "${tr_dir##*/}" >>"$work/tracked"
+done
+set -f
+is_tracked() { grep -qx "$1" "$work/tracked"; }
+
+# desired: service|file|id|app_id|exec|menu   (sync only)
+: >"$work/desired"
+if [ "$command" = sync ]; then
+    while IFS='|' read -r r_kind r_file r_valid r_why r_id r_app_id r_exec r_menu r_service; do
+        if [ "$r_valid" = no ] || [ "$r_valid" = dir ]; then
+            # Only an entry that looks managed is ours to report.
+            if [ "$r_valid" = no ] && [ "$r_kind" = opt ] && grep -q '^menu=' "$optreg/$r_file" 2>/dev/null; then
+                report "conf $r_file invalid $r_why"; skipped=1
+            fi
+            continue
+        fi
+        [ -n "$r_menu" ] || continue
+        if [ "$r_kind" = etc ]; then report "conf $r_file skipped managed entries must be in /opt/etc/bread-menu/apps.d"; skipped=1; continue; fi
+        if [ "$r_valid" = dup ]; then report "conf $r_file skipped duplicate id or app_id"; skipped=1; continue; fi
+        if [ "$clash" = 1 ]; then continue; fi
+        printf '%s|%s|%s|%s|%s|%s\n' "$r_service" "$r_file" "$r_id" "$r_app_id" "$r_exec" "$r_menu" >>"$work/candidates"
+    done <"$registry"
+    # One conf per service: the one already tracked for it, else the first.
+    if [ -f "$work/candidates" ]; then
+        while IFS='|' read -r d_service d_file d_rest; do
+            grep -q "^$d_service|" "$work/desired" && continue
+            d_pick=$d_file
+            if [ -f "$state/apps/$d_service/conf" ] && is_tracked "$d_service"; then
+                d_tracked_file=$(cat "$state/apps/$d_service/conf")
+                if awk -F'|' -v s="$d_service" -v f="$d_tracked_file" '$1 == s && $2 == f { x = 1 } END { exit !x }' "$work/candidates"; then
+                    d_pick=$d_tracked_file
+                fi
+            fi
+            grep "^$d_service|" "$work/candidates" | awk -F'|' -v f="$d_pick" '$2 == f' | head -n 1 >>"$work/desired"
+        done <"$work/candidates"
+        while IFS='|' read -r d_service d_file d_rest; do
+            awk -F'|' -v s="$d_service" -v f="$d_file" '$1 == s && $2 == f { x = 1 } END { exit !x }' "$work/desired" && continue
+            report "conf $d_file skipped duplicate service $d_service"; skipped=1
+        done <"$work/candidates"
+    fi
+fi
+is_desired() { grep -q "^$1|" "$work/desired"; }
+
+# What happens to tracked apps that are not desired: removed only when their
+# conf is gone or no longer asks for this service; otherwise kept untouched.
+: >"$work/remove"
+: >"$work/keep"
+while IFS= read -r t_service; do
+    [ -n "$t_service" ] || continue
+    is_desired "$t_service" && continue
+    if [ "$command" = purge ]; then printf '%s\n' "$t_service" >>"$work/remove"; continue; fi
+    t_conf=$(cat "$state/apps/$t_service/conf" 2>/dev/null)
+    t_record=$(awk -F'|' -v f="$t_conf" '$1 == "opt" && $2 == f' "$registry" | head -n 1)
+    t_dir_bad=$(awk -F'|' '$1 == "opt" && $3 == "dir" { print "x" }' "$registry")
+    if [ -n "$t_dir_bad" ]; then
+        printf '%s\n' "$t_service" >>"$work/keep"; report "app $t_service kept registry not private"; skipped=1
+    elif [ -z "$t_conf" ] || [ -z "$t_record" ]; then
+        printf '%s\n' "$t_service" >>"$work/remove"
+    else
+        t_valid=$(printf '%s\n' "$t_record" | cut -d'|' -f3)
+        t_why=$(printf '%s\n' "$t_record" | cut -d'|' -f4)
+        t_menu=$(printf '%s\n' "$t_record" | cut -d'|' -f8)
+        t_svc=$(printf '%s\n' "$t_record" | cut -d'|' -f9)
+        if [ "$t_valid" = yes ] && { [ -z "$t_menu" ] || [ "$t_svc" != "$t_service" ]; }; then
+            printf '%s\n' "$t_service" >>"$work/remove"
+        else
+            printf '%s\n' "$t_service" >>"$work/keep"
+            if [ "$t_valid" = no ]; then report "app $t_service kept invalid conf: $t_why"
+            else report "app $t_service kept conf not applied"; fi
+            skipped=1
+        fi
+    fi
+done <"$work/tracked"
+
+# --require: 0 when the service ends up as its conf asks, 5 otherwise. A conf
+# naming the service that was rejected or ignored never counts as satisfied.
+require_code() {
+    if awk -F'|' -v s="$require" '($1 == "opt" && $3 == "dir") || (($3 == "dup" || $1 == "etc") && $9 == s) { x = 1 } END { exit !x }' "$registry"; then
+        return 5
+    fi
+    while IFS='|' read -r q_kind q_file q_valid q_rest; do
+        [ "$q_kind" = opt ] && [ "$q_valid" = no ] || continue
+        if grep -qx "service=$require" "$optreg/$q_file" 2>/dev/null; then return 5; fi
+    done <"$registry"
+    if is_desired "$require" || awk -F'|' -v s="$require" '$1 == "opt" && $3 == "yes" && $8 != "" && $9 == s { x = 1 } END { exit !x }' "$registry"; then
+        [ -f "$work/next/apps/$require/installed" ] || return 5
+        if grep -Eq "^app $require (conflict|kept|skipped|legacy-pending)" "$work/report"; then return 5; fi
+        return 0
+    fi
+    [ ! -f "$work/next/apps/$require/installed" ] || return 5
+    return 0
+}
+final_code() {
+    if [ -n "$require" ]; then require_code; echo $?
+    elif [ "$skipped" = 1 ]; then echo 4
+    else echo 0
+    fi
+}
+
+# Nothing managed and nothing to manage: the normal boot without apps.
+if [ ! -s "$work/desired" ] && [ ! -s "$work/tracked" ]; then
+    code=$(final_code)
+    if [ "$code" = 0 ]; then write_status 0 ok; elif [ "$code" = 5 ]; then write_status 5 require-unmet; else write_status "$code" skipped; fi
+    exit "$code"
+fi
+
+# --- Environment (sync only; purge removes whatever was recorded).
+
+env_runtime= env_model= env_menu=
+detect_env() {
+    env_why=
+    product= version= rest=
+    [ -r "$root/etc/sw-versions" ] || { env_why='cannot read firmware version'; return 1; }
+    read -r product version rest <"$root/etc/sw-versions" || :
+    # The unlock records the confirmed model in the installed system. Prefer it:
+    # recovery must never query the EEPROM, and a live system gets the same value.
+    model=
+    if [ -f "$root/etc/ssh-unlock-model" ] && [ ! -L "$root/etc/ssh-unlock-model" ]; then
+        read -r model <"$root/etc/ssh-unlock-model" || :
+    fi
+    case "$model" in _[A-Z0-9]*) case "$model" in *[!A-Z0-9_]*) model= ;; esac ;; *) model= ;; esac
+    [ -n "$model" ] || model=$("$root/usr/sbin/readEeprom" -m 2>/dev/null) || { env_why='cannot read hardware model'; return 1; }
+    case "$model" in ''|*[!A-Za-z0-9_]*) env_why='unrecognized hardware model'; return 1 ;; esac
+    case "$product/$version" in
+        Braille_Reader/2.6.0_build5120)
+            env_runtime=commercial-2.6; env_menu=0.60
+            case "$model" in _APHBT20|_APHQT40|_HWBT20|_HWQT40|_NLSBR20|_HWBI20|_HWBI40) ;; *) env_why='unrecognized hardware model'; return 1 ;; esac ;;
+        NLS_eReader/3.0.1_build3486)
+            [ "$model" = _NLSBR20 ] || { env_why='stock NLS 3.0.1 requires model _NLSBR20'; return 1; }
+            env_runtime=nls-3.0.1; env_menu=0.44 ;;
+        NLS_eReader/3.1.0_build4432)
+            [ "$model" = _NLSBR20 ] || { env_why='stock NLS 3.1 requires model _NLSBR20'; return 1; }
+            env_runtime=nls-3.1
+            [ -f "$root/$root_menu" ] && [ ! -L "$root/$root_menu" ] || { env_why='root menu is missing'; return 1; }
+            env_menu=$(sed -n 's/^<version>\([^<]*\)<\/version>$/\1/p' "$root/$root_menu")
+            case "$env_menu" in ''|*[!0-9.]*) env_why='unsupported menu version'; return 1 ;; esac ;;
+        *) env_why='requires commercial Braille Reader 2.6.0 build 5120 or NLS eReader 3.0.1 build 3486 or 3.1.0 build 4432'; return 1 ;;
+    esac
+    env_model=$model
+}
+
+# A recorded environment that is not exactly three well-formed lines (for
+# example one truncated by a power loss) is treated as absent.
+env_valid() {
+    [ -f "$1" ] && [ ! -L "$1" ] && awk 'NR == 1 && /^runtime=[a-z0-9.-]+$/ { a++ } NR == 2 && /^model=[A-Za-z0-9_]+$/ { a++ }
+        NR == 3 && /^menu_version=[0-9.]+$/ { a++ } END { exit !(a == 3 && NR == 3) }' "$1"
+}
+
+# On an unsupported or changed environment, desired apps stay exactly as they
+# are; removals need no environment and still apply.
+env_ok=1 env_word=
+if [ "$command" = sync ] && [ -s "$work/desired" ]; then
+    if ! detect_env; then
+        env_ok=0 env_word=unsupported skipped=1
+        say "$env_why; apps are left as they are"
+        report "environment unsupported $env_why"
+    else
+        printf 'runtime=%s\nmodel=%s\nmenu_version=%s\n' "$env_runtime" "$env_model" "$env_menu" >"$work/env"
+        if [ -s "$work/tracked" ] && [ -e "$state/env" ] && ! env_valid "$state/env"; then
+            say 'recorded environment is unreadable; using the current one'
+            report "environment record rebuilt"
+        elif [ -s "$work/tracked" ] && [ -f "$state/env" ] && ! cmp -s "$state/env" "$work/env"; then
+            env_ok=0 env_word=environment-changed skipped=1
+            say 'firmware or model changed since the apps were generated; apps are left as they are (run purge to start over)'
+            report "environment changed $(tr '\n' ' ' <"$state/env")-> $(tr '\n' ' ' <"$work/env")"
+        fi
+    fi
+fi
+
+# --- Generation.
+
+gen_files() {
+    # gen_files DIR SERVICE DASH APP_ID EXEC
+    printf '#!/bin/sh\nexec %s\n' "$5" >"$1/1"
+    printf '<version>%s</version>\n<app id="%s"><type>app</type><exec>bread-%s</exec></app>\n' "$env_menu" "$4" "$3" >"$1/2"
+    cat >"$1/3" <<EOF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <policy user="root">
+    <allow own="com.humanware.app.$2"/>
+    <allow send_destination="com.humanware.app.$2"/>
+    <allow receive_sender="com.humanware.app.$2"/>
+  </policy>
+</busconfig>
+EOF
+}
+row_for() { printf '<app id="%s" xml="%s.xml" name="%s" locName="%s" active="true" optional="true" switchToOnBoot="false" bootFlags="3"/>' "$1" "$2" "$3" "$3"; }
+file_mode() { case "$1" in usr/bin/*) echo 755 ;; mnt/profile/*appmenu.xml) echo 600 ;; *) echo 644 ;; esac; }
+
+opn=0
+stage_write() {
+    # stage_write SOURCE RELATIVE OPSFILE
+    opn=$((opn+1))
+    cp "$1" "$work/stage/$opn" || fail 'cannot stage a file'
+    printf 'W|%s|%s|%s\n' "$opn" "$2" "$(file_mode "$2")" >>"$3"
+}
+stage_delete() {
+    opn=$((opn+1))
+    printf 'D|%s|%s|\n' "$opn" "$1" >>"$2"
+}
+
+# --- Menus.
+
+menu_awk='
+BEGIN { inproduct=0; selected=0; versions=0; opened=0; closed=0; found=0; clocks=0; ours=0; exact=0; olds=0; bad=0 }
+/<version>/ { value=$0; gsub(/^[ \t]*<version>|<\/version>[ \t]*$/, "", value); if (value!=menu_version) bad=1; versions++ }
+/<appmenu>/ { if ($0 !~ /^[ \t]*<appmenu>[ \t]*$/) bad=1; opened++ }
+/<\/appmenu>/ { if ($0 !~ /^[ \t]*<\/appmenu>[ \t]*$/) bad=1; closed++ }
+/<product/ {
+    if (inproduct || $0 !~ /^[ \t]*<product id="[A-Za-z0-9_]+">[ \t]*$/) bad=1;
+    inproduct=1; selected=($0 ~ ("id=\"" model "\"")); if(selected)found++;
+}
+/<app[ \t]/ { if (selected && $0 !~ /^[ \t]*<app [^<>]*\/>[ \t]*(<!--[ \t]*nls-editor:(Keypad|Keybrf)[ \t]*-->[ \t]*)?$/) bad=1 }
+selected && index($0, "id=\"" app_id "\"") {
+    ours++
+    if ($0 == entry) exact++
+    else if (old != "" && $0 == old) { olds++; if (mode == "replace") { print entry; next } }
+}
+selected && /<app id="com[.]humanware[.]clock"/ {
+    clocks++;
+    if (mode == "insert") print entry;
+}
+mode != "classify" { print }
+/<\/product>/ { if (!inproduct || $0 !~ /^[ \t]*<\/product>[ \t]*$/) bad=1; inproduct=0;selected=0 }
+END {
+    if (bad || versions!=1 || opened!=1 || closed!=1 || found!=1 || clocks!=1 || inproduct) bad=1
+    if (mode == "classify") {
+        if (ours == 0) r = "absent"; else if (ours > 1) r = "multiple"; else if (exact) r = "exact"; else if (olds) r = "old"; else r = "other"
+        print (bad ? "bad" : "good") " " r
+        exit 0
+    }
+    if (bad) exit 1
+    if (mode == "insert" && ours) exit 1
+    if (mode == "replace" && olds != 1) exit 1
+}'
+menu_run() {
+    # menu_run MODE FILE APP_ID ENTRY OLD
+    awk -v mode="$1" -v model="$env_model" -v menu_version="$env_menu" -v app_id="$3" -v entry="$4" -v old="$5" "$menu_awk" "$2"
+}
+
+# Sources each menu is classified and rebuilt from. An absent user menu is
+# synthesized from the root menu.
+menu_src_5= menu_src_6= synth_candidate=0
+if [ -f "$root/$root_menu" ] && [ ! -L "$root/$root_menu" ]; then menu_src_5=$root/$root_menu; fi
+if [ -f "$root/$user_menu" ] && [ ! -L "$root/$user_menu" ]; then menu_src_6=$root/$user_menu
+elif [ ! -e "$root/$user_menu" ] && [ ! -L "$root/$user_menu" ] && [ -n "$menu_src_5" ]; then menu_src_6=$menu_src_5; synth_candidate=1
+fi
+
+# --- Legacy adoption (Package Manager and Braille Shell integrate.sh).
+
+legacy_dir() {
+    case "$1" in
+        package_manager) echo opt/var/lib/package-manager/integration ;;
+        braille_shell) echo opt/var/lib/braille-shell/integration ;;
+        *) return 1 ;;
+    esac
+}
+legacy_activity() { case "$1" in package_manager) echo 1001 ;; braille_shell) echo 1004 ;; esac; }
+first_line() { la_value=; [ -f "$1" ] && [ ! -L "$1" ] && read -r la_value <"$1"; printf '%s' "$la_value"; }
+
+# adopt_legacy SERVICE DASH GENDIR ROW: 0 adopted (T set), 1 nothing legacy,
+# 2 not adoptable (a_why set).
+adopt_legacy() {
+    al_rel=$(legacy_dir "$1") || return 1
+    al_dir=$root/$al_rel
+    [ -e "$al_dir/installed" ] || return 1
+    safe_dir_chain opt opt/var opt/var/lib "${al_rel%/integration}" "$al_rel" && [ ! -L "$al_dir/installed" ] \
+        || { a_why='unsafe legacy state'; a_word=conflict; return 2; }
+    if [ ! -f "$al_dir/activity" ]; then a_why='legacy stock-slot integration; run its legacy-integrate.sh remove first'; a_word=legacy-pending; return 2; fi
+    a_word=conflict
+    [ "$(first_line "$al_dir/activity")" = "$(legacy_activity "$1")" ] && [ "$r_id" = "$(legacy_activity "$1")" ] \
+        || { a_why='legacy activity differs'; return 2; }
+    [ "$(first_line "$al_dir/runtime")" = "$env_runtime" ] && [ "$(first_line "$al_dir/model")" = "$env_model" ] \
+        && [ "$(first_line "$al_dir/menu_version")" = "$env_menu" ] || { a_why='legacy integration was made for another firmware or model'; return 2; }
+    [ "$(first_line "$al_dir/launcher")" = "bread-$2" ] || { a_why='legacy launcher differs'; return 2; }
+    for al_n in 1 2 3; do
+        cmp -s "$al_dir/managed.$al_n" "$3/$al_n" || { a_why='legacy integration differs from the generated files'; return 2; }
+    done
+    T=$work/legacy.$1
+    mkdir -p "$T" || fail 'cannot prepare legacy adoption'
+    for al_n in 1 2 3; do cp "$al_dir/managed.$al_n" "$T/managed.$al_n" || fail 'cannot read legacy state'; done
+    printf '%s\n' "$4" >"$T/row"
+    printf '%s\n' "$r_app_id" >"$T/app_id"
+    al_synth=0
+    [ ! -f "$al_dir/absent.6" ] || al_synth=1
+    a_legacy=$al_rel
+}
+
+# Removing an app's rows: only a line that is one self-closing <app/> element
+# carrying the id goes. rows_removable fails when any other line names it.
+remove_awk='
+{
+    if (index($0, "id=\"" app_id "\"")) {
+        if ($0 ~ /^[ \t]*<app [^<>]*\/>[ \t]*(<!--[^<>]*-->[ \t]*)?$/) { if (mode == "remove") next }
+        else bad = 1
+    }
+    if (mode == "remove") print
+}
+END { exit bad }'
+rows_removable() {
+    for rr_menu in "$menu_src_5" "$menu_src_6"; do
+        [ -z "$rr_menu" ] || awk -v mode=check -v app_id="$1" "$remove_awk" "$rr_menu" || return 1
+    done
+}
+
+# --- Plan each desired app.
+
+any_synth_legacy=0
+plan_app() {
+    S=$r_service
+    dash=$(printf '%s' "$S" | tr _ -)
+    a_why= a_word= a_tracked=0 a_legacy= a_div=0 a_changed=0 T=
+    g=$work/gen/$S
+    mkdir -p "$g" || fail 'cannot prepare generation'
+    gen_files "$g" "$S" "$dash" "$r_app_id" "$r_exec"
+    R=$(row_for "$r_app_id" "$S" "$r_menu")
+    if is_tracked "$S"; then
+        a_tracked=1; T=$state/apps/$S
+    else
+        adopt_legacy "$S" "$dash" "$g" "$R"
+        case $? in
+            0) a_tracked=1 ;;
+            2) if [ "$a_word" = legacy-pending ]; then report "app $S legacy-pending $a_why"
+               else report "app $S conflict $a_why"; fi
+               skipped=1; return 0 ;;
+        esac
+    fi
+    N=$work/napp/$S
+    rm -rf "$N"; mkdir -p "$N" || fail 'cannot prepare state'
+    a_ops=$work/ops.$S a_menu=$work/menuops.$S
+    : >"$a_ops"; : >"$a_menu"
+    i=0
+    for rel in "usr/bin/bread-$dash" "mnt/profile/appsConfigs/$S.xml" "etc/dbus-1/system.d/$dash.conf"; do
+        i=$((i+1))
+        printf '%s\n' "$rel" >>"$N/files"
+        target=$root/$rel
+        if ! path_safe "$rel"; then a_why="unsafe path /$rel"; break; fi
+        if [ "$a_tracked" = 1 ]; then
+            m=$T/managed.$i
+            if [ ! -e "$target" ]; then
+                stage_write "$g/$i" "$rel" "$a_ops"; cp "$g/$i" "$N/managed.$i"; a_changed=1
+            elif cmp -s "$target" "$m"; then
+                if ! cmp -s "$target" "$g/$i"; then stage_write "$g/$i" "$rel" "$a_ops"; a_changed=1; fi
+                cp "$g/$i" "$N/managed.$i"
+            elif cmp -s "$target" "$g/$i"; then
+                cp "$g/$i" "$N/managed.$i"
+            else
+                # Changed by the user: keep it, and keep the record it is compared with.
+                if [ -f "$m" ]; then cp "$m" "$N/managed.$i"; else : >"$N/managed.$i"; fi
+                a_div=1
+            fi
+        else
+            if [ -e "$target" ] || [ -L "$target" ]; then a_why="occupied /$rel"; break; fi
+            stage_write "$g/$i" "$rel" "$a_ops"; cp "$g/$i" "$N/managed.$i"; a_changed=1
+        fi
+    done
+    old=
+    old_app_id=
+    if [ -z "$a_why" ] && [ "$a_tracked" = 1 ]; then
+        old=$(cat "$T/row" 2>/dev/null)
+        old_app_id=$(cat "$T/app_id" 2>/dev/null)
+        [ "$old" != "$R" ] || old=
+    fi
+    if [ -z "$a_why" ]; then
+        for k in 5 6; do
+            eval "src=\$menu_src_$k"
+            if [ -z "$src" ]; then a_why='root menu is missing'; break; fi
+            set -- $(menu_run classify "$src" "$r_app_id" "$R" "$old")
+            m_struct=${1:-bad} m_row=${2:-other}
+            case "$m_row" in
+                exact) ;;
+                absent|old)
+                    [ "$m_struct" = good ] || { a_why="unsupported menu /$( [ "$k" = 5 ] && echo "$root_menu" || echo "$user_menu")"; break; }
+                    if [ "$m_row" = absent ]; then printf '%s|insert\n' "$k" >>"$a_menu"; a_changed=1
+                    else printf '%s|replace\n' "$k" >>"$a_menu"; a_changed=1; fi ;;
+                *)
+                    if [ "$a_tracked" = 1 ]; then a_div=1
+                    else a_why="menu row for $r_app_id is occupied"; break; fi ;;
+            esac
+        done
+    fi
+    if [ -n "$a_why" ]; then
+        report "app $S conflict $a_why"; skipped=1
+        rm -rf "$N"
+        # A tracked app keeps everything it had.
+        if [ "$a_tracked" = 1 ] && [ -z "$a_legacy" ]; then cp -R "$state/apps/$S" "$work/next/apps/$S" || fail 'cannot copy state'; fi
+        return 0
+    fi
+    # A changed activity leaves its old row behind otherwise.
+    if [ -n "$old_app_id" ] && [ "$old_app_id" != "$r_app_id" ]; then
+        if ! rows_removable "$old_app_id"; then
+            report "app $S conflict menu line for $old_app_id is not a single <app/> element"; skipped=1
+            rm -rf "$N"
+            cp -R "$state/apps/$S" "$work/next/apps/$S" || fail 'cannot copy state'
+            return 0
+        fi
+        printf 'remove-id|%s\n' "$old_app_id" >>"$work/menuops"
+    fi
+    while IFS='|' read -r k action; do
+        printf '%s|%s|%s|%s|%s\n' "$k" "$action" "$r_app_id" "$R" "$old" >>"$work/menuops"
+    done <"$a_menu"
+    cat "$a_ops" >>"$work/ops"
+    printf '%s\n' "$r_id" >"$N/activity"
+    printf '%s\n' "$r_app_id" >"$N/app_id"
+    printf '%s\n' "$R" >"$N/row"
+    printf '%s\n' "$r_file" >"$N/conf"
+    : >"$N/installed"
+    mv "$N" "$work/next/apps/$S" || fail 'cannot stage state'
+    if [ -n "$a_legacy" ]; then
+        printf '%s\n' "$a_legacy" >>"$work/legacy"
+        [ "$al_synth" = 0 ] || any_synth_legacy=1
+        report "app $S migrated"
+    elif [ "$a_tracked" = 0 ]; then report "app $S installed"
+    elif [ "$a_div" = 1 ]; then report "app $S diverged kept user changes"
+    elif [ "$a_changed" = 1 ]; then report "app $S updated"
+    else report "app $S ok"
+    fi
+}
+
+if [ "$command" = sync ]; then
+    while IFS='|' read -r r_service r_file r_id r_app_id r_exec r_menu; do
+        if [ "$env_ok" = 1 ]; then plan_app; continue; fi
+        if is_tracked "$r_service"; then
+            cp -R "$state/apps/$r_service" "$work/next/apps/$r_service" || fail 'cannot copy state'
+            report "app $r_service kept $env_word"
+        else
+            report "app $r_service skipped $env_word"
+        fi
+    done <"$work/desired"
+fi
+while IFS= read -r k_service; do
+    [ -n "$k_service" ] || continue
+    cp -R "$state/apps/$k_service" "$work/next/apps/$k_service" || fail 'cannot copy state'
+done <"$work/keep"
+
+# --- Plan removals.
+
+# A file a discarded journal had staged for this path, byte for byte.
+from_discarded() {
+    [ -n "$discarded" ] && [ -f "$discarded/ops" ] || return 1
+    while IFS='|' read -r fd_kind fd_n fd_rel fd_rest; do
+        [ "$fd_kind" = W ] && [ "$fd_rel" = "$1" ] || continue
+        cmp -s "$root/$1" "$discarded/new/$fd_n" && return 0
+    done <"$discarded/ops"
+    return 1
+}
+
+while IFS= read -r x_service; do
+    [ -n "$x_service" ] || continue
+    T=$state/apps/$x_service
+    x_app_id=$(cat "$T/app_id" 2>/dev/null)
+    if ! rows_removable "$x_app_id"; then
+        # Leave the menu and the files alone rather than cut a shared line.
+        cp -R "$T" "$work/next/apps/$x_service" || fail 'cannot copy state'
+        report "app $x_service conflict menu line for $x_app_id is not a single <app/> element"; skipped=1
+        continue
+    fi
+    i=0
+    while IFS= read -r rel; do
+        i=$((i+1))
+        [ -n "$rel" ] || continue
+        if ! path_safe "$rel"; then say "not removing unsafe path /$rel"; continue; fi
+        if [ -f "$root/$rel" ]; then
+            if cmp -s "$root/$rel" "$T/managed.$i" || from_discarded "$rel"; then stage_delete "$rel" "$work/ops"
+            else say "preserving changed file: /$rel"; fi
+        fi
+    done <"$T/files"
+    printf 'remove-id|%s\n' "$x_app_id" >>"$work/menuops"
+    report "app $x_service removed"
+done <"$work/remove"
+
+# --- Build the menus.
+
+next_has_apps=0
+set +f
+for na in "$work"/next/apps/*/installed; do [ -f "$na" ] && next_has_apps=1; done
+set -f
+apply_menu_ops() {
+    # apply_menu_ops K FILE: rewrites FILE in place.
+    while IFS='|' read -r mo_a mo_b mo_c mo_d mo_e; do
+        if [ "$mo_a" = remove-id ]; then
+            awk -v mode=remove -v app_id="$mo_b" "$remove_awk" "$2" >"$2.next" || return 1
+        elif [ "$mo_a" = "$1" ]; then
+            menu_run "$mo_b" "$2" "$mo_c" "$mo_d" "$mo_e" >"$2.next" || return 1
+        else
+            continue
+        fi
+        mv -f "$2.next" "$2" || return 1
+    done <"$work/menuops"
+}
+synth_now=0
+if [ -n "$menu_src_5" ] && [ -s "$work/menuops" ]; then
+    cp "$menu_src_5" "$work/menu.5" && apply_menu_ops 5 "$work/menu.5" || fail "cannot rebuild /$root_menu"
+    cmp -s "$work/menu.5" "$menu_src_5" || stage_write "$work/menu.5" "$root_menu" "$work/ops"
+fi
+if [ -n "$menu_src_6" ] && [ "$synth_candidate" = 0 ] && [ -s "$work/menuops" ]; then
+    cp "$menu_src_6" "$work/menu.6" && apply_menu_ops 6 "$work/menu.6" || fail "cannot rebuild /$user_menu"
+    cmp -s "$work/menu.6" "$menu_src_6" || stage_write "$work/menu.6" "$user_menu" "$work/ops"
+elif [ "$synth_candidate" = 1 ] && [ "$next_has_apps" = 1 ] && [ "$env_ok" = 1 ]; then
+    if [ -f "$work/menu.5" ]; then cp "$work/menu.5" "$work/menu.6"; else cp "$menu_src_5" "$work/menu.6"; fi || fail 'cannot synthesize the user menu'
+    if path_safe "$user_menu"; then stage_write "$work/menu.6" "$user_menu" "$work/ops"; synth_now=1
+    else fail "refusing unsafe path /$user_menu"; fi
+fi
+if [ "$next_has_apps" = 1 ]; then
+    if [ "$synth_now" = 1 ] || [ "$any_synth_legacy" = 1 ] || [ -f "$state/menus/synthesized" ]; then
+        : >"$work/next/menus/synthesized"
+    fi
+    if [ "$env_ok" = 1 ] && [ -f "$work/env" ]; then cp "$work/env" "$work/next/env" || fail 'cannot stage state'
+    elif [ -f "$state/env" ]; then cp "$state/env" "$work/next/env" || fail 'cannot stage state'
+    fi
+elif [ -f "$state/menus/synthesized" ] && [ "$synth_candidate" = 0 ] && [ -n "$menu_src_6" ] && [ -n "$menu_src_5" ]; then
+    # Remove the user menu bread-menu synthesized once no app needs it and it
+    # is unedited, that is, it still matches the root menu.
+    cu_user=$menu_src_6 cu_root=$menu_src_5
+    [ ! -f "$work/menu.6" ] || cu_user=$work/menu.6
+    [ ! -f "$work/menu.5" ] || cu_root=$work/menu.5
+    if cmp -s "$cu_user" "$cu_root" && path_safe "$user_menu"; then
+        grep -v "^W|[0-9]*|$user_menu|" "$work/ops" >"$work/ops.tmp"; mv -f "$work/ops.tmp" "$work/ops"
+        stage_delete "$user_menu" "$work/ops"
+    fi
+fi
+
+# --- Decide.
+
+state_same() {
+    ss_a=$(cd "$state" && find apps menus env -type f 2>/dev/null | sort)
+    ss_b=$(cd "$work/next" && find apps menus env -type f 2>/dev/null | sort)
+    [ "$ss_a" = "$ss_b" ] || return 1
+    old_ifs=$IFS
+    IFS='
+'
+    for ss_f in $ss_a; do
+        cmp -s "$state/$ss_f" "$work/next/$ss_f" || { IFS=$old_ifs; return 1; }
+    done
+    IFS=$old_ifs
+}
+
+code=$(final_code)
+word=ok
+[ "$code" = 0 ] || word=${env_word:-skipped}
+[ "$code" != 5 ] || word=require-unmet
+
+if [ ! -s "$work/ops" ] && [ ! -s "$work/legacy" ] && state_same; then
+    write_status "$code" "$word"
+    exit "$code"
+fi
+
+# Read-only filesystems: the last mount of / (and of /mnt/profile when it is
+# separately mounted) decides. Nothing is written when any target is read-only.
+mounts=${BREAD_MENU_MOUNTS:-$root/proc/mounts}
+mount_ro() {
+    [ -r "$mounts" ] || return 1
+    mr_options=$(awk -v mp="$1" '$2 == mp { o = $4 } END { print o }' "$mounts")
+    [ -n "$mr_options" ] || return 2
+    case ",$mr_options," in *,ro,*) return 0 ;; esac
+    return 1
+}
+read_only=
+while IFS='|' read -r o_kind o_n o_rel o_mode; do
+    case "$o_rel" in
+        mnt/profile/*)
+            mount_ro /mnt/profile; mr=$?
+            if [ "$mr" = 2 ]; then mount_ro /; mr=$?; fi ;;
+        *) mount_ro /; mr=$? ;;
+    esac
+    if [ "$mr" = 0 ]; then read_only=/$o_rel; break; fi
+done <"$work/ops"
+if [ -n "$read_only" ]; then
+    say "read-only filesystem at $read_only; changes apply after a reboot with it writable"
+    report "readonly $read_only"
+    write_status 3 read-only
+    log "read-only filesystem; nothing written"
+    exit 3
+fi
+
+# --- Transaction.
+
+have_sum_tool || fail 'needs sha256sum or cksum'
+mkdir "$journal" || fail 'cannot create the journal'
+in_txn=1
+mkdir "$journal/new" "$journal/before" || fail 'cannot prepare the journal'
+: >"$journal/ops.tmp" || fail 'cannot write the journal'
+while IFS='|' read -r o_kind o_n o_rel o_mode; do
+    if [ -f "$root/$o_rel" ]; then
+        cp -p "$root/$o_rel" "$journal/before/$o_n" || fail "cannot back up /$o_rel"
+        o_sum=$(file_sum "$journal/before/$o_n")
+        # The backup must equal the file it replaces.
+        [ "$(file_sum "$root/$o_rel")" = "$o_sum" ] || fail "/$o_rel changed while it was backed up"
+    else
+        : >"$journal/before/$o_n.absent" || fail 'cannot write the journal'
+        o_sum=absent
+    fi
+    o_new=-
+    if [ "$o_kind" = W ]; then
+        cp "$work/stage/$o_n" "$journal/new/$o_n" || fail 'cannot stage a file'
+        o_new=$(file_sum "$journal/new/$o_n")
+        [ "$(file_sum "$work/stage/$o_n")" = "$o_new" ] || fail 'staged file differs from its source'
+    fi
+    printf '%s|%s|%s|%s|%s|%s\n' "$o_kind" "$o_n" "$o_rel" "$o_mode" "$o_sum" "$o_new" >>"$journal/ops.tmp" || fail 'cannot write the journal'
+    case "$o_rel" in etc/dbus-1/system.d/*) reload=1 ;; esac
+done <"$work/ops"
+echo end >>"$journal/ops.tmp" || fail 'cannot write the journal'
+cp -R "$work/next" "$journal/next" || fail 'cannot stage the state'
+cp "$work/legacy" "$journal/legacy" || fail 'cannot write the journal'
+# Backups, staged files and the next state reach the disk before the ops list
+# that makes them authoritative, and the ops list before the first move.
+flush
+mv "$journal/ops.tmp" "$journal/ops" || fail 'cannot write the journal'
+flush
+apply_journal || fail 'cannot apply the changes'
+# Every target is on disk before the marker that forbids rolling them back.
+flush
+: >"$journal/swap" || fail 'cannot write the journal'
+flush
+step
+swap_state || fail 'cannot swap the state'
+flush
+finished=1
+retire_journal || say 'cannot remove the finished journal; the next run clears it'
+rmdir "$state/apps" "$state/menus" 2>/dev/null || :
+in_txn=0
+
+if [ "$reload" = 1 ]; then
+    if [ "$live" = 1 ]; then
+        if command -v dbus-send >/dev/null 2>&1; then
+            dbus-send --system --type=method_call --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1 || :
+        fi
+    elif [ -x "$root/usr/bin/dbus-send" ]; then
+        "$root/usr/bin/dbus-send" --system --type=method_call --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1 || :
+    fi
+fi
+write_status "$code" "$word"
+log "$command: result $code $word; $(grep -c . "$work/ops") file changes"
+[ "$boot" = 1 ] || [ "$live" = 0 ] || [ ! -s "$work/ops" ] || echo 'Menu changes take effect after a reboot.'
+exit "$code"

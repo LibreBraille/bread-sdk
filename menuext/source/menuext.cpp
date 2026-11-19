@@ -8,6 +8,8 @@
 // (its menu resolver runs there over libBaseApp's maps), baker after it (its
 // executable map is built there and read later in main). It finds the maps by content
 // in writable segments. Every failure leaves the process untouched.
+// In the stock file manager it instead routes registry-claimed file extensions
+// to their applications (see "File manager" below).
 #include "menuext.h"
 #include "sha256.h"
 
@@ -18,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -112,20 +115,25 @@ constexpr Pin pins[] = {
     {"1c6183bcd449bcdcdf075c592d04796fc348ab562d82312363c52235fe042755", "nls-3.0.1 patched appmenu"},
     {"24bc6c5dac9db7104b52bcd326c0ac16baea6e81545b4854400e0461aa7bb926", "nls-3.1.0 patched appmenu"},
     {"f4ed399de32d23206351365002a358efb20e6ca16748156803425b05c2485fc5", "commercial-2.6 patched appmenu"},
+    // Stock file managers (unpatched; only the open-file calls are interposed).
+    {"03afe62d19eda785807ae716c45e43629a93c327c816713fc826c073d33554f4", "nls-3.0.1 filemanager"},
+    {"2e1ac52c67d789e5f789af281dc1b4da0b18edcd12386856df1c68fb033148f1", "nls-3.1.0 filemanager"},
+    {"654f7090728f71162d962fe68bcaaee24b200239dbd1738fb0f23d2e6351e189", "commercial-2.6 filemanager"},
 };
 
 constexpr const char *default_dir = "/opt/etc/bread-menu/apps.d";
 constexpr size_t max_entries = 1024, max_file = 4096, max_nodes = 4096;
 
 bool debug_enabled;
-std::string status_text;
+// Function-local: hooks may log before this library's static initializers run.
+std::string &status_text() { static std::string text; return text; }
 
 void note(int priority, const char *format, ...) {
     char text[512];
     va_list args; va_start(args, format); vsnprintf(text, sizeof text, format, args); va_end(args);
     syslog(priority, "%s", text);
     if (debug_enabled) fprintf(stderr, "bread-menuext: %s\n", text);
-    status_text += text; status_text += '\n';
+    status_text() += text; status_text() += '\n';
 }
 
 // Readable address ranges from /proc/self/maps; every pointer is checked
@@ -220,12 +228,12 @@ size_t header_offset() {
     return reinterpret_cast<char *>(probe.end()._M_node) - reinterpret_cast<char *>(&probe);
 }
 
-bool sane_string(const Ranges &r, const std::string *s, std::string &out) {
+bool sane_string(const Ranges &r, const std::string *s, std::string &out, size_t limit = 256) {
     if (!r.ok(s, sizeof *s)) return false;
     // libstdc++ cxx11 layout: {char *p; size_t length; union{buf[16]; capacity}}.
     const char *p; size_t length;
     memcpy(&p, s, sizeof p); memcpy(&length, reinterpret_cast<const char *>(s) + sizeof p, sizeof length);
-    if (length > 256 || !r.ok(p, length + 1) || p[length]) return false;
+    if (length > limit || !r.ok(p, length + 1) || p[length]) return false;
     for (size_t i = 0; i < length; ++i) if (p[i] < 0x20 || p[i] > 0x7e) return false;
     out.assign(p, length);
     return true;
@@ -289,7 +297,7 @@ int scan_object(dl_phdr_info *info, size_t, void *data) {
 }
 
 bool valid_chars(const std::string &s, const char *extra) {
-    for (unsigned char ch : s) if (!isalnum(ch) && !strchr(extra, ch)) return false;
+    for (unsigned char ch : s) if (!isalnum(ch) && (!ch || !strchr(extra, ch))) return false;
     return true;
 }
 
@@ -304,21 +312,18 @@ bool parse_file(int dirfd, const char *name, menuext::Entry &e, std::string &why
     if (!info_fd(fd, st) || !S_ISREG(st.mode) || !secure(st)) why = "not a private regular file";
     else if ((n = read(fd, buf, max_file + 1)) < 0 || (size_t)n > max_file) why = "unreadable or too large";
     close(fd);
-    if (!why.empty()) return false;
-    buf[n] = 0;
-    std::string id;
-    for (char *line = strtok(buf, "\n"); line; line = strtok(nullptr, "\n")) {
-        if (!*line || *line == '#') continue;
-        char *eq = strchr(line, '=');
-        if (!eq) { why = "malformed line"; return false; }
-        *eq = 0; std::string key = line, value = eq + 1;
-        if (key == "id") id = value;
-        else if (key == "app_id") e.app_id = value;
-        else if (key == "name") e.name = value;
-        else if (key == "exec") e.exec = value;
-        else { why = "unknown key " + key; return false; }
-    }
-    return menuext::check_entry(id, e, why);
+    return why.empty() && menuext::parse_text(std::string(buf, static_cast<size_t>(n)), e, why);
+}
+
+std::string lower(std::string s) {
+    for (auto &ch : s) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    return s;
+}
+
+// Calls the next definition of an interposed firmware symbol (resolved once).
+template <class F> F next_symbol(F &cache, const char *name) {
+    if (!cache) cache = reinterpret_cast<F>(dlsym(RTLD_NEXT, name));
+    return cache;
 }
 
 void scrub_preload() {
@@ -422,7 +427,7 @@ void write_status(const char *process) {
     char tmp[300]; snprintf(tmp, sizeof tmp, "%s.%d", path, (int)getpid());
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
     if (fd < 0) return;
-    bool good = write(fd, status_text.data(), status_text.size()) == (ssize_t)status_text.size();
+    bool good = write(fd, status_text().data(), status_text().size()) == (ssize_t)status_text().size();
     close(fd);
     if (!good || rename(tmp, path)) unlink(tmp);
 }
@@ -431,6 +436,13 @@ void write_status(const char *process) {
 
 namespace menuext {
 
+// A launcher pin never admits the file manager, nor the reverse.
+const char *pin_label(const std::string &sha256, const char *process) {
+    const bool filemanager = !strcmp(process, "filemanager");
+    for (auto &p : pins) if (sha256 == p.sha256 && (strstr(p.label, "filemanager") != nullptr) == filemanager) return p.label;
+    return nullptr;
+}
+
 bool check_entry(const std::string &id, Entry &e, std::string &why) {
     unsigned long long v = 0;
     if (!parse_unsigned(id.data(), id.data() + id.size(), 10, max_id, v) || v < min_id) {
@@ -438,11 +450,157 @@ bool check_entry(const std::string &id, Entry &e, std::string &why) {
     }
     e.id = static_cast<unsigned>(v);
     if (e.app_id.size() < 3 || e.app_id.size() > 96 || !valid_chars(e.app_id, "._-") || e.app_id.rfind("com.humanware.", 0) == 0) { why = "bad app_id"; return false; }
+    // An org.bread. app_id ends in its canonical activity id, so a menu row cannot name another activity.
+    if (e.app_id.rfind("org.bread.", 0) == 0 && e.app_id.substr(e.app_id.find_last_not_of("0123456789") + 1) != std::to_string(e.id)) {
+        why = "org.bread. app_id must end in id"; return false;
+    }
     if (e.name.empty() || e.name.size() > 64 || !valid_chars(e.name, " ._-+()")) { why = "bad name"; return false; }
+    if (!e.menu.empty() || !e.service.empty()) {  // generated by bread-menu sync
+        if (e.menu.empty() || e.menu.size() > 64 || !valid_chars(e.menu, " ._-+()")) { why = "bad menu"; return false; }
+        if (e.service.empty() || e.service.size() > 48 || e.service[0] < 'a' || e.service[0] > 'z' ||
+            e.service.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos) { why = "bad service"; return false; }
+        if (e.app_id != "org.bread.menutest." + std::to_string(e.id)) { why = "menu requires app_id org.bread.menutest.<id>"; return false; }
+    }
     // Baker runs "DAEMONIZE_APPS=1 " + exec + "&" through /bin/sh: allow no metacharacters.
     if (e.exec.empty() || e.exec.size() > 400 || e.exec[0] != '/' || !valid_chars(e.exec, " _./=:+,@%-")) { why = "bad exec"; return false; }
     if (e.exec.back() != ' ') e.exec += ' ';
     return true;
+}
+
+bool parse_text(const std::string &text, Entry &e, std::string &why) {
+    e = Entry();
+    if (text.find('\0') != std::string::npos) { why = "NUL byte"; return false; }
+    static const char *const keys[] = {"id", "app_id", "name", "exec", "extensions", "extensions_mode", "menu", "service"};
+    constexpr unsigned count = sizeof keys / sizeof *keys, extensions_key = 4, mode_key = 5, menu_key = 6, service_key = 7;
+    std::string id, extensions, mode;
+    std::string *values[count] = {&id, &e.app_id, &e.name, &e.exec, &extensions, &mode, &e.menu, &e.service};
+    unsigned seen = 0;
+    for (size_t start = 0, end; start < text.size(); start = end + 1) {
+        if ((end = text.find('\n', start)) == std::string::npos) end = text.size();
+        if (end == start || text[start] == '#') continue;
+        size_t eq = text.find('=', start);
+        if (eq >= end) { why = "malformed line"; return false; }
+        std::string key = text.substr(start, eq - start);
+        unsigned k = 0;
+        while (k < count && key != keys[k]) ++k;
+        if (k == count) { why = "unknown key " + key; return false; }
+        if (seen & 1u << k) { why = "duplicate key " + key; return false; }
+        seen |= 1u << k; *values[k] = text.substr(eq + 1, end - eq - 1);
+    }
+    const bool menu = seen & 1u << menu_key, service = seen & 1u << service_key;
+    if (menu != service) { why = menu ? "menu without service" : "service without menu"; return false; }
+    if (menu && e.menu.empty()) { why = "bad menu"; return false; }
+    if (service && e.service.empty()) { why = "bad service"; return false; }
+    return check_entry(id, e, why) &&
+           parse_extensions(seen & 1u << extensions_key ? &extensions : nullptr, seen & 1u << mode_key ? &mode : nullptr, e, why);
+}
+
+// extensions=.txt|.brf (each "." plus 1-15 of [a-z0-9_+-] after lowercasing, at
+// most 32, no duplicates); extensions_mode=fallback (default) or override.
+bool parse_extensions(const std::string *extensions, const std::string *mode, Entry &e, std::string &why) {
+    e.extensions.clear(); e.override_extensions = false;
+    if (mode) {
+        if (!extensions) { why = "extensions_mode without extensions"; return false; }
+        if (*mode == "override") e.override_extensions = true;
+        else if (*mode != "fallback") { why = "bad extensions_mode"; return false; }
+    }
+    if (!extensions) return true;
+    std::string list = lower(*extensions);
+    if (list.empty()) { why = "empty extensions"; return false; }
+    for (size_t start = 0;;) {
+        size_t bar = list.find('|', start);
+        std::string item = list.substr(start, bar == std::string::npos ? std::string::npos : bar - start);
+        if (item.size() < 2 || item.size() > max_extension_length || item[0] != '.' || !valid_chars(item.substr(1), "_+-")) {
+            e.extensions.clear(); why = "bad extension"; return false;
+        }
+        if (std::find(e.extensions.begin(), e.extensions.end(), item) != e.extensions.end()) {
+            e.extensions.clear(); why = "duplicate extension " + item; return false;
+        }
+        if (e.extensions.size() >= max_extensions) { e.extensions.clear(); why = "too many extensions"; return false; }
+        e.extensions.push_back(item);
+        if (bar == std::string::npos) return true;
+        start = bar + 1;
+    }
+}
+
+Claims build_claims(const std::vector<Entry> &entries, std::vector<std::string> &notes) {
+    Claims claims;
+    for (auto &e : entries)
+        for (auto &x : e.extensions) {
+            auto it = claims.find(x);
+            if (it == claims.end()) { claims[x] = {e.id, e.override_extensions}; continue; }
+            if (e.override_extensions && !it->second.override_) {
+                notes.push_back("override by " + std::to_string(e.id) + " replaces fallback " + std::to_string(it->second.id) + " for " + x);
+                it->second = {e.id, true};
+            } else {
+                notes.push_back("ignored " + x + " from " + std::to_string(e.id) + "; claimed by " + std::to_string(it->second.id));
+            }
+        }
+    return claims;
+}
+
+ExtSet split_extensions(const std::string &list) {
+    ExtSet out;
+    for (size_t start = 0; start <= list.size();) {
+        size_t bar = list.find('|', start);
+        if (bar == std::string::npos) bar = list.size();
+        if (bar > start) out.insert(lower(list.substr(start, bar - start)));
+        start = bar + 1;
+    }
+    return out;
+}
+
+void apply_claims(const Claims &claims, const std::map<std::string, ExtSet> &fresh_stock,
+                  std::map<std::string, std::string> &lists, FileTypes &state) {
+    for (auto &model : lists) {
+        auto known = state.stock.find(model.first);
+        if (known == state.stock.end()) {
+            auto fresh = fresh_stock.find(model.first);
+            known = state.stock.emplace(model.first, fresh != fresh_stock.end() ? fresh->second : ExtSet{}).first;
+        }
+        ExtSet present = split_extensions(model.second);
+        auto &remap = state.remap[model.first];
+        for (auto &c : claims) {
+            // A fallback never displaces a stock application for this model.
+            if (!c.second.override_ && known->second.count(c.first)) continue;
+            remap[c.first] = c.second.id;
+            if (present.insert(c.first).second) model.second += (model.second.empty() ? "" : "|") + c.first;
+        }
+    }
+    // Models only the editor or notes cover still veto unclaimed launches.
+    for (auto &f : fresh_stock) state.stock.emplace(f.first, f.second);
+}
+
+int launch_target(const FileTypes &state, const std::string *model, int id, const std::string &argument) {
+    if (id != 1 && id != 3 && id != 29) return id;  // Keypad, book reader, notes
+    std::string path = argument;
+    if (path.compare(0, 8, "content=") == 0) path.erase(0, 8);
+    if (!path.empty() && path.front() == '"') path.erase(0, 1);
+    if (!path.empty() && path.back() == '"') path.pop_back();
+    size_t slash = path.rfind('/'), dot = path.rfind('.');
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return id;
+    std::string ext = lower(path.substr(dot));
+    if (model) {
+        auto m = state.remap.find(*model);
+        if (m == state.remap.end()) return id;
+        auto x = m->second.find(ext);
+        return x == m->second.end() ? id : static_cast<int>(x->second);
+    }
+    // Unknown model: only an unambiguous mapping applies. A model whose stock
+    // application opens this extension unclaimed disagrees with any mapping.
+    for (auto &m : state.stock) {
+        if (!m.second.count(ext)) continue;
+        auto r = state.remap.find(m.first);
+        if (r == state.remap.end() || !r->second.count(ext)) return id;
+    }
+    long found = -1;
+    for (auto &m : state.remap) {
+        auto x = m.second.find(ext);
+        if (x == m.second.end()) continue;
+        if (found >= 0 && found != static_cast<long>(x->second)) return id;
+        found = x->second;
+    }
+    return found >= 0 ? static_cast<int>(found) : id;
 }
 
 std::vector<Entry> load_registry(const char *dir) {
@@ -466,7 +624,7 @@ std::vector<Entry> load_registry(const char *dir) {
         bool dup = false;
         for (auto &o : out) if (o.id == e.id || o.app_id == e.app_id) dup = true;
         if (dup) { note(LOG_ERR, "rejected %s: duplicate id or app_id", n.c_str()); continue; }
-        out.push_back(e);
+        out.push_back(std::move(e));  // Entry copies would import GLIBCXX_3.4.29
     }
     closedir(d);
     return out;
@@ -530,43 +688,71 @@ Result inject(const std::vector<Entry> &entries, const char *process, const std:
     return result;
 }
 
-void run(const char *process) {
+// Shared start: disable marker and executable pin. False leaves the process stock.
+static bool admit(const char *process, std::string &dir, std::string &parent, std::string &digest) {
     debug_enabled = getenv("BREAD_MENUEXT_DEBUG") != nullptr;
     openlog("bread-menuext", LOG_PID, LOG_USER);
-    const char *dir = getenv("BREAD_MENUEXT_DIR");
-    if (!dir || !*dir) dir = default_dir;
-    std::string base = dir;
-    std::string parent = base.substr(0, base.find_last_of('/'));
-    if (exists(parent + "/disable")) { note(LOG_WARNING, "disabled by %s/disable", parent.c_str()); write_status(process); return; }
+    const char *d = getenv("BREAD_MENUEXT_DIR");
+    dir = d && *d ? d : default_dir;
+    parent = dir.substr(0, dir.find_last_of('/'));
+    if (exists(parent + "/disable")) { note(LOG_WARNING, "disabled by %s/disable", parent.c_str()); return false; }
     Sha256 hash; unsigned char bytes[4096]; ssize_t n;
     int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) { note(LOG_ERR, "cannot read executable"); write_status(process); return; }
+    if (fd < 0) { note(LOG_ERR, "cannot read executable"); return false; }
     while ((n = read(fd, bytes, sizeof bytes)) > 0 || (n < 0 && errno == EINTR)) for (ssize_t i = 0; i < n; ++i) hash.put(bytes[i]);
     close(fd);
-    std::string digest = hash.finish();
-    const char *label = nullptr;
-    for (auto &p : pins) if (digest == p.sha256) label = p.label;
+    digest = hash.finish();
+    const char *label = pin_label(digest, process);
     if (!label && !exists(parent + "/allow-unpinned")) {
-        note(LOG_WARNING, "unrecognized %s %s; inert", process, digest.c_str()); write_status(process); return;
+        note(LOG_WARNING, "unrecognized %s %s; inert", process, digest.c_str()); return false;
     }
     note(LOG_INFO, "%s (%s)", process, label ? label : "unpinned, allowed");
-    if (!start_guard(parent, process)) { write_status(process); return; }
-    auto entries = load_registry(dir);
+    return true;
+}
+
+// apps.d plus the system registry; false when the two collide.
+static bool load_all(const std::string &dir, std::vector<Entry> &entries) {
+    entries = load_registry(dir.c_str());
     // Firmware-installed applications keep their records on the system
     // partition, independently of the Entware storage mount in recovery.
     const char *system = getenv("BREAD_MENUEXT_SYSTEM_DIR");
-    if (!system && base == default_dir) system = "/etc/bread-menu/apps.d";
+    if (!system && dir == default_dir) system = "/etc/bread-menu/apps.d";
     if (system && *system) {
-        for (const auto &entry : load_registry(system)) {
+        for (auto &entry : load_registry(system)) {
             bool collision = false;
             for (const auto &other : entries)
                 if (other.id == entry.id || other.app_id == entry.app_id) collision = true;
-            if (collision) { note(LOG_ERR, "duplicate system activity %u; registry rejected", entry.id); write_status(process); return; }
-            entries.push_back(entry);
+            if (collision) { note(LOG_ERR, "duplicate system activity %u; registry rejected", entry.id); return false; }
+            entries.push_back(std::move(entry));
         }
     }
-    inject(entries, process, digest);
+    return true;
+}
+
+void run(const char *process) {
+    std::string dir, parent, digest;
+    std::vector<Entry> entries;
+    if (admit(process, dir, parent, digest) && start_guard(parent, process) && load_all(dir, entries))
+        inject(entries, process, digest);
     write_status(process);
+}
+
+// The file manager is launched on demand, so it gets neither map injection nor
+// the start guard (short runs would otherwise exhaust it). Only the registry's
+// file-type claims are loaded; empty claims mean the hooks stay pass-through.
+static Claims load_file_types() {
+    std::string dir, parent, digest;
+    std::vector<Entry> entries;
+    Claims claims;
+    if (admit("filemanager", dir, parent, digest) && load_all(dir, entries)) {
+        std::vector<Entry> typed;
+        for (auto &e : entries) if (!e.extensions.empty()) typed.push_back(std::move(e));
+        std::vector<std::string> notes;
+        claims = build_claims(typed, notes);
+        for (auto &n : notes) note(LOG_WARNING, "%s", n.c_str());
+        note(LOG_INFO, "%zu application(s) claim %zu extension(s)", typed.size(), claims.size());
+    }
+    return claims;
 }
 
 }  // namespace menuext
@@ -640,6 +826,209 @@ extern "C" __attribute__((visibility("default"))) void _ZN13AppMenuConfig10parse
 
 __attribute__((constructor)) static void menuext_ctor() { inject_phase("ctor"); }
 
+// File manager. Every open-file action in the stock filemanager runs one handler
+// (docs/research.md, "File manager"): getDefaultAppsConfigs() returns a
+// std::map<std::string, AppConfig> by value, GetModelNameStringInternal() names
+// the model, AppConfig::get_extensions() gives the editor, book reader and notes
+// lists per model, and launchWithArgument(id, "content=" + path) starts the
+// hardcoded activity 1, 3 or 29. Registry claims are appended to the book
+// reader's lists so the handler accepts the file, and the launch is redirected
+// by extension. Outside the file manager, and whenever setup failed, every hook
+// only calls the real function.
+namespace {
+// Stands for the std::map<std::string, AppConfig> that getDefaultAppsConfigs
+// returns by value. Its user-provided destructor makes callers pass a hidden
+// result pointer (r0 on ARM, x8 on AArch64, rdi on x86-64) whatever the ABI,
+// and C++17 guaranteed elision lets the real function construct the caller's
+// map in that storage. Nothing here ever copies or destroys one.
+struct Configs {
+    explicit Configs(void (*build)(void *)) { build(this); }
+    Configs(const Configs &) = delete;
+    ~Configs() {}
+};
+using ConfigsFn = Configs (*)();
+using ModelFn = std::string (*)(int model);
+using ExtensionsFn = const void *(*)(const void *config);
+using LaunchFn = uintptr_t (*)(void *self, const int *id, const std::string *argument, bool, bool);
+#define CONFIGS_SYMBOL "_ZN18MainMenuAppsConfig21getDefaultAppsConfigsB5cxx11Ev"
+#define MODEL_SYMBOL "_Z26GetModelNameStringInternalB5cxx119ModelType"
+#define EXTENSIONS_SYMBOL "_ZNK9AppConfig14get_extensionsB5cxx11Ev"
+#define LAUNCH_SYMBOL "_ZN8hwcommon21DBusActivityMngrProxy18launchWithArgumentERKiRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbb"
+ConfigsFn real_configs; ModelFn real_model; ExtensionsFn real_extensions; LaunchFn real_launch;
+
+pthread_mutex_t fm_lock = PTHREAD_MUTEX_INITIALIZER;
+// Constructed on first use (under fm_lock): a firmware library constructor may
+// call a hook before this library's own static initializers have run.
+struct FmState {
+    bool tried = false, active = false, logged = false, have_model = false;
+    menuext::Claims claims;
+    menuext::FileTypes types;
+    std::string model;
+};
+FmState &fm() { static FmState state; return state; }
+const char *const stock_apps[] = {"com.humanware.editor", "com.humanware.book_reader", "com.humanware.notes"};
+using StrMap = std::map<std::string, std::string>;
+// Map nodes hold the links, then the key string, then the value (an opaque
+// AppConfig in the configs map: node+40 on ARM).
+constexpr size_t key_offset = sizeof(std::_Rb_tree_node_base), value_offset = key_offset + sizeof(std::string);
+#if defined(__arm__) && !defined(__aarch64__)
+static_assert(value_offset == 40, "AppConfig at node+40 on the reader");
+#endif
+
+bool is_filemanager() {
+    static int cached = -1;
+    if (cached < 0) cached = !strcmp(current_process(), "filemanager");
+    return cached;
+}
+
+// In-order nodes of a std::map of any key/value type, after the same link
+// checks validate() applies. node_size is the readable size each node needs.
+bool tree_nodes(const Ranges &r, void *map, size_t node_size, std::vector<std::_Rb_tree_node_base *> &out) {
+    auto *h = reinterpret_cast<std::_Rb_tree_node_base *>(static_cast<char *>(map) + header_offset());
+    if (!r.ok(h, sizeof *h + sizeof(size_t))) return false;
+    size_t count; memcpy(&count, reinterpret_cast<char *>(h) + sizeof *h, sizeof count);
+    if (count > max_nodes) return false;
+    if (!count) return !h->_M_parent;
+    auto *root = h->_M_parent;
+    if (!r.ok(root, node_size) || root->_M_parent != h) return false;
+    std::vector<std::_Rb_tree_node_base *> stack;
+    std::_Rb_tree_node_base *n = root;
+    while (n || !stack.empty()) {
+        while (n) {
+            if (!r.ok(n, node_size) || stack.size() > 64) return false;
+            if (n->_M_left && (!r.ok(n->_M_left, node_size) || n->_M_left->_M_parent != n)) return false;
+            if (n->_M_right && (!r.ok(n->_M_right, node_size) || n->_M_right->_M_parent != n)) return false;
+            stack.push_back(n); n = n->_M_left;
+        }
+        n = stack.back(); stack.pop_back();
+        if (out.size() >= count) return false;
+        out.push_back(n);
+        n = n->_M_right;
+    }
+    return out.size() == count && out.front() == h->_M_left && out.back() == h->_M_right;
+}
+
+const std::string *node_string(std::_Rb_tree_node_base *n, size_t offset) {
+    return reinterpret_cast<const std::string *>(reinterpret_cast<char *>(n) + offset);
+}
+
+// The extension map of one AppConfig, checked before it is used as a StrMap.
+StrMap *extension_map(const Ranges &r, const void *config) {
+    void *m = const_cast<void *>(real_extensions(config));
+    std::vector<std::_Rb_tree_node_base *> nodes;
+    if (!r.ok(m, sizeof(StrMap)) || !tree_nodes(r, m, value_offset + sizeof(std::string), nodes)) return nullptr;
+    std::string text;
+    for (auto *n : nodes)
+        if (!sane_string(r, node_string(n, key_offset), text) || !sane_string(r, node_string(n, value_offset), text, 4096)) return nullptr;
+    return static_cast<StrMap *>(m);
+}
+
+// Called with fm_lock held: load the claims and resolve the real functions once.
+bool fm_ready() {
+    FmState &s = fm();
+    if (s.tried) return s.active;
+    s.tried = true;
+    try {
+        s.claims = menuext::load_file_types();
+        if (!s.claims.empty()) {
+            s.active = next_symbol(real_configs, CONFIGS_SYMBOL) && next_symbol(real_model, MODEL_SYMBOL) &&
+                       next_symbol(real_extensions, EXTENSIONS_SYMBOL) && next_symbol(real_launch, LAUNCH_SYMBOL);
+            if (!s.active) note(LOG_ERR, "file manager functions not found; stock behaviour");
+        }
+    } catch (...) { s.active = false; }
+    write_status("filemanager");
+    return s.active;
+}
+
+bool fm_enabled() {
+    if (!is_filemanager()) return false;
+    pthread_mutex_lock(&fm_lock);
+    bool active = fm_ready();
+    pthread_mutex_unlock(&fm_lock);
+    return active;
+}
+
+// Called with fm_lock held, on the caller's freshly returned configs map.
+void fm_inject(void *configs) {
+    Ranges r;
+    std::vector<std::_Rb_tree_node_base *> nodes;
+    if (!r.load() || !tree_nodes(r, configs, value_offset + sizeof(void *), nodes)) { note(LOG_ERR, "unexpected application configs; unchanged"); return; }
+    StrMap *lists[3] = {};
+    std::string key;
+    for (auto *n : nodes) {
+        if (!sane_string(r, node_string(n, key_offset), key)) { note(LOG_ERR, "unexpected application id; unchanged"); return; }
+        for (int i = 0; i < 3; ++i)
+            if (key == stock_apps[i] && !(lists[i] = extension_map(r, reinterpret_cast<char *>(n) + value_offset))) {
+                note(LOG_ERR, "unexpected %s extensions; unchanged", stock_apps[i]); return;
+            }
+    }
+    if (!lists[1]) { if (!fm().logged) note(LOG_ERR, "no book reader configuration; unchanged"); fm().logged = true; return; }
+    std::map<std::string, menuext::ExtSet> stock;
+    for (auto *l : lists)
+        if (l) for (auto &kv : *l) { auto s = menuext::split_extensions(kv.second); stock[kv.first].insert(s.begin(), s.end()); }
+    StrMap updated(lists[1]->begin(), lists[1]->end());
+    menuext::apply_claims(fm().claims, stock, updated, fm().types);
+    for (auto &kv : updated) {
+        auto it = lists[1]->find(kv.first);
+        if (it != lists[1]->end() && it->second != kv.second) it->second = kv.second;
+    }
+    if (!fm().logged) {
+        fm().logged = true;
+        for (auto &kv : *lists[1]) note(LOG_INFO, "book reader %s: %s", kv.first.c_str(), kv.second.c_str());
+        write_status("filemanager");
+    }
+}
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) Configs menuext_configs() __asm__(CONFIGS_SYMBOL);
+extern "C" __attribute__((visibility("default"))) std::string menuext_model(int model) __asm__(MODEL_SYMBOL);
+extern "C" __attribute__((visibility("default")))
+uintptr_t menuext_launch(void *self, const int *id, const std::string *argument, bool a, bool b) __asm__(LAUNCH_SYMBOL);
+
+// result is the caller's storage for the returned map.
+static void build_configs(void *result) {
+    ConfigsFn real = next_symbol(real_configs, CONFIGS_SYMBOL);
+    if (!real) { syslog(LOG_ERR, "bread-menuext: getDefaultAppsConfigs not found"); return; }
+    new (result) Configs(real());
+    if (fm_enabled()) {
+        pthread_mutex_lock(&fm_lock);
+        try { fm_inject(result); } catch (...) {}
+        pthread_mutex_unlock(&fm_lock);
+    }
+}
+
+Configs menuext_configs() { return Configs(build_configs); }
+
+std::string menuext_model(int model) {
+    ModelFn real = next_symbol(real_model, MODEL_SYMBOL);
+    if (!real) { syslog(LOG_ERR, "bread-menuext: GetModelNameStringInternal not found"); return std::string(); }
+    std::string name = real(model);
+    if (fm_enabled()) {
+        pthread_mutex_lock(&fm_lock);
+        try { fm().model = name; fm().have_model = true; } catch (...) {}
+        pthread_mutex_unlock(&fm_lock);
+    }
+    return name;
+}
+
+uintptr_t menuext_launch(void *self, const int *id, const std::string *argument, bool a, bool b) {
+    LaunchFn real = next_symbol(real_launch, LAUNCH_SYMBOL);
+    if (!real) { syslog(LOG_ERR, "bread-menuext: launchWithArgument not found"); return 0; }
+    int target = *id;
+    if (fm_enabled()) {
+        pthread_mutex_lock(&fm_lock);
+        try {
+            target = menuext::launch_target(fm().types, fm().have_model ? &fm().model : nullptr, *id, *argument);
+            if (target != *id) {
+                note(LOG_INFO, "open %s: activity %d -> %d", argument->c_str(), *id, target);
+                write_status("filemanager");
+            }
+        } catch (...) { target = *id; }
+        pthread_mutex_unlock(&fm_lock);
+    }
+    return target == *id ? real(self, id, argument, a, b) : real(self, &target, argument, a, b);
+}
+
 static int hooked_main(int argc, char **argv, char **envp) {
     inject_phase("post");
     return real_main(argc, argv, envp);
@@ -652,5 +1041,6 @@ __libc_start_main(MainFn main, int argc, char **argv, void (*init)(), void (*fin
     real_main = main;
     scrub_preload();
     inject_phase("pre");
+    fm_enabled();  // file manager: load claims and write status even if nothing is opened
     return real(hooked_main, argc, argv, init, fini, rtld_fini, stack_end);
 }
