@@ -49,3 +49,53 @@ int main() {
                             '-ldl', '-pthread', '-o', str(binary)], check=True)
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
+
+
+@unittest.skipUnless(os.name == 'posix' and shutil.which('g++') and shutil.which('gcc'),
+                     'requires Linux C/C++ toolchain')
+class NativeFocusArguments(unittest.TestCase):
+    """Baker's launch argument through the firmware's own onFocusGetWithArgument slot.
+
+    tests/runtime-focus-arguments.cpp fakes PlatformBaseApp's primary, key and
+    focus vtables and BaseApp::onResumeEvent for every pinned profile."""
+    @classmethod
+    def setUpClass(cls):
+        sdk = ROOT / 'runtime/bread-app-runtime/source'
+        cls.work = tempfile.TemporaryDirectory(prefix='focus-arguments-')
+        cls.addClassCleanup(cls.work.cleanup)
+        work = Path(cls.work.name)
+        app = work / 'app.o'
+        subprocess.run(['gcc', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-I' + str(sdk),
+                        '-c', str(ROOT / 'tests/runtime-focus-arguments-app.c'), '-o', str(app)], check=True)
+        cls.binary = work / 'focus-arguments'
+        subprocess.run(['g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-subobject-linkage',
+                        '-I' + str(sdk), str(ROOT / 'tests/runtime-focus-arguments.cpp'),
+                        str(sdk / 'native_keys.cpp'), str(app), '-rdynamic', '-ldl', '-pthread',
+                        '-o', str(cls.binary)], check=True)
+
+    def group(self, name):
+        result = subprocess.run([str(self.binary), name], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    def test_argument_reaches_app_through_native_focus_handler(self):
+        # content="<path>" parsed by the (fake) firmware -> bread_app_argument 1/unquoted;
+        # unknown key 0; original onFocusGet called, BaseApp::onFocusGetWithArgument not;
+        # a plain resume or a pause leaves no arguments.
+        self.group('focus')
+
+    def test_argument_waits_for_native_dialog_and_survives_nested_resume(self):
+        # Relaunch while a native dialog is current: delivered at the STATE when it
+        # returns to the root, not at a later round trip; nested resume keeps the
+        # newer arguments; quoted values keep spaces.
+        self.group('delivery')
+
+    def test_oversized_arguments_record_nothing(self):
+        result = self.group('limits')
+        self.assertIn('focus arguments rejected', result.stderr)
+
+    def test_small_capacity_reports_needed_size(self):
+        self.group('capacity')
+
+    def test_unexpected_primary_vtable_fails_closed(self):
+        self.group('mismatch')

@@ -34,6 +34,14 @@ int brt_claim_name(BrtRuntime *, const char *service_name);
 int brt_set_rows(BrtRuntime *, const BrtRow *, size_t);
 int brt_set_label(BrtRuntime *, size_t, const char *);
 int brt_state(BrtRuntime *, BrtState *);
+/* Baker's launch argument, as the firmware's own ArgumentParser split it
+ * (key=value items, quotes stripped). It belongs to the focus_epoch at the end
+ * of the resume that delivered it or, if a native dialog was current then, to
+ * the epoch when that dialog returns to the root. Any later root refocus (a
+ * native dialog returning) has no argument. 1 copies the NUL-terminated value;
+ * 0 the current epoch has no such key, or the app is not focused; -1 invalid
+ * request or capacity below value length + 1. */
+int brt_focus_argument(BrtRuntime *, const char *key, char *value, size_t capacity);
 /* Native toolkit cache revision, including language/profile/table changes. */
 int brt_translation_revision(BrtRuntime *, uint32_t *);
 int brt_start(BrtRuntime *); /* The explicit Baker registration boundary. */

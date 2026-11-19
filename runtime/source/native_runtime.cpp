@@ -10,6 +10,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <exception>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -36,6 +37,8 @@ using bread_native::Profile;
 using bread_native::profiles;
 thread_local std::string error;
 using Shared = std::shared_ptr<void>;
+/* Firmware Args is this map (cxx11 ABI, 64-byte nodes, value at +40). */
+using Arguments = std::map<std::string, std::string>;
 constexpr const char *label_ctor = "_ZN5LabelC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE";
 constexpr const char *app_ctor = "_ZN15PlatformBaseAppC1ERN5sdbus11IConnectionEPKcibN8hwcommon24ActivityManagerEventTypeE";
 constexpr const char *container_ctor = "_ZN9ContainerC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEP7BaseAppPS_St10shared_ptrI5LabelE";
@@ -86,6 +89,7 @@ struct BrtRuntime {
     std::array<void*,44> root_table{};
     std::array<void*,5> key_table{};
     std::array<void*,6> focus_table{};
+    std::array<void*,53> primary_table{};  // >= 2 + profile->primary_slots (44/50/51)
     std::vector<Action> actions;
     std::vector<uint32_t> activated;
     std::vector<BrtInput> inputs;
@@ -100,6 +104,17 @@ struct BrtRuntime {
     unsigned native_depth = 0, focus_transition = 0;
     uint64_t focus_epoch = 0;
     uint64_t focus_serial = 0;
+    /* Baker's launch argument, parsed by the firmware, for the resume whose
+     * focus_serial is argument_serial. Like native onFocusGetWithArgument it is
+     * delivered once: it belongs to argument_epoch, the focus_epoch at the end
+     * of that resume, or, if a native dialog was current then (argument_pending),
+     * of the root refocus when that dialog returns. Any later root refocus
+     * advances focus_epoch and reports no argument. resume_serial is the serial
+     * of the innermost resume in progress, so an outer resume's older
+     * arguments cannot replace a nested resume's. */
+    Arguments arguments;
+    uint64_t argument_serial = 0, argument_epoch = 0, resume_serial = 0;
+    bool argument_pending = false;
     int display_fd = -1;
     uint64_t generation = 0;
     const uint32_t *translation_revision = nullptr;
@@ -111,6 +126,7 @@ struct BrtRuntime {
     void (*original_root_focus)(void*) = nullptr;
     void (*original_resume)(void*,const std::string&) = nullptr;
     void (*original_pause)(void*,const int&) = nullptr;
+    bool (*original_focus_get)(void*) = nullptr;
     int (*command)(void*,const void*,const char*,char*,size_t) = bread_native_command;
     void (*combination_ctor)(void*,const void*) = nullptr;
     void (*combination_destroy)(void*) = nullptr;
@@ -248,7 +264,7 @@ struct BrtRuntime {
     }
     static void resume(void *observer, const std::string &argument) {
         auto self = instance; if (!self) return;
-        uint64_t serial;
+        uint64_t serial, outer;
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             self->focused = false; ++self->native_depth;
@@ -256,14 +272,28 @@ struct BrtRuntime {
             ++self->focus_epoch;
             serial = ++self->focus_serial;
             self->inputs.clear(); ++self->surface_epoch;
+            /* An empty argument leaves this focus without arguments; a non-empty
+             * one reaches focus_arguments through native onFocusGetWithArgument. */
+            self->arguments.clear(); self->argument_serial = serial; self->argument_pending = false;
+            outer = self->resume_serial; self->resume_serial = serial;
         }
         try { self->original_resume(observer, argument); }
-        catch (...) { self->finish_native(true); throw; }
+        catch (...) {
+            { std::lock_guard<std::recursive_mutex> lock(self->ui_mutex); self->resume_serial = outer; }
+            self->finish_native(true); throw;
+        }
         self->finish_native(true);
         std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+        self->resume_serial = outer;
         /* A synchronous native call can dispatch a newer pause reentrantly.
          * Completing the older resume must not restore stale SDK focus. */
-        if (!self->closing && serial == self->focus_serial) self->focused = true;
+        if (!self->closing && serial == self->focus_serial) {
+            self->focused = true;
+            /* With a native dialog current, the app sees this focus only when
+             * the dialog returns to the root; deliver the argument then. */
+            if (self->root_current) self->argument_epoch = self->focus_epoch;
+            else self->argument_pending = true;
+        }
     }
     static void pause(void *observer, const int &activity) {
         auto self = instance; if (!self) return;
@@ -291,14 +321,64 @@ struct BrtRuntime {
         try {self->original_root_focus(container);}
         catch (...) {self->finish_native();throw;}
         self->finish_native();
+        std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+        if (self->argument_pending && !self->closing && self->root_current &&
+            self->argument_serial == self->focus_serial) {
+            self->argument_epoch = self->focus_epoch; self->argument_pending = false;
+        }
+    }
+    /* Replaces primary onFocusGetWithArgument, which BaseApp::onResumeEvent calls
+     * with ArgumentParser::parse(argument) for a non-empty argument. Stock apps
+     * that take arguments override it; the BaseApp default would run bookshelf
+     * logic. Record the pairs, then focus exactly like an empty argument.
+     * No exception escapes except thread cancellation (abi::__forced_unwind),
+     * which must keep unwinding. It is not noexcept: that would terminate. */
+    static bool focus_arguments(void *app, Arguments &args) {
+        auto self = instance; if (!self) return true;
+        const char *problem = args.size() > 32 ? "more than 32 pairs" : nullptr;
+        for (const auto &pair : args) {
+            if (problem) break;
+            if (pair.first.empty() || pair.first.size() > 64 || pair.first.find('\0') != std::string::npos) problem = "invalid key";
+            else if (pair.second.size() > 4096 || pair.second.find('\0') != std::string::npos) problem = "invalid value";
+        }
+        try {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            /* Only the innermost resume in progress owns the arguments; a
+             * reentrant pause or a completed nested resume superseded others. */
+            if (!self->closing && self->resume_serial == self->focus_serial && self->argument_serial == self->focus_serial) {
+                self->arguments.clear();
+                if (!problem) self->arguments = args;
+            }
+        } catch (abi::__forced_unwind &) { throw; }
+        catch (...) {
+            problem = "copy failed";
+            try { std::lock_guard<std::recursive_mutex> lock(self->ui_mutex); self->arguments.clear(); } catch (...) {}
+        }
+        if (problem) std::fprintf(stderr, "native host: focus arguments rejected: %s\n", problem);
+        try { return self->original_focus_get(app); }
+        catch (abi::__forced_unwind &) { throw; }
+        catch (...) { std::fputs("native host: onFocusGet failed\n", stderr); return true; }
     }
     void install_guards() {
         auto key_vptr = reinterpret_cast<void***>(static_cast<char*>(app) + 176);
         auto focus_vptr = reinterpret_cast<void***>(static_cast<char*>(app) + 184);
         auto root_vptr = static_cast<void***>(root.get());
+        auto app_vptr = static_cast<void***>(app);
         if (reinterpret_cast<intptr_t>((*key_vptr)[-2]) != -176 ||
-            reinterpret_cast<intptr_t>((*focus_vptr)[-2]) != -184 || (*root_vptr)[-2])
+            reinterpret_cast<intptr_t>((*focus_vptr)[-2]) != -184 || (*root_vptr)[-2] || (*app_vptr)[-2] ||
+            profile->primary_slots + 2 > static_cast<int>(primary_table.size()) ||
+            std::max(profile->focus_get_slot, profile->focus_args_slot) >= profile->primary_slots)
             throw std::runtime_error("native observer/root metadata mismatch");
+        /* The primary slots must be BaseApp's own focus handlers; compare without
+         * the Thumb bit, which relocated vtable words and dlsym both carry. */
+        auto same = [](void *a, void *b) {
+            return (reinterpret_cast<uintptr_t>(a) & ~uintptr_t(1)) == (reinterpret_cast<uintptr_t>(b) & ~uintptr_t(1));
+        };
+        if (!same((*app_vptr)[profile->focus_get_slot], symbol<void*>(libraries[0], "_ZN7BaseApp10onFocusGetEv")) ||
+            !same((*app_vptr)[profile->focus_args_slot], symbol<void*>(libraries[0], "_ZN7BaseApp22onFocusGetWithArgumentER4Args")))
+            throw std::runtime_error("native observer/root metadata mismatch");
+        std::copy(*app_vptr - 2, *app_vptr + profile->primary_slots, primary_table.begin());
+        original_focus_get = reinterpret_cast<bool(*)(void*)>(primary_table[profile->focus_get_slot + 2]);
         std::copy(*key_vptr - 2, *key_vptr + 3, key_table.begin());
         std::copy(*focus_vptr - 2, *focus_vptr + 4, focus_table.begin());
         std::copy(*root_vptr - 2, *root_vptr + 42, root_table.begin());
@@ -309,14 +389,15 @@ struct BrtRuntime {
         /* Both pinned Container tables: onFocus vptr slot28/table word30,
          * NLS relocation135bb8, Braille Reader 2.6 154708. Slot0 is onValidate. */
         original_root_focus = reinterpret_cast<void(*)(void*)>(root_table[30]);
-        if (!original_key || !original_resume || !original_pause || !original_root_key || !original_root_focus)
+        if (!original_key || !original_resume || !original_pause || !original_root_key || !original_root_focus || !original_focus_get)
             throw std::runtime_error("native observer/root callback absent");
         key_table[4] = reinterpret_cast<void*>(key);
         focus_table[4] = reinterpret_cast<void*>(resume); focus_table[5] = reinterpret_cast<void*>(pause);
         root_table[33] = reinterpret_cast<void*>(root_key);
         root_table[30] = reinterpret_cast<void*>(root_focus);
+        primary_table[profile->focus_args_slot + 2] = reinterpret_cast<void*>(focus_arguments);
         *key_vptr = key_table.data() + 2; *focus_vptr = focus_table.data() + 2;
-        *root_vptr = root_table.data() + 2;
+        *root_vptr = root_table.data() + 2; *app_vptr = primary_table.data() + 2;
     }
     static bool activate(void *prompt) noexcept {
         auto self = instance;
@@ -536,6 +617,19 @@ extern "C" int brt_state(BrtRuntime *self, BrtState *state) {
         *state = {self->generation, self->focused ? 1 : 0, self->root_current ? 1 : 0,
             self->native_depth, self->focus_transition, self->focus_epoch};
         return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_focus_argument(BrtRuntime *self, const char *key, char *value, size_t capacity) {
+    try {
+        error.clear(); if (!self || !key || !value) throw std::runtime_error("invalid focus argument request");
+        self->check(); std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+        if (self->closing || !self->focused || self->focus_transition || self->argument_serial != self->focus_serial ||
+            self->argument_epoch != self->focus_epoch) return 0;
+        auto found = self->arguments.find(key);
+        if (found == self->arguments.end()) return 0;
+        size_t needed = found->second.size() + 1;
+        if (capacity < needed) throw std::runtime_error("focus argument needs " + std::to_string(needed) + " bytes");
+        std::memcpy(value, found->second.c_str(), needed); return 1;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_translation_revision(BrtRuntime *self, uint32_t *revision) {

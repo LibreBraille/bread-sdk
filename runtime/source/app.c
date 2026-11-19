@@ -134,6 +134,10 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
  return decode_text(self,input,&state);
 }
 int bread_app_state(BreadApp *self,BrtState *state){return self?brt_state(self->native,state):-1;}
+int bread_app_argument(BreadApp *self,const char *key,char *value,size_t capacity){
+ if(!self){error("invalid app");return -1;}
+ int result=brt_focus_argument(self->native,key,value,capacity);if(result<0)error(brt_error());return result;
+}
 size_t bread_app_content_width(BreadApp *self,int busy,int percent){return self?bread_view_content_width(self->view,busy,percent):0;}
 int bread_app_present(BreadApp *self,const BreadAppFrame *row,size_t *extent,size_t *occupied){
  if(extent)*extent=0;
