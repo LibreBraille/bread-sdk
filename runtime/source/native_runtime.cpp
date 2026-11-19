@@ -776,7 +776,7 @@ static int request_focus(BrtRuntime *self, int activity) {
     } catch (const std::exception &e) { error=e.what(); return -1; }
 }
 extern "C" int brt_home(BrtRuntime *self) { return request_focus(self, 0); }
-/* Activity is a menu activity ID; the menu starts its application if needed. */
+/* Focus a menu activity. The menu does not start an application that is not running. */
 extern "C" int brt_focus(BrtRuntime *self, int activity) { return request_focus(self, activity); }
 extern "C" int brt_try_close(BrtRuntime *self) {
     try {

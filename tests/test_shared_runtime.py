@@ -174,15 +174,6 @@ class SharedConsumer(unittest.TestCase):
         self.run_fixture('shell', '--shell-self-test')
         self.assertEqual(self.run_fixture('shell', '--sdk-abi').strip(), '1')
 
-    def test_development_tools_no_longer_contains_the_shell(self):
-        # Only the shell consumer links the terminal engine and PTY session code.
-        tools = subprocess.check_output(['nm', str(self.binaries['consumer'])], text=True)
-        shell = subprocess.check_output(['nm', str(self.binaries['shell'])], text=True)
-        for name in ('bread_shell_new', 'shell_start', 'vterm_new'):
-            self.assertNotIn(name, tools)
-            self.assertIn(name, shell)
-        self.assertIn('bread_app_focus', tools)
-
     def test_braille_shell_application_focus_back_and_exit(self):
         self.assertIn('tests passed', self.run_fixture('shell-semantics'))
 

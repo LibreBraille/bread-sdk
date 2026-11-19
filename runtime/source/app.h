@@ -33,7 +33,7 @@ int bread_app_present(BreadApp *,const BreadAppFrame *,size_t *extent,size_t *oc
 size_t bread_app_content_width(BreadApp *,int busy,int percent);
 int bread_app_backtranslate(BreadApp *,unsigned dots,uint32_t *,size_t);
 int bread_app_home(BreadApp *);
-/* Move focus to another menu activity, such as a packaged application. */
+/* Move focus to another running menu activity, such as a packaged application. */
 int bread_app_focus(BreadApp *,int activity);
 /* 0 closed; 1 native handlers still unwinding, poll and retry. */
 int bread_app_close(BreadApp *);
