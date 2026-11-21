@@ -67,7 +67,9 @@ int brt_claim_name(BrtRuntime *, const char *service_name);
  * speaks in its message catalog (gettext domain "br", in the device's language), as it does for
  * its own apps: text that is one of its message ids comes out translated ("Mess_Confirm" is "ok"
  * in English, "Mess_Cancel" "cancel"), and anything else as is. Its ids all look like
- * "Mess_EndOfFile", so ordinary text is not affected. */
+ * "Mess_EndOfFile", so ordinary text is not affected. Which ids exist depends on the firmware
+ * version (the Bread SDK's app.h names general-purpose ones found on both as BREAD_TEXT_*);
+ * brt_translate looks one up. */
 #define BRT_NO_PARENT UINT32_MAX
 /* NAME is the firmware's internal name for the container, seen only in its logs: the firmware
  * shows and speaks rows, never a container title. */
@@ -144,6 +146,12 @@ int brt_poll_event(BrtRuntime *, int milliseconds, BrtEvent *);
  * still queued there are dropped), BRT_TOAST_LOG sets logged. Applied at once (not queued). */
 enum BrtToastFlags { BRT_TOAST_FLUSH = 1, BRT_TOAST_LOG = 2 };
 int brt_toast(BrtRuntime *, const char *text, int feedback, unsigned flags);
+/* ID (a firmware message id, see TEXT AND TRANSLATION) as the firmware shows it in braille
+ * (SPEECH 0) or speaks it (SPEECH 1: a few ids have spoken wording, "U S B" for "usb"), in the
+ * device's language, into BUFFER (SIZE bytes, NUL-terminated, truncated to fit). Returns the
+ * text's full length in bytes, like snprintf. Text that is not a message id on this firmware
+ * comes back unchanged, so an unchanged result means the id is not available. */
+int brt_translate(BrtRuntime *, const char *id, int speech, char *buffer, size_t size);
 /* ROWS AND WIDGETS of a list container (the root, or one from brt_create_container). Rows are
  * addressed by display index: action rows and widgets together, in the order shown. */
 /* Replace every row; toggles, text fields and choices are removed too. The cursor keeps its

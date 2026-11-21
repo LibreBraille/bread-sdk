@@ -232,6 +232,9 @@ int main() {
     assert(brt_close_container(&rt, 61) == 1);
     assert(brt_close_container(&rt, 0) == -1);                              // nothing to return to
     assert(brt_toast(&rt, "x", 0, 4) == -1 && brt_toast(&rt, "x", -1, 0) == -1);
+    char text[8];
+    assert(brt_translate(&rt, nullptr, 0, text, sizeof text) == -1);
+    assert(brt_translate(&rt, "Mess_Confirm", 0, nullptr, 8) == -1);         // no buffer for 8 bytes
     rt.profile = classic;
     assert(classic->wait_bytes == 288 && classic->wait_progress == 236 && classic->wait_words == 44);
     assert(brt_add_status(&rt, 5, 83, "1 of 9", BRT_STATUS_DIFF) == -1);    // 3.1 only

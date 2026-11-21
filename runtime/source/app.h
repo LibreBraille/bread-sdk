@@ -91,6 +91,83 @@ int bread_app_set_status(BreadApp *,uint32_t screen,uint32_t id,const char *text
 /* A toast from the firmware's notification centre, shown over whatever is current, also while
  * the app is in the background (see brt_toast): FLAGS BRT_TOAST_FLUSH, BRT_TOAST_LOG. */
 int bread_app_toast(BreadApp *,const char *text,int feedback,unsigned flags);
+/* TEXT. The firmware translates any label that is one of its message ids into the device's
+ * language (see TEXT AND TRANSLATION in native_runtime.h). These general-purpose ids are in
+ * Braille Reader 2.6 and NLS eReader 3.1, with their English text; for example
+ * bread_app_ask(app, 5, "Delete this note?", BREAD_TEXT_DELETE, BREAD_TEXT_CANCEL, 0). Generated
+ * by bread-uitest's scripts/message-ids.py sdk, which also lists all of a firmware's ids. */
+/* Answers */
+#define BREAD_TEXT_OK              "Mess_Confirm"          /* ok */
+#define BREAD_TEXT_CANCEL          "Mess_Cancel"           /* cancel */
+#define BREAD_TEXT_YES             "Mess_Yes"              /* yes */
+#define BREAD_TEXT_NO              "Mess_No"               /* no */
+#define BREAD_TEXT_ACCEPT          "Mess_Accept"           /* accept */
+/* States */
+#define BREAD_TEXT_ON              "Mess_On"               /* on */
+#define BREAD_TEXT_OFF             "Mess_Off"              /* off */
+#define BREAD_TEXT_ENABLED         "Mess_Enabled"          /* enabled */
+#define BREAD_TEXT_DISABLED        "Mess_Disabled"         /* disabled */
+#define BREAD_TEXT_SELECTED        "Mess_Selected"         /* selected */
+#define BREAD_TEXT_DEFAULT         "Mess_Default"          /* default */
+#define BREAD_TEXT_ALL             "Mess_All"              /* all */
+#define BREAD_TEXT_NONE            "Mess_None"             /* none */
+#define BREAD_TEXT_ALWAYS          "Mess_Always"           /* always */
+#define BREAD_TEXT_NEVER           "Mess_Never"            /* never */
+#define BREAD_TEXT_EMPTY           "Mess_Empty"            /* empty */
+#define BREAD_TEXT_UNKNOWN         "Mess_Unknown"          /* unknown */
+/* Actions */
+#define BREAD_TEXT_SAVE            "Mess_Save"             /* save */
+#define BREAD_TEXT_DELETE          "Mess_Delete"           /* delete */
+#define BREAD_TEXT_CLOSE           "Mess_Close"            /* close */
+#define BREAD_TEXT_OPEN            "Mess_Open"             /* open */
+#define BREAD_TEXT_NEW             "Mess_New"              /* new */
+#define BREAD_TEXT_RENAME          "Mess_Rename"           /* rename */
+#define BREAD_TEXT_COPY            "Mess_Copy"             /* copy */
+#define BREAD_TEXT_CUT             "Mess_Cut"              /* cut */
+#define BREAD_TEXT_PASTE           "Mess_Paste"            /* paste */
+#define BREAD_TEXT_SEARCH          "Mess_Search"           /* search */
+#define BREAD_TEXT_DOWNLOAD        "Mess_Download"         /* download */
+#define BREAD_TEXT_START           "Mess_Start"            /* start */
+#define BREAD_TEXT_STOP            "Mess_Stop"             /* stop */
+#define BREAD_TEXT_NEXT            "Mess_Next"             /* next */
+#define BREAD_TEXT_PREVIOUS        "Mess_Previous"         /* previous */
+#define BREAD_TEXT_BACK            "Mess_Back"             /* back */
+#define BREAD_TEXT_MENU            "Mess_Menu"             /* menu */
+/* Progress and results */
+#define BREAD_TEXT_PLEASE_WAIT     "Mess_PleaseWait"       /* please wait */
+#define BREAD_TEXT_LOADING         "Mess_Loading"          /* loading */
+#define BREAD_TEXT_DOWNLOADING     "Mess_Downloading"      /* downloading */
+#define BREAD_TEXT_COMPLETED       "Mess_Completed"        /* completed */
+#define BREAD_TEXT_FAILED          "Mess_Failed"           /* failed */
+#define BREAD_TEXT_ERROR           "Mess_Error"            /* error */
+#define BREAD_TEXT_SAVED           "Mess_Saved"            /* saved */
+#define BREAD_TEXT_DELETED         "Mess_Deleted"          /* deleted */
+#define BREAD_TEXT_COPIED          "Mess_Copied"           /* copied */
+#define BREAD_TEXT_CREATED         "Mess_Created"          /* created */
+#define BREAD_TEXT_NO_RESULTS      "Mess_NoResults"        /* no results */
+#define BREAD_TEXT_EMPTY_LIST      "Mess_EmptyList"        /* empty list */
+#define BREAD_TEXT_FILE_NOT_FOUND  "Mess_FileNotFound"     /* file not found */
+#define BREAD_TEXT_NOT_AVAILABLE   "Mess_NotAvailable"     /* not available */
+#define BREAD_TEXT_NOT_SUPPORTED   "Mess_NotSupported"     /* Not supported */
+#define BREAD_TEXT_ALREADY_EXISTS  "Mess_AlreadyExists"    /* already exists */
+/* Fields */
+#define BREAD_TEXT_NAME            "Mess_Name"             /* name */
+#define BREAD_TEXT_TITLE           "Mess_Title"            /* title */
+#define BREAD_TEXT_AUTHOR          "Mess_Author"           /* author */
+#define BREAD_TEXT_DATE            "Mess_Date"             /* date */
+#define BREAD_TEXT_TIME            "Mess_Time"             /* time */
+#define BREAD_TEXT_SIZE            "Mess_Size"             /* size */
+#define BREAD_TEXT_VERSION         "Mess_Version"          /* version */
+#define BREAD_TEXT_VOLUME          "Mess_Volume"           /* volume */
+#define BREAD_TEXT_PASSWORD        "Mess_Password"         /* password */
+#define BREAD_TEXT_USERNAME        "Mess_Username"         /* username */
+/* Reading */
+#define BREAD_TEXT_TOP             "Mess_TopOfFile"        /* top */
+#define BREAD_TEXT_BOTTOM          "Mess_EndOfFile"        /* bottom */
+/* ID (a BREAD_TEXT_* or any firmware message id) as the firmware shows it (SPEECH 0) or speaks it
+ * (SPEECH 1), in the device's language, like snprintf: see brt_translate. An unchanged result
+ * means this firmware has no such id. */
+int bread_app_translate(BreadApp *,const char *id,int speech,char *buffer,size_t size);
 /* 0 closed; 1 native handlers still unwinding, poll and retry. */
 int bread_app_close(BreadApp *);
 const char *bread_app_error(void);

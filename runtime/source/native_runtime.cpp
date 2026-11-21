@@ -1527,6 +1527,22 @@ struct BrtRuntime {
                 (app, &message, sound, queue, logging);
         }
     }
+    /* ID resolved as the firmware resolves a label for braille (HWLabel / Label::getBrailleString,
+     * from the "br" catalog) or for speech (getTTSString, which prefers "br_tts", the spoken
+     * wording: "U S B" rather than "usb"), in the device's language. Text that is not a message id
+     * comes back as it is. */
+    std::string translate_now(const std::string &id, bool speech) {
+        if (profile->hwlabel) {
+            void *l = make_hwlabel(id.c_str());
+            struct Free { void *p; ~Free() { dispose(p, 1); } } free_label{l};   // its deleting destructor
+            return symbol<std::string(*)(const void*)>(libraries[2], speech
+                ? "_ZNK7HWLabel12getTTSStringB5cxx11Ev" : "_ZNK7HWLabel16getBrailleStringB5cxx11Ev")(l);
+        }
+        Shared l = label(id.c_str());
+        if (speech)     /* true would append a speech-engine pause tag ("\\pau=300\\") */
+            return symbol<std::string(*)(const void*,bool)>(libraries[2], "_ZNK5Label12getTTSStringB5cxx11Eb")(l.get(), false);
+        return symbol<std::string(*)(const void*)>(libraries[2], "_ZNK5Label16getBrailleStringB5cxx11Ev")(l.get());
+    }
     /* Make a container current (at the next poll, see flush). A message's timeout starts and a
      * dialog's sound plays when it is shown, as with the firmware's own. */
     void show_now(const std::shared_ptr<Container> &node) {
@@ -2210,6 +2226,19 @@ extern "C" int brt_close_container(BrtRuntime *self, uint32_t id) {
         return self->enqueue([self, serial] {
             if (auto node = self->node_by_serial(serial)) self->close_container_now(node);
         }, serial);
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_translate(BrtRuntime *self, const char *id, int speech, char *buffer, size_t size) {
+    try {
+        error.clear(); if (!self || !id || (!buffer && size)) throw std::runtime_error("invalid translation");
+        self->check();
+        std::string text = self->translate_now(id, speech != 0);
+        if (text.size() > INT32_MAX) throw std::runtime_error("translation too long");
+        if (size) {
+            size_t n = std::min(text.size(), size - 1);
+            std::memcpy(buffer, text.data(), n); buffer[n] = 0;
+        }
+        return static_cast<int>(text.size());
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_toast(BrtRuntime *self, const char *text, int feedback, unsigned flags) {

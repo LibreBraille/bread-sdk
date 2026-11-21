@@ -266,6 +266,7 @@ int bread_app_set_wait(BreadApp *self,uint32_t screen,const char *message){NATIV
 int bread_app_progress(BreadApp *self,uint32_t screen,unsigned done,unsigned total){NATIVE(brt_set_progress(self->native,screen,done,total));}
 int bread_app_step(BreadApp *self,uint32_t screen,const char *text){NATIVE(brt_set_step(self->native,screen,text));}
 int bread_app_toast(BreadApp *self,const char *text,int feedback,unsigned flags){NATIVE(brt_toast(self->native,text,feedback,flags));}
+int bread_app_translate(BreadApp *self,const char *id,int speech,char *buffer,size_t size){NATIVE(brt_translate(self->native,id,speech,buffer,size));}
 #undef NATIVE
 int bread_app_close(BreadApp *self){
  if(!self)return 0;
