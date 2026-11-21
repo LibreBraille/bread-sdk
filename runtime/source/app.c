@@ -223,6 +223,10 @@ int bread_app_ask_choice(BreadApp *self,uint32_t screen,const BrtRow *rows,size_
  if(!room(self))return -1;
  return over(self,screen,0,brt_create_ask_choice(self->native,screen,top(self),"bread choice",rows,count,initial));
 }
+int bread_app_document(BreadApp *self,uint32_t screen,const char *text){
+ if(!room(self))return -1;
+ return over(self,screen,0,brt_create_document(self->native,screen,top(self),"bread document",text));
+}
 int bread_app_pop(BreadApp *self,uint32_t screen){
  if(!self)return -1;
  int i=stacked(self,screen);
@@ -252,6 +256,8 @@ int bread_app_text_value(BreadApp *self,uint32_t screen,uint32_t id,char *buffer
 int bread_app_add_choice(BreadApp *self,uint32_t screen,uint32_t id,const char *label,const char *const *options,size_t count,size_t initial){NATIVE(brt_add_choice(self->native,screen,id,label,options,count,initial));}
 int bread_app_set_choice(BreadApp *self,uint32_t screen,uint32_t id,size_t index){NATIVE(brt_set_choice(self->native,screen,id,index));}
 int bread_app_choice_value(BreadApp *self,uint32_t screen,uint32_t id){NATIVE(brt_choice_value(self->native,screen,id));}
+int bread_app_add_status(BreadApp *self,uint32_t screen,uint32_t id,const char *text,unsigned flags){NATIVE(brt_add_status(self->native,screen,id,text,flags));}
+int bread_app_set_status(BreadApp *self,uint32_t screen,uint32_t id,const char *text,int announce){NATIVE(brt_set_status(self->native,screen,id,text,announce));}
 #undef NATIVE
 int bread_app_close(BreadApp *self){
  if(!self)return 0;

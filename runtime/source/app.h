@@ -46,6 +46,8 @@ int bread_app_message(BreadApp *,uint32_t screen,const char *text,unsigned timeo
 int bread_app_ask(BreadApp *,uint32_t screen,const char *question,const char *confirm,const char *cancel,int feedback);
 /* A list of choices; choosing one answers with its row id and index. */
 int bread_app_ask_choice(BreadApp *,uint32_t screen,const BrtRow *rows,size_t count,size_t initial);
+/* Long read-only text to read through (the firmware's document reader); Exit closes it. */
+int bread_app_document(BreadApp *,uint32_t screen,const char *text);
 int bread_app_pop(BreadApp *,uint32_t screen);
 /* The top screen's id. */
 uint32_t bread_app_top(BreadApp *);
@@ -76,6 +78,9 @@ int bread_app_text_value(BreadApp *,uint32_t screen,uint32_t id,char *buffer,siz
 int bread_app_add_choice(BreadApp *,uint32_t screen,uint32_t id,const char *label,const char *const *options,size_t count,size_t initial);
 int bread_app_set_choice(BreadApp *,uint32_t screen,uint32_t id,size_t index);
 int bread_app_choice_value(BreadApp *,uint32_t screen,uint32_t id);
+/* Status rows (see brt_add_status): FLAGS BRT_STATUS_DIFF; ANNOUNCE speaks a focused row's update. */
+int bread_app_add_status(BreadApp *,uint32_t screen,uint32_t id,const char *text,unsigned flags);
+int bread_app_set_status(BreadApp *,uint32_t screen,uint32_t id,const char *text,int announce);
 /* 0 closed; 1 native handlers still unwinding, poll and retry. */
 int bread_app_close(BreadApp *);
 const char *bread_app_error(void);

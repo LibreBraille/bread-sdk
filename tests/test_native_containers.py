@@ -205,6 +205,30 @@ int main() {
     assert(brt_remove_row(&rt, 5, 3) == -1);
     rt.pending.clear(); rt.native_depth = 0;
 
+    // Status rows and documents: sizes, validation, paragraphs.
+    assert(nls31->status_bytes == 120 && nls31->status_words == 27 && nls31->diff_bytes == 240 &&
+           nls31->document_bytes == 456 && nls31->document_words == 53);
+    const bread_native::Profile *classic = nullptr;
+    for (const auto &candidate : bread_native::profiles) if (!std::strcmp(candidate.name, "braille-reader-2.6")) classic = &candidate;
+    assert(classic && classic->status_bytes == 112 && classic->diff_bytes == 0 && classic->document_bytes == 448);
+    rt.native_depth = 1;
+    assert(brt_add_status(&rt, 5, 80, "Ready", 0) == 1 && brt_add_status(&rt, 5, 81, "1 of 9", BRT_STATUS_DIFF) == 1);
+    assert(brt_add_status(&rt, 5, 80, "Again", 0) == -1);                    // ids shared with widgets
+    assert(brt_add_status(&rt, 5, 82, "x", 2) == -1);                        // unknown flag
+    assert(brt_set_status(&rt, 5, 80, "Done", 1) == 1 && brt_set_status(&rt, 5, 99, "x", 1) == -1);
+    assert(brt_create_document(&rt, 60, BRT_NO_PARENT, "Help", "text") == -1);   // needs a parent
+    assert(brt_create_document(&rt, 60, 0, "Help", "One\nTwo") == 1);
+    assert(brt_set_document(&rt, 60, "Three") == 1 && brt_set_document(&rt, 5, "x") == -1);
+    assert(std::string(brt_error()) == "not a document");
+    rt.profile = classic;
+    assert(brt_add_status(&rt, 5, 83, "1 of 9", BRT_STATUS_DIFF) == -1);    // 3.1 only
+    assert(std::string(brt_error()) == "diff status rows unavailable for this firmware profile");
+    rt.profile = nls31;
+    rt.pending.clear(); rt.native_depth = 0;
+    // The editor moves by paragraph between line breaks: blank lines only separate them.
+    assert(BrtRuntime::document_text("One.\r\n\n  \nTwo.\nThree.\n") == "One.\nTwo.\nThree.");
+    assert(BrtRuntime::document_text("").empty() && BrtRuntime::document_text("\n\n").empty());
+
     // An uncharacterized firmware refuses questions.
     rt.profile = unknown;
     assert(brt_create_question(&rt, 21, 0, "Q?", "Yes", "No", 0) == -1);

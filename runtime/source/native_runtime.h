@@ -47,8 +47,9 @@ int brt_claim_name(BrtRuntime *, const char *service_name);
  *   brt_create_question      the firmware's QuestionDialog: the question, a confirm row and a
  *                            cancel row
  *   brt_create_ask_choice    askChoice's dialog: rows that each answer and close it
+ *   brt_create_document      DocumentReaderContainer: long read-only text to read through
  * The firmware's showMessage / ask / askChoice block until answered; these are the same dialogs
- * without blocking: the answer arrives as an event. Dialogs need a parent.
+ * without blocking: the answer arrives as an event. Dialogs and documents need a parent.
  *
  * Closing a container makes its parent current, as Container::close() does. The firmware itself
  * closes a container with a parent on Exit (Space+E), on its key thread, unless a text field in
@@ -76,6 +77,16 @@ int brt_create_question(BrtRuntime *, uint32_t container, uint32_t parent, const
 /* ROWS are the choices (row id, label); the cursor starts on INITIAL < COUNT. */
 int brt_create_ask_choice(BrtRuntime *, uint32_t container, uint32_t parent, const char *name,
                           const BrtRow *rows, size_t count, size_t initial);
+/* The firmware's DocumentReaderContainer: TEXT to read through, read-only. Its lines are the
+ * paragraphs (blank lines only separate them). The firmware's reading cursor moves through the
+ * whole text with the device keymap's keys: by paragraph (also the Next / Previous thumb keys),
+ * to the top or bottom, and by word or character where the keymap binds those (the NLS eReader's
+ * does not). The paragraph at the cursor is spoken when it shows and after each paragraph move.
+ * Exit closes it to its PARENT (required), reported as CLOSED. NAME is only a silent label. */
+int brt_create_document(BrtRuntime *, uint32_t container, uint32_t parent, const char *name, const char *text);
+/* Replace a document's text. Its setters take no lock, so this fails (when applied) while it is
+ * showing: set the text before showing it. */
+int brt_set_document(BrtRuntime *, uint32_t container, const char *text);
 int brt_show_container(BrtRuntime *, uint32_t container);
 /* Fails for the root and for a container with children (destroy those first). The container
  * that is showing can be destroyed once another has been shown (brt_show_container before it):
@@ -146,6 +157,16 @@ int brt_add_choice(BrtRuntime *, uint32_t container, uint32_t id, const char *la
 int brt_set_choice(BrtRuntime *, uint32_t container, uint32_t id, size_t index);
 /* The selected option index, or -1. Reflects applied updates only. */
 int brt_choice_value(BrtRuntime *, uint32_t container, uint32_t id);
+/* Status row: a native Prompt that shows and speaks TEXT and does nothing on Enter, for live
+ * status (progress, counts, state). Ids share the widget id space. BRT_STATUS_DIFF uses the
+ * firmware's DiffPrompt (3.1 only; refused elsewhere): an update speaks and shows only the part
+ * from the first changed word on ("46%" after "Downloading 45%"); focusing the row again speaks
+ * it whole. It starts doing so once the row's speech has finished playing after it was shown. */
+enum BrtStatusFlags { BRT_STATUS_DIFF = 1 };
+int brt_add_status(BrtRuntime *, uint32_t container, uint32_t id, const char *text, unsigned flags);
+/* ANNOUNCE != 0: if the row is focused it redraws and speaks the new text now (every time: the
+ * firmware's 5 s limit on re-speaking a row is reset first). 0: a focused row redraws silently. */
+int brt_set_status(BrtRuntime *, uint32_t container, uint32_t id, const char *text, int announce);
 /* Put the cursor on row INDEX (0-based in display order: the action rows, then appended
  * widgets in the order added). When the container is showing, the row is shown and announced. */
 int brt_set_cursor(BrtRuntime *, uint32_t container, size_t index);

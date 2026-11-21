@@ -96,6 +96,13 @@ struct BrtRuntime {
     void (*toggle_focus)(void*) = nullptr;
     void (*edit_focus)(void*) = nullptr;
     void (*choice_focus)(void*) = nullptr;
+    std::array<void*,30> status_table{};    // >= profile->status_words (26 / 27)
+    std::array<void*,30> diff_table{};      // >= profile->diff_words (3.1: 27)
+    std::array<void*,56> document_table{};  // >= profile->document_words (53)
+    void (*status_focus)(void*) = nullptr;
+    void (*diff_focus)(void*) = nullptr;
+    bool (*original_document_key)(void*,const void*) = nullptr;
+    void (*original_document_focus)(void*) = nullptr;
     void *last_focus = nullptr;             // the prompt last reported as focused
     std::array<void*,44> root_table{};
     std::array<void*,5> key_table{};
@@ -104,6 +111,8 @@ struct BrtRuntime {
     /* value is the last committed text (Enter in edit mode, or brt_set_text), not keystrokes. */
     struct Text { void *prompt; uint32_t id; std::string value; Shared ref; };
     struct Choice { void *prompt; uint32_t id; size_t index; Shared ref; };
+    /* A status row: a plain Prompt (or DiffPrompt), shown and spoken, never activated. */
+    struct Status { void *prompt; uint32_t id; bool diff; Shared ref; };
     using Clock = std::chrono::steady_clock;
     /* Containers, as the firmware has them. nodes[0] is the root (id 0, serial 1), created with
      * the app and never destroyed. The app creates more, each optionally with a parent, and makes
@@ -113,12 +122,13 @@ struct BrtRuntime {
      *             of text that any key but panning dismisses, or a timeout
      *   AskChoice askChoice's dialog: a Container whose rows each answer and close it
      *   Question  the firmware's QuestionDialog (the question, a confirm row and a cancel row)
+ *   Document  the firmware's DocumentReaderContainer: long read-only text to read through
      * Closing returns to the parent, as Container::close() does: the firmware itself does that on
      * Exit for a Container with a parent; the runtime does it when a dialog is answered or
      * dismissed. Closing does not destroy; the app does (brt_destroy_container). Every kind but
      * questions is a plain Container sharing root_table, so keys, focus and text-field commits
      * reach the same hooks. serial names one instance (applications may reuse ids). */
-    enum class ContainerKind { List, Message, AskChoice, Question };
+    enum class ContainerKind { List, Message, AskChoice, Question, Document };
     struct Container {
         uint64_t serial = 0; uint32_t id = 0; ContainerKind kind = ContainerKind::List;
         std::shared_ptr<Container> parent;
@@ -127,6 +137,7 @@ struct BrtRuntime {
         std::vector<Toggle> toggles;
         std::vector<Text> texts;
         std::vector<Choice> choices;
+        std::vector<Status> statuses;
         std::vector<void*> order;       // every row's prompt (actions and widgets), as displayed
         unsigned timeout_ms = 0;        // message: dismissed this long after it is shown (0: never)
         int feedback = 0;               // message/question: FeedbackType sound played when shown
@@ -145,7 +156,7 @@ struct BrtRuntime {
     /* What the queue will produce, so requests can be validated when they are made: each list
      * container's rows (action rows and widgets) in display order. Widget ids are unique within
      * a container. */
-    enum class Kind { Action, Toggle, Text, Choice };
+    enum class Kind { Action, Toggle, Text, Choice, Status };
     struct Projected { Kind kind; uint32_t id; size_t count; };
     struct ProjectedContainer { uint64_t serial; uint32_t id; ContainerKind kind; uint32_t parent;
                                 std::vector<Projected> items; };
@@ -360,6 +371,82 @@ struct BrtRuntime {
                     if (node) self->after_native_key(node, container, handled, event);
                 }
             }
+        }
+        catch (...) { self->finish_native(); throw; }
+        self->finish_native(); return handled;
+    }
+    /* A document's Container::moveNext / movePrevious (vtable words 16 / 17), which
+     * DocumentReaderPrompt's paragraph moves (and so the paragraph keys and the Next / Previous
+     * thumb keys) call. A plain DocumentReaderContainer leaves them as stubs; the firmware's book
+     * reader overrides them to page through a book. Here the whole text is loaded, so move with
+     * the editor's own EditPrompt::moveNextParagraph / movePreviousParagraph (which
+     * DocumentReaderPrompt overrides to come here) and speak the paragraph reached where the
+     * editor does not. On the key thread. */
+    static bool document_next(void *container, bool) { return document_step(container, 1); }
+    static bool document_previous(void *container, bool) { return document_step(container, -1); }
+    static bool document_step(void *container, int direction) {
+        auto self = instance; if (!self) return true;
+        try {
+            void *prompt = self->document_prompt(container);
+            if (!prompt) return true;
+            auto cursor = symbol<int(*)(void*)>(self->libraries[0], "_ZN10EditPrompt9getCursorEv");
+            int before = cursor(prompt);
+            symbol<bool(*)(void*)>(self->libraries[0], direction > 0
+                ? "_ZN10EditPrompt17moveNextParagraphEv" : "_ZN10EditPrompt21movePreviousParagraphEv")(prompt);
+            if (cursor(prompt) != before && !self->echoes_paragraphs()) self->speak_paragraph(prompt);
+        } catch (...) {}
+        return true;
+    }
+    /* A document's Container::onFocus (word 30): shown, or back from a child, it speaks the
+     * paragraph at the cursor, as a list speaks its current row. */
+    static void document_focus(void *container) {
+        auto self = instance; if (!self) return;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            ++self->native_depth; ++self->generation; ++self->focus_epoch;
+            self->inputs.clear(); ++self->surface_epoch;
+        }
+        try {
+            self->original_document_focus(container);
+            if (void *prompt = self->document_prompt(container)) self->speak_paragraph(prompt);
+        }
+        catch (...) { self->finish_native(); throw; }
+        self->finish_native();
+    }
+    /* The document's DocumentReaderPrompt (an EditPrompt), or null while closing. */
+    void *document_prompt(void *container) {
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (closing) return nullptr;
+        }
+        return symbol<void*(*)(void*)>(libraries[0], "_ZN9Container16getCurrentPromptEv")(container);
+    }
+    /* The editor speaks its own paragraph moves only on product type 1 (the APH Chameleon 20):
+     * EditPrompt::moveNextParagraph checks Capabilities::hasType(1). */
+    bool echoes_paragraphs() {
+        return symbol<bool(*)(int)>(libraries[2], "_ZN12Capabilities7hasTypeE11ProductType")(1);
+    }
+    /* EditPrompt::performNavigationEcho(paragraph = 3, true): that speech, from the paragraph at
+     * the cursor. */
+    void speak_paragraph(void *prompt) {
+        symbol<void(*)(void*,int,bool)>(libraries[0], "_ZN10EditPrompt21performNavigationEchoENS_18navigationEchoTypeEb")
+            (prompt, 3, true);
+    }
+    /* A document's key handler (SpeakableDocument::onKey, its vtable word 33): the firmware reads
+     * the document and closes it to its parent on Exit, reported as CLOSED. */
+    static bool document_key(void *container, const void *event) {
+        auto self = instance; if (!self) return false;
+        std::shared_ptr<Container> node;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            if (self->closing) return false;
+            ++self->native_depth; ++self->generation;
+            node = self->node_of_native(container);
+        }
+        bool handled = false;
+        try {
+            handled = self->original_document_key(container, event);
+            if (node) self->after_native_key(node, container, handled, event);
         }
         catch (...) { self->finish_native(); throw; }
         self->finish_native(); return handled;
@@ -627,7 +714,8 @@ struct BrtRuntime {
         for (auto &toggle : node.toggles) retired.emplace_back(std::move(toggle.ref), now);
         for (auto &text : node.texts) retired.emplace_back(std::move(text.ref), now);
         for (auto &choice : node.choices) retired.emplace_back(std::move(choice.ref), now);
-        node.actions.clear(); node.toggles.clear(); node.texts.clear(); node.choices.clear();
+        for (auto &status : node.statuses) retired.emplace_back(std::move(status.ref), now);
+        node.actions.clear(); node.toggles.clear(); node.texts.clear(); node.choices.clear(); node.statuses.clear();
         for (void *prompt : node.order) if (prompt == last_focus) last_focus = nullptr;
         node.order.clear();
     }
@@ -642,7 +730,9 @@ struct BrtRuntime {
         void (*original)(void*) = vptr == self->action_table.data() + 2 ? self->action_focus
             : vptr == self->toggle_table.data() + 2 ? self->toggle_focus
             : vptr == self->edit_table.data() + 2 ? self->edit_focus
-            : vptr == self->choice_table.data() + 2 ? self->choice_focus : nullptr;
+            : vptr == self->choice_table.data() + 2 ? self->choice_focus
+            : vptr == self->status_table.data() + 2 ? self->status_focus
+            : vptr == self->diff_table.data() + 2 ? self->diff_focus : nullptr;
         if (original) original(prompt);
         self->report_focus(prompt);
     }
@@ -658,6 +748,7 @@ struct BrtRuntime {
                 for (const auto &t : node->toggles) if (t.prompt == prompt) { found = true; id = t.id; }
                 for (const auto &t : node->texts) if (t.prompt == prompt) { found = true; id = t.id; }
                 for (const auto &c : node->choices) if (c.prompt == prompt) { found = true; id = c.id; }
+                for (const auto &t : node->statuses) if (t.prompt == prompt) { found = true; id = t.id; }
                 if (!found) return;
                 last_focus = prompt;
                 report({BRT_EVENT_FOCUSED, node->id, id, static_cast<int32_t>(at - node->order.begin())});
@@ -747,11 +838,20 @@ struct BrtRuntime {
      * intentionally leaked: HWLabel exports no destructor (inlined), and the few
      * labels a hosted app builds do not warrant reconstructing it. Container /
      * Prompt copy or move from the object, so the live widget retains its content. */
-    void *make_hwlabel(const char *text) {
+    void *make_hwlabel(const char *text, bool words = false) {
         void *p = ::operator new(48);
         std::memset(p, 0, 48);
         std::vector<std::tuple<std::string,int,unsigned>> segments;
-        segments.emplace_back(std::string(text ? text : ""), 0, 0u);
+        std::string all(text ? text : "");
+        if (!words) segments.emplace_back(all, 0, 0u);
+        else    /* one segment per word: the firmware joins segments with a space */
+            for (size_t at = all.find_first_not_of(' '); at != std::string::npos; at = all.find_first_not_of(' ', at)) {
+                size_t end = all.find(' ', at);
+                if (end == std::string::npos) end = all.size();
+                segments.emplace_back(all.substr(at, end - at), 0, 0u);
+                at = end;
+            }
+        if (segments.empty()) segments.emplace_back(std::string(), 0, 0u);
         symbol<void*(*)(void*,const void*)>(libraries[0],
             "_ZN7HWLabelC1ERKSt6vectorIN5sdbus6StructIJNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEijEEESaIS9_EE")(p, &segments);
         return p;
@@ -1020,6 +1120,64 @@ struct BrtRuntime {
         }
         if (visible(node)) refresh(p);
     }
+    /* A status row. Plain: Prompt(label, Container*), a row that shows and speaks its label and
+     * does nothing on Enter. DIFF (3.1): DiffPrompt, whose label updates speak, and show, only
+     * the part from the first changed label segment on (until the row is next focused); its labels
+     * are built with one segment per word, so that is from the first changed word. Its diff mode starts
+     * once its completed-callback thread has run, so it gets a no-op callback (an empty one would
+     * throw on that thread); its destructor joins the thread. */
+    void add_status_now(Container &node, uint32_t id, const std::string &text, bool diff) {
+        if (diff && !profile->diff_bytes) throw std::runtime_error("diff status rows unavailable for this firmware profile");
+        if (!profile->status_bytes) throw std::runtime_error("status rows unavailable for this firmware profile");
+        void *p = ::operator new(diff ? profile->diff_bytes : profile->status_bytes);
+        try {
+            if (diff) {
+                copy_table(diff_table, "_ZTV10DiffPrompt", profile->diff_words, diff_focus);
+                symbol<void*(*)(void*,const void*,void*)>(libraries[0], "_ZN10DiffPromptC1ERK7HWLabelP9Container")
+                    (p, make_hwlabel(text.c_str(), true), node.native.get());
+            } else {
+                copy_table(status_table, "_ZTV6Prompt", profile->status_words, status_focus);
+                if (profile->hwlabel)
+                    symbol<void*(*)(void*,const void*,void*)>(libraries[0], "_ZN6PromptC1E7HWLabelP9Container")
+                        (p, make_hwlabel(text.c_str()), node.native.get());
+                else
+                    symbol<void*(*)(void*,Shared,void*)>(libraries[0], "_ZN6PromptC1ESt10shared_ptrI5LabelEP9Container")
+                        (p, label(text.c_str()), node.native.get());
+            }
+        }
+        catch (...) { ::operator delete(p); throw; }
+        *static_cast<void***>(p) = (diff ? diff_table : status_table).data() + 2;
+        Shared prompt(p, [](void *v){ dispose(v, 2); });
+        if (diff) {
+            symbol<void(*)(void*,std::function<void()>)>(libraries[0], "_ZN10DiffPrompt22setOnCompletedCallbackESt8functionIFvvEE")
+                (p, [] {});
+            /* A new DiffPrompt shows and says nothing when first focused until its label has been
+             * set once (as its firmware user always does before relying on it). */
+            symbol<bool(*)(void*,const void*,bool)>(libraries[0], "_ZN10DiffPrompt8setLabelE7HWLabelb")
+                (p, make_hwlabel(text.c_str(), true), false);
+        }
+        add_prompt(node, prompt, [&] { node.statuses.push_back({p, id, diff, prompt}); });
+    }
+    /* setLabel(label, announce): with announce, the row redraws and speaks now if it is focused.
+     * Prompt speaks a focused row at most once per 5 s (shouldRefreshAudioDisplay); like the
+     * firmware's own download status, reset that first so every announced update is spoken.
+     * Without announce, a focused row is redrawn silently (refreshDisplay(false)). */
+    void set_status_now(Container &node, uint32_t id, const std::string &text, bool announce) {
+        void *p = nullptr; bool diff = false; Shared keep;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            for (const auto &status : node.statuses) if (status.id == id) { p = status.prompt; diff = status.diff; keep = status.ref; }
+            if (!p) throw std::runtime_error("unknown status row id");
+        }
+        if (announce) symbol<void(*)(void*)>(libraries[0], "_ZN6Prompt26resetAudioRefreshRateTimerEv")(p);
+        if (diff)
+            symbol<bool(*)(void*,const void*,bool)>(libraries[0], "_ZN10DiffPrompt8setLabelE7HWLabelb")(p, make_hwlabel(text.c_str(), true), announce);
+        else if (profile->hwlabel)
+            symbol<bool(*)(void*,const void*,bool)>(libraries[0], "_ZN6Prompt8setLabelE7HWLabelb")(p, make_hwlabel(text.c_str()), announce);
+        else
+            symbol<bool(*)(void*,Shared,bool)>(libraries[0], "_ZN6Prompt8setLabelESt10shared_ptrI5LabelEb")(p, label(text.c_str()), announce);
+        if (!announce && visible(node)) symbol<void(*)(void*,bool)>(libraries[0], "_ZN6Prompt14refreshDisplayEb")(p, false);
+    }
     /* Rows in a node's Container: action rows and widgets, in display order. */
     size_t row_count(const Container &node) {
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
@@ -1080,7 +1238,7 @@ struct BrtRuntime {
                     retired.emplace_back(std::move(it->ref), now); rows.erase(it); return;
                 }
             };
-            take(node.actions); take(node.toggles); take(node.texts); take(node.choices);
+            take(node.actions); take(node.toggles); take(node.texts); take(node.choices); take(node.statuses);
             node.order.erase(std::remove(node.order.begin(), node.order.end(), p), node.order.end());
             if (last_focus == p) last_focus = nullptr;
         }
@@ -1204,6 +1362,68 @@ struct BrtRuntime {
         for (const auto &row : rows) append_action(*node, row.first, row.second);
         symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi")(node->native.get(), static_cast<int>(initial));
         add_node(node);
+    }
+    /* DocumentReaderContainer(name, parent): the name is only a (silent) label; the BaseApp comes
+     * from the parent. The whole text is loaded into its DocumentReaderPrompt, a read-only
+     * EditPrompt, so the keymap's cursor moves (character, word, paragraph, top and bottom) work
+     * across it; Exit closes it to the parent (Document::onDiscard -> close). Its content setters
+     * take no lock, so the text is set before it is shown. */
+    void create_document_now(uint64_t serial, uint32_t id, uint32_t parent, const std::string &name, const std::string &text) {
+        if (!profile->document_bytes) throw std::runtime_error("document reader unavailable for this firmware profile");
+        auto node = new_node(serial, id, ContainerKind::Document, parent);
+        if (!document_table[2]) {
+            auto source = symbol<void**>(libraries[0], "_ZTV23DocumentReaderContainer");
+            if (static_cast<size_t>(profile->document_words) > document_table.size()) throw std::runtime_error("document vtable too large");
+            std::copy(source, source + profile->document_words, document_table.begin());
+            original_document_key = reinterpret_cast<bool(*)(void*,const void*)>(document_table[33]);
+            document_table[33] = reinterpret_cast<void*>(document_key);
+            original_document_focus = reinterpret_cast<void(*)(void*)>(document_table[30]);
+            document_table[30] = reinterpret_cast<void*>(document_focus);
+            document_table[16] = reinterpret_cast<void*>(document_next);
+            document_table[17] = reinterpret_cast<void*>(document_previous);
+        }
+        void *p = ::operator new(profile->document_bytes);
+        try {
+            symbol<void*(*)(void*,const std::string&,void*)>(libraries[0],
+                "_ZN23DocumentReaderContainerC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEP9Container")
+                (p, name, parent_native(*node));
+        }
+        catch (...) { ::operator delete(p); throw; }
+        *static_cast<void***>(p) = document_table.data() + 2;
+        node->native = Shared(p, [](void *v){ dispose(v, 4); });
+        set_document_content(p, document_text(text), 0);
+        add_node(node);
+    }
+    /* DocumentReaderContainer::setDocumentContent(text, toTop, chunkId). */
+    void set_document_content(void *document, const std::string &text, int id) {
+        symbol<void(*)(void*,const std::string&,bool,int)>(libraries[0],
+            "_ZN23DocumentReaderContainer18setDocumentContentERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbi")
+            (document, text, true, id);
+    }
+    /* The firmware's editor moves by paragraph between line breaks: each line of the text is a
+     * paragraph, and blank lines only separate them. */
+    static std::string document_text(const std::string &text) {
+        std::string out;
+        for (size_t at = 0; at <= text.size();) {
+            size_t end = text.find('\n', at);
+            if (end == std::string::npos) end = text.size();
+            std::string line = text.substr(at, end - at);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.find_first_not_of(" \t") != std::string::npos) {
+                if (!out.empty()) out += '\n';
+                out += line;
+            }
+            at = end + 1;
+        }
+        return out;
+    }
+    void set_document_now(Container &node, const std::string &text) {
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (current == node.native.get() || show == node.serial)
+                throw std::runtime_error("document is showing; set its text before it is shown");
+        }
+        set_document_content(node.native.get(), document_text(text), 0);
     }
     /* Make a container current (at the next poll, see flush). A message's timeout starts and a
      * dialog's sound plays when it is shown, as with the firmware's own. */
@@ -1357,7 +1577,7 @@ struct BrtRuntime {
         pending.clear();
         for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
             auto &node = **it;
-            node.actions.clear(); node.toggles.clear(); node.texts.clear(); node.choices.clear();
+            node.actions.clear(); node.toggles.clear(); node.texts.clear(); node.choices.clear(); node.statuses.clear();
         }
         retired.clear();
         while (nodes.size() > 1) nodes.pop_back();   // created Containers, newest first
@@ -1764,6 +1984,62 @@ extern "C" int brt_create_ask_choice(BrtRuntime *self, uint32_t id, uint32_t par
         return create_container(self, id, ContainerKind::AskChoice, parent,
                                 [self, id, parent, text = std::string(name), copy = std::move(copy), initial](uint64_t serial) {
             self->create_ask_choice_now(serial, id, parent, text, copy, initial);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_add_status(BrtRuntime *self, uint32_t container, uint32_t id, const char *text, unsigned flags) {
+    try {
+        error.clear(); if (!self || !text || (flags & ~unsigned(BRT_STATUS_DIFF))) throw std::runtime_error("invalid status row");
+        self->check();
+        bool diff = flags & BRT_STATUS_DIFF;
+        if (diff ? !self->profile->diff_bytes : !self->profile->status_bytes)
+            throw std::runtime_error(diff ? "diff status rows unavailable for this firmware profile"
+                                          : "status rows unavailable for this firmware profile");
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &) {
+            self->project(container, Kind::Status, id);
+        });
+        return self->enqueue_on(serial, [self, id, label = std::string(text), diff](const std::shared_ptr<Container> &node) {
+            self->add_status_now(*node, id, label, diff);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_set_status(BrtRuntime *self, uint32_t container, uint32_t id, const char *text, int announce) {
+    try {
+        error.clear(); if (!self || !text) throw std::runtime_error("invalid status update");
+        self->check();
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &) {
+            if (!self->projected(container, Kind::Status, id)) throw std::runtime_error("unknown status row id");
+        });
+        return self->enqueue_on(serial, [self, id, label = std::string(text), on = announce != 0](const std::shared_ptr<Container> &node) {
+            self->set_status_now(*node, id, label, on);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_create_document(BrtRuntime *self, uint32_t id, uint32_t parent, const char *name, const char *text) {
+    try {
+        error.clear(); if (!self || !name || !text) throw std::runtime_error("invalid document");
+        self->check();
+        if (!self->profile->document_bytes) throw std::runtime_error("document reader unavailable for this firmware profile");
+        return create_container(self, id, ContainerKind::Document, parent,
+                                [self, id, parent, label = std::string(name), content = std::string(text)](uint64_t serial) {
+            self->create_document_now(serial, id, parent, label, content);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_set_document(BrtRuntime *self, uint32_t id, const char *text) {
+    try {
+        error.clear(); if (!self || !text) throw std::runtime_error("invalid document");
+        self->check();
+        uint64_t serial;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            auto node = self->find_projected_container(id);
+            if (!node) throw std::runtime_error("unknown container id");
+            if (node->kind != ContainerKind::Document) throw std::runtime_error("not a document");
+            serial = node->serial;
+        }
+        return self->enqueue_on(serial, [self, content = std::string(text)](const std::shared_ptr<Container> &node) {
+            self->set_document_now(*node, content);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
