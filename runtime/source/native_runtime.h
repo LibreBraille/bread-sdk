@@ -30,14 +30,15 @@ int brt_claim_name(BrtRuntime *, const char *service_name);
 /* Call public methods on the opening thread. Native keys run on a vendor worker;
  * focus callbacks run on the bus dispatcher. Snapshot locks never cover vendor
  * calls.
- * Widget updates (brt_set_rows, brt_set_label, brt_add_toggle, brt_set_toggle) work
+ * Widget updates (brt_set_rows, brt_set_label, brt_set_cursor, and the brt_add_* / brt_set_*
+ * calls for toggles, text fields and choices) work
  * before and after start, including on the visible screen. Each is validated when
  * called, then applied in call order on this thread whenever no native callback is in
  * flight: 0 = applied now, 1 = queued (brt_poll / brt_poll_input apply it), -1 = invalid
  * or failed (brt_error; a failure of a queued update is reported by the poll that applied
  * it). A visible change redraws the focused row; rows it removes are freed after a grace
  * period, since a vendor thread may still be finishing work on one. */
-/* Replace every row; toggles are removed too. The cursor keeps its position, clamped. */
+/* Replace every row; toggles, text fields and choices are removed too. The cursor keeps its position, clamped. */
 int brt_set_rows(BrtRuntime *, const BrtRow *, size_t);
 int brt_set_label(BrtRuntime *, size_t, const char *);
 /* Append a native ToggleValuePrompt row after the brt_set_rows actions, in their container
@@ -51,6 +52,32 @@ int brt_add_toggle(BrtRuntime *, uint32_t id, const char *label,
                    const char *on_label, const char *off_label, int initial);
 /* Set a toggle row's state from the application (1 = first/on). Not reported by brt_poll. */
 int brt_set_toggle(BrtRuntime *, uint32_t id, int state);
+/* Text field: a native EditPrompt row, "label: value", appended like a toggle. Enter starts
+ * editing (typing goes straight to the firmware's editor); Enter again commits, leaves edit
+ * mode and reports the row id through brt_poll; Exit while editing cancels and restores the
+ * last committed value. Ids share one space with toggles and choices. */
+enum BrtTextFlags {
+    BRT_TEXT_SILENT = 1,  /* no speech echo of typing or the value (braille still shows it) */
+    BRT_TEXT_NUMERIC = 2  /* the firmware refuses to commit anything but digits 0-9 */
+};
+int brt_add_text(BrtRuntime *, uint32_t id, const char *label, const char *initial, unsigned flags);
+/* Replace the value. Fails (through brt_poll if queued) while the user is editing the field. */
+int brt_set_text(BrtRuntime *, uint32_t id, const char *value);
+/* The last committed value (UTF-8): copies up to SIZE-1 bytes and a NUL into BUFFER (which may
+ * be NULL when SIZE is 0) and returns the full length, or -1. Uncommitted typing is not seen. */
+int brt_text_value(BrtRuntime *, uint32_t id, char *buffer, size_t size);
+/* Choice row: a native MultipleValuePrompt, "label: option". Enter opens the firmware's list
+ * of the COUNT options with the current one focused; choosing one closes it and reports the
+ * row id through brt_poll (Exit closes it unchanged). INITIAL < COUNT. */
+int brt_add_choice(BrtRuntime *, uint32_t id, const char *label, const char *const *options,
+                   size_t count, size_t initial);
+/* Select option INDEX from the application. Not reported by brt_poll. */
+int brt_set_choice(BrtRuntime *, uint32_t id, size_t index);
+/* The selected option index, or -1. Reflects applied updates only. */
+int brt_choice_value(BrtRuntime *, uint32_t id);
+/* Put the cursor on row INDEX (0-based in display order: the action rows, then appended
+ * widgets in the order added). When the app is in front, the row is shown and announced. */
+int brt_set_cursor(BrtRuntime *, size_t index);
 /* Current state of a toggle row by id: 1 = first/on, 0 = second/off, -1 unknown/error.
  * Reflects applied updates only. */
 int brt_toggle_state(BrtRuntime *, uint32_t id);

@@ -5,6 +5,7 @@
 #include "native_profiles.h"
 #include "activation.h"
 #include <algorithm>
+#include <any>
 #include <array>
 #include <chrono>
 #include <cxxabi.h>
@@ -15,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <vector>
 #include <pthread.h>
@@ -93,6 +95,11 @@ struct BrtRuntime {
     std::vector<Action> actions;
     struct Toggle { void *prompt; uint32_t id; Shared ref; };
     std::vector<Toggle> toggles;
+    /* value is the last committed text (Enter in edit mode, or brt_set_text), not keystrokes. */
+    struct Text { void *prompt; uint32_t id; std::string value; Shared ref; };
+    std::vector<Text> texts;
+    struct Choice { void *prompt; uint32_t id; size_t index; Shared ref; };
+    std::vector<Choice> choices;
     /* Live updates. Widget mutations are queued and applied on the opening thread whenever no
      * native callback is in flight (flush). Prompts removed by a row rebuild stay alive here for
      * a grace period, because a vendor thread may still be finishing work on one (e.g. an
@@ -102,7 +109,22 @@ struct BrtRuntime {
     std::vector<std::pair<Shared, Clock::time_point>> retired;
     std::vector<std::function<void()>> pending;
     size_t projected_rows = 0;
-    std::vector<uint32_t> projected_toggles;
+    /* Widgets appended after the action rows, in display order. Ids are unique among them. */
+    enum class Kind { Toggle, Text, Choice };
+    struct Projected { Kind kind; uint32_t id; size_t count; };
+    std::vector<Projected> projected_widgets;
+    bool projected(Kind kind, uint32_t id) const {
+        return find_projected(kind, id) != nullptr;
+    }
+    const Projected *find_projected(Kind kind, uint32_t id) const {
+        for (const auto &w : projected_widgets) if (w.kind == kind && w.id == id) return &w;
+        return nullptr;
+    }
+    void project(Kind kind, uint32_t id, size_t count = 0) {
+        for (const auto &w : projected_widgets)
+            if (w.id == id) throw std::runtime_error("duplicate widget id");
+        projected_widgets.push_back({kind, id, count});
+    }
     std::string apply_error;
     bool toggle_ready = false;
     void (*toggle_content)(void*) = nullptr;
@@ -131,6 +153,8 @@ struct BrtRuntime {
     bool (*original_root_key)(void*,const void*) = nullptr;
     void (*original_root_focus)(void*) = nullptr;
     void (*original_resume)(void*,const std::string&) = nullptr;
+    void (*original_validate)(void*,void*,const std::wstring*) = nullptr;
+    void (*original_discard)(void*,void*) = nullptr;
     void (*original_pause)(void*,const int&) = nullptr;
     int (*command)(void*,const void*,const char*,char*,size_t) = bread_native_command;
     void (*combination_ctor)(void*,const void*) = nullptr;
@@ -309,9 +333,29 @@ struct BrtRuntime {
             ++self->native_depth; ++self->generation; ++self->focus_epoch;
             self->inputs.clear(); ++self->surface_epoch;
         }
+        self->restore_uncommitted();
         try {self->original_root_focus(container);}
         catch (...) {self->finish_native();throw;}
         self->finish_native();
+    }
+    /* 3.1's EditPrompt::onContainerFocusLost leaves edit mode without committing (e.g. when a
+     * firmware message or another app takes the screen mid-edit), leaving typed text displayed
+     * that was never committed. When the root regains focus, put the committed value back into
+     * any field that is no longer editing but shows something else. */
+    void restore_uncommitted() noexcept {
+        std::vector<std::pair<void*,std::string>> fields;
+        try {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (closing) return;
+            for (const auto &text : texts) fields.emplace_back(text.prompt, text.value);
+        } catch (...) { return; }
+        for (const auto &field : fields) {
+            try {
+                if (static_cast<unsigned char*>(field.first)[profile->edit_mode]) continue;
+                auto shown = symbol<std::string(*)(void*)>(libraries[0], "_ZN10EditPrompt8getValueB5cxx11Ev")(field.first);
+                if (shown != field.second) text_set_value(field.first, field.second);
+            } catch (...) {}
+        }
     }
     void install_guards() {
         auto key_vptr = reinterpret_cast<void***>(static_cast<char*>(app) + 176);
@@ -330,12 +374,21 @@ struct BrtRuntime {
         /* Both pinned Container tables: onFocus vptr slot28/table word30,
          * NLS relocation135bb8, Braille Reader 2.6 154708. Slot0 is onValidate. */
         original_root_focus = reinterpret_cast<void(*)(void*)>(root_table[30]);
-        if (!original_key || !original_resume || !original_pause || !original_root_key || !original_root_focus)
+        /* Slots 0/1 (words 2/3): IEditPromptValidator::onValidate(EditPrompt*, wstring) and
+         * onDiscard(EditPrompt*). An EditPrompt built with the plain constructor uses its parent
+         * Container as validator: Enter while editing calls onValidate with the value, Exit while
+         * editing calls onDiscard; the stock bodies leave edit mode. */
+        original_validate = reinterpret_cast<void(*)(void*,void*,const std::wstring*)>(root_table[2]);
+        original_discard = reinterpret_cast<void(*)(void*,void*)>(root_table[3]);
+        if (!original_key || !original_resume || !original_pause || !original_root_key || !original_root_focus ||
+            !original_validate || !original_discard)
             throw std::runtime_error("native observer/root callback absent");
         key_table[4] = reinterpret_cast<void*>(key);
         focus_table[4] = reinterpret_cast<void*>(resume); focus_table[5] = reinterpret_cast<void*>(pause);
         root_table[33] = reinterpret_cast<void*>(root_key);
         root_table[30] = reinterpret_cast<void*>(root_focus);
+        root_table[2] = reinterpret_cast<void*>(root_validate);
+        root_table[3] = reinterpret_cast<void*>(root_discard);
         *key_vptr = key_table.data() + 2; *focus_vptr = focus_table.data() + 2;
         *root_vptr = root_table.data() + 2;
     }
@@ -383,6 +436,67 @@ struct BrtRuntime {
             self->toggle_refresh(prompt);
         } catch (...) {}
         return true;
+    }
+    static std::string utf8(const std::wstring &text) {
+        std::string out;
+        for (wchar_t wc : text) {
+            auto c = static_cast<uint32_t>(wc);
+            if (c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) c = 0xFFFD;
+            if (c < 0x80) out += static_cast<char>(c);
+            else if (c < 0x800) { out += static_cast<char>(0xC0 | c >> 6); out += static_cast<char>(0x80 | (c & 0x3F)); }
+            else if (c < 0x10000) { out += static_cast<char>(0xE0 | c >> 12); out += static_cast<char>(0x80 | (c >> 6 & 0x3F));
+                out += static_cast<char>(0x80 | (c & 0x3F)); }
+            else { out += static_cast<char>(0xF0 | c >> 18); out += static_cast<char>(0x80 | (c >> 12 & 0x3F));
+                out += static_cast<char>(0x80 | (c >> 6 & 0x3F)); out += static_cast<char>(0x80 | (c & 0x3F)); }
+        }
+        return out;
+    }
+    void report(uint32_t id) {
+        std::lock_guard<std::mutex> lock(activated_mutex);
+        if (activated.size() < 64) activated.push_back(id);
+    }
+    /* Enter on a text field in edit mode (key thread): record the committed value, report the row,
+     * then run the stock body, which leaves edit mode. The value argument is by-value in the
+     * signature, so it arrives as a pointer to the caller's copy, which the caller destroys. */
+    static void root_validate(void *container, void *prompt, const std::wstring *value) noexcept {
+        auto self = instance;
+        if (!self) return;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            if (!self->closing) for (auto &text : self->texts) if (text.prompt == prompt) {
+                try { if (value) text.value = utf8(*value); self->report(text.id); } catch (...) {}
+                break;
+            }
+        }
+        try { self->original_validate(container, prompt, value); } catch (...) {}
+    }
+    /* Exit while editing cancels: after the stock body leaves edit mode, put back the last
+     * committed value, so the display and brt_text_value agree. Not reported. */
+    static void root_discard(void *container, void *prompt) noexcept {
+        auto self = instance;
+        if (!self) return;
+        try { self->original_discard(container, prompt); } catch (...) {}
+        std::string value; bool found = false;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            if (self->closing) return;
+            for (const auto &text : self->texts) if (text.prompt == prompt) { found = true; value = text.value; break; }
+        }
+        if (!found) return;
+        try { self->text_set_value(prompt, value); self->refresh(prompt); } catch (...) {}
+    }
+    /* A choice's value-changed std::function (key thread, from MultipleValuePrompt::onChangeValue
+     * after it stored the new selection). The std::any is the one given to addValue: the index. */
+    void choice_changed(uint32_t id, const std::any &value) noexcept {
+        auto index = std::any_cast<int>(&value);
+        if (!index || *index < 0) return;
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        if (closing) return;
+        for (auto &choice : choices) if (choice.id == id) {
+            choice.index = static_cast<size_t>(*index);
+            try { report(id); } catch (...) {}
+            return;
+        }
     }
     Shared label(const char *text) {
         void *p = ::operator new(28);
@@ -460,7 +574,9 @@ struct BrtRuntime {
             auto now = Clock::now();
             for (auto &action : actions) retired.emplace_back(std::move(action.ref), now);
             for (auto &toggle : toggles) retired.emplace_back(std::move(toggle.ref), now);
-            actions.clear(); toggles.clear();
+            for (auto &text : texts) retired.emplace_back(std::move(text.ref), now);
+            for (auto &choice : choices) retired.emplace_back(std::move(choice.ref), now);
+            actions.clear(); toggles.clear(); texts.clear(); choices.clear();
         }
         symbol<void(*)(void*)>(libraries[0], "_ZN9Container5clearEv")(root.get());
         for (const auto &row : rows) append_action(row.first, row.second);
@@ -545,6 +661,127 @@ struct BrtRuntime {
         toggle_content(p);
         if (visible()) refresh(p);
     }
+    Shared add_to_root(void *p) {
+        Shared prompt(p, [](void *v){ dispose(v, 2); });
+        symbol<Shared(*)(void*,Shared)>(libraries[0], "_ZN9Container9addPromptESt10shared_ptrI6PromptE")
+            (root.get(), prompt);
+        return prompt;
+    }
+    /* EditPrompt(label, string initial, Container*, bool silent, bool numbersOnly, bool clearOnFocus).
+     * Label and string are by value, so passed by invisible reference; the caller (here) destroys
+     * them. The firmware's own vtable is kept: commit/cancel arrive at root_validate/root_discard.
+     * silent suppresses speech echo of the field (not the braille display); numbersOnly makes the
+     * firmware reject a commit containing anything but 0-9 with its own message. */
+    void add_text_now(uint32_t id, const std::string &label_text, const std::string &initial, unsigned flags) {
+        if (!profile->edit_bytes) throw std::runtime_error("text field unavailable for this firmware profile");
+        bool silent = flags & BRT_TEXT_SILENT, numeric = flags & BRT_TEXT_NUMERIC;
+        void *p = ::operator new(profile->edit_bytes);
+        try {
+            if (profile->hwlabel) {
+                void *lbl = make_hwlabel(label_text.c_str());
+                symbol<void*(*)(void*,const void*,std::string,void*,bool,bool,bool)>(libraries[0],
+                    "_ZN10EditPromptC1E7HWLabelNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEP9Containerbbb")
+                    (p, lbl, initial, root.get(), silent, numeric, false);
+            } else {
+                symbol<void*(*)(void*,Shared,std::string,void*,bool,bool,bool)>(libraries[0],
+                    "_ZN10EditPromptC1ESt10shared_ptrI5LabelENSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEP9Containerbbb")
+                    (p, label(label_text.c_str()), initial, root.get(), silent, numeric, false);
+            }
+        }
+        catch (...) { ::operator delete(p); throw; }
+        Shared prompt = add_to_root(p);
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        texts.push_back({p, id, initial, prompt});
+    }
+    /* EditPrompt::setValue(const string&, bool followCursor) -> EditableContent::setValue: converts
+     * to wide text, puts the cursor at 0 and clears the changed flag. It takes no lock, so it is
+     * only called by the key thread itself (root_discard) or, from the app, outside edit mode. */
+    void text_set_value(void *prompt, const std::string &value) {
+        symbol<void(*)(void*,const std::string&,bool)>(libraries[0],
+            "_ZN10EditPrompt8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb")(prompt, value, true);
+    }
+    void set_text_now(uint32_t id, const std::string &value) {
+        void *p = nullptr; Shared keep;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            for (const auto &text : texts) if (text.id == id) { p = text.prompt; keep = text.ref; break; }
+            if (!p) throw std::runtime_error("unknown text field id");
+            if (static_cast<unsigned char*>(p)[profile->edit_mode]) throw std::runtime_error("text field is being edited");
+        }
+        text_set_value(p, value);
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            for (auto &text : texts) if (text.prompt == p) { text.value = value; break; }
+        }
+        if (visible()) refresh(p);
+    }
+    /* MultipleValuePrompt(label, Container*, std::function<void(std::any)> changed), then
+     * addValue(label, std::any) per option with the option's index as the value, and
+     * setSelection(initial). Enter opens the firmware's own selection list (a sub-Container it
+     * makes current); choosing an entry stores the selection, calls changed, and closes the list.
+     * Its other two std::functions stay empty, which it checks before calling. */
+    void add_choice_now(uint32_t id, const std::string &label_text, const std::vector<std::string> &options,
+                        size_t initial) {
+        if (!profile->choice_bytes) throw std::runtime_error("choice row unavailable for this firmware profile");
+        std::function<void(std::any)> changed = [this, id](std::any value) { choice_changed(id, value); };
+        void *p = ::operator new(profile->choice_bytes);
+        try {
+            if (profile->hwlabel) {
+                void *lbl = make_hwlabel(label_text.c_str());
+                symbol<void*(*)(void*,const void*,void*,std::function<void(std::any)>)>(libraries[0],
+                    "_ZN19MultipleValuePromptC1E7HWLabelP9ContainerSt8functionIFvSt3anyEE")(p, lbl, root.get(), changed);
+            } else {
+                symbol<void*(*)(void*,Shared,void*,std::function<void(std::any)>)>(libraries[0],
+                    "_ZN19MultipleValuePromptC1ESt10shared_ptrI5LabelEP9ContainerSt8functionIFvSt3anyEE")
+                    (p, label(label_text.c_str()), root.get(), changed);
+            }
+        }
+        catch (...) { ::operator delete(p); throw; }
+        Shared prompt(p, [](void *v){ dispose(v, 2); });
+        for (size_t i = 0; i < options.size(); ++i) {
+            std::any value(static_cast<int>(i));
+            if (profile->hwlabel)
+                symbol<void(*)(void*,const void*,const std::any&)>(libraries[0],
+                    "_ZN19MultipleValuePrompt8addValueERK7HWLabelRKSt3any")(p, make_hwlabel(options[i].c_str()), value);
+            else
+                symbol<void(*)(void*,const std::string&,const std::any&)>(libraries[0],
+                    "_ZN19MultipleValuePrompt8addValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEERKSt3any")
+                    (p, options[i], value);
+        }
+        symbol<void(*)(void*,int)>(libraries[0], "_ZN19MultipleValuePrompt12setSelectionEi")(p, static_cast<int>(initial));
+        symbol<void(*)(void*)>(libraries[0], "_ZN19MultipleValuePrompt11initContentEv")(p);
+        symbol<Shared(*)(void*,Shared)>(libraries[0], "_ZN9Container9addPromptESt10shared_ptrI6PromptE")
+            (root.get(), prompt);
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        choices.push_back({p, id, initial, prompt});
+    }
+    /* setSelection only stores the index; initContent rebuilds the "label: value" text. */
+    void set_choice_now(uint32_t id, size_t index) {
+        void *p = nullptr; Shared keep;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            for (const auto &choice : choices) if (choice.id == id) { p = choice.prompt; keep = choice.ref; break; }
+            if (!p) throw std::runtime_error("unknown choice id");
+        }
+        symbol<void(*)(void*,int)>(libraries[0], "_ZN19MultipleValuePrompt12setSelectionEi")(p, static_cast<int>(index));
+        symbol<void(*)(void*)>(libraries[0], "_ZN19MultipleValuePrompt11initContentEv")(p);
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            for (auto &choice : choices) if (choice.prompt == p) { choice.index = index; break; }
+        }
+        if (visible()) refresh(p);
+    }
+    /* Rows in the root Container: the actions, then appended widgets in the order added. */
+    size_t row_count() {
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        return actions.size() + toggles.size() + texts.size() + choices.size();
+    }
+    void set_cursor_now(size_t index) {
+        if (index >= row_count()) throw std::runtime_error("invalid cursor row");
+        symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi")(root.get(), static_cast<int>(index));
+        if (visible())
+            symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(root.get(), true);
+    }
     /* Apply queued updates while no native callback is in flight. Vendor hooks never wait on
      * this, so it cannot deadlock against a vendor thread; a key dispatch that starts mid-update
      * is serialized by the toolkit's own Container/Prompt mutexes. Returns true when the queue is
@@ -557,8 +794,10 @@ struct BrtRuntime {
                 std::lock_guard<std::recursive_mutex> lock(ui_mutex);
                 if (closing) { pending.clear(); return true; }
                 if (native_depth || focus_transition) return pending.empty();
+                /* Only while the root is the current Container: a choice's selection list (a
+                 * sub-Container) holds a raw pointer back to its prompt until it closes. */
                 auto cutoff = Clock::now() - std::chrono::seconds(10);
-                while (!retired.empty() && retired.front().second < cutoff) {
+                while ((root_current || !running) && !retired.empty() && retired.front().second < cutoff) {
                     expired.push_back(std::move(retired.front().first));
                     retired.erase(retired.begin());
                 }
@@ -609,7 +848,7 @@ struct BrtRuntime {
         if (app) symbol<void(*)(void*)>(libraries[0], "_ZN7BaseApp21unsetCurrentContainerEv")(app);
         /* Drop the SDK's own prompt references before the root, so live prompts are destroyed by
          * their Container and retired ones here, both while Container and app are alive. */
-        pending.clear(); actions.clear(); toggles.clear(); retired.clear();
+        pending.clear(); actions.clear(); toggles.clear(); texts.clear(); choices.clear(); retired.clear();
         root.reset();
         if (app) dispose(app, 5);
         app = nullptr;
@@ -729,7 +968,7 @@ extern "C" int brt_set_rows(BrtRuntime *self, const BrtRow *rows, size_t count) 
             /* A new row set clears toggles too, so it supersedes every queued update. */
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             self->pending.clear();
-            self->projected_rows = count; self->projected_toggles.clear();
+            self->projected_rows = count; self->projected_widgets.clear();
         }
         return self->enqueue([self, copy = std::move(copy)] { self->rebuild_rows(copy); });
     } catch (const std::exception &e) { error = e.what(); return -1; }
@@ -754,9 +993,7 @@ extern "C" int brt_add_toggle(BrtRuntime *self, uint32_t id, const char *label,
         if (!self->profile->toggle_bytes) throw std::runtime_error("toggle widget unavailable for this firmware profile");
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            auto &ids = self->projected_toggles;
-            if (std::find(ids.begin(), ids.end(), id) != ids.end()) throw std::runtime_error("duplicate toggle id");
-            ids.push_back(id);
+            self->project(BrtRuntime::Kind::Toggle, id);
         }
         return self->enqueue([self, id, text = std::string(label), on = std::string(on_label),
                               off = std::string(off_label), first = initial != 0] {
@@ -770,10 +1007,20 @@ extern "C" int brt_set_toggle(BrtRuntime *self, uint32_t id, int state) {
         self->check();
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            auto &ids = self->projected_toggles;
-            if (std::find(ids.begin(), ids.end(), id) == ids.end()) throw std::runtime_error("unknown toggle id");
+            if (!self->projected(BrtRuntime::Kind::Toggle, id)) throw std::runtime_error("unknown toggle id");
         }
         return self->enqueue([self, id, on = state != 0] { self->set_toggle_now(id, on); });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_set_cursor(BrtRuntime *self, size_t index) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid cursor row");
+        self->check();
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            if (index >= self->projected_rows + self->projected_widgets.size()) throw std::runtime_error("invalid cursor row");
+        }
+        return self->enqueue([self, index] { self->set_cursor_now(index); });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_toggle_state(BrtRuntime *self, uint32_t id) {
@@ -784,6 +1031,94 @@ extern "C" int brt_toggle_state(BrtRuntime *self, uint32_t id) {
         for (const auto &toggle : self->toggles) if (toggle.id == id)
             return *(static_cast<unsigned char*>(toggle.prompt) + self->profile->toggle_value) ? 1 : 0;
         throw std::runtime_error("unknown toggle id");
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_add_text(BrtRuntime *self, uint32_t id, const char *label, const char *initial,
+                            unsigned flags) {
+    try {
+        error.clear();
+        if (!self || !label || !initial || (flags & ~(BRT_TEXT_SILENT | BRT_TEXT_NUMERIC)))
+            throw std::runtime_error("invalid text field");
+        self->check();
+        if (!self->profile->edit_bytes) throw std::runtime_error("text field unavailable for this firmware profile");
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            self->project(BrtRuntime::Kind::Text, id);
+        }
+        return self->enqueue([self, id, text = std::string(label), value = std::string(initial), flags] {
+            self->add_text_now(id, text, value, flags);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_set_text(BrtRuntime *self, uint32_t id, const char *value) {
+    try {
+        error.clear(); if (!self || !value) throw std::runtime_error("invalid text update");
+        self->check();
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            if (!self->projected(BrtRuntime::Kind::Text, id)) throw std::runtime_error("unknown text field id");
+        }
+        return self->enqueue([self, id, text = std::string(value)] { self->set_text_now(id, text); });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_text_value(BrtRuntime *self, uint32_t id, char *buffer, size_t size) {
+    try {
+        error.clear(); if (!self || (!buffer && size)) throw std::runtime_error("invalid text query");
+        self->check();
+        std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+        for (const auto &text : self->texts) if (text.id == id) {
+            if (text.value.size() > INT32_MAX) throw std::runtime_error("text value too long");
+            if (size) {
+                size_t n = std::min(text.value.size(), size - 1);
+                std::memcpy(buffer, text.value.data(), n); buffer[n] = '\0';
+            }
+            return static_cast<int>(text.value.size());
+        }
+        throw std::runtime_error("unknown text field id");
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_add_choice(BrtRuntime *self, uint32_t id, const char *label, const char *const *options,
+                              size_t count, size_t initial) {
+    try {
+        error.clear();
+        if (!self || !label || !options || !count || count > INT32_MAX || initial >= count)
+            throw std::runtime_error("invalid choice row");
+        std::vector<std::string> values;
+        for (size_t i = 0; i < count; ++i) {
+            if (!options[i]) throw std::runtime_error("invalid choice row");
+            values.emplace_back(options[i]);
+        }
+        self->check();
+        if (!self->profile->choice_bytes) throw std::runtime_error("choice row unavailable for this firmware profile");
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            self->project(BrtRuntime::Kind::Choice, id, count);
+        }
+        return self->enqueue([self, id, text = std::string(label), values = std::move(values), initial] {
+            self->add_choice_now(id, text, values, initial);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_set_choice(BrtRuntime *self, uint32_t id, size_t index) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid choice update");
+        self->check();
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            auto choice = self->find_projected(BrtRuntime::Kind::Choice, id);
+            if (!choice) throw std::runtime_error("unknown choice id");
+            if (index >= choice->count) throw std::runtime_error("invalid choice index");
+        }
+        return self->enqueue([self, id, index] { self->set_choice_now(id, index); });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_choice_value(BrtRuntime *self, uint32_t id) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid choice query");
+        self->check();
+        std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+        for (const auto &choice : self->choices) if (choice.id == id) return static_cast<int>(choice.index);
+        throw std::runtime_error("unknown choice id");
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_state(BrtRuntime *self, BrtState *state) {
