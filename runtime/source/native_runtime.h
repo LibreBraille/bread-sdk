@@ -48,6 +48,7 @@ int brt_claim_name(BrtRuntime *, const char *service_name);
  *                            cancel row
  *   brt_create_ask_choice    askChoice's dialog: rows that each answer and close it
  *   brt_create_document      DocumentReaderContainer: long read-only text to read through
+ *   brt_create_wait          PleaseWaitContainer: a message, and progress, while the app works
  * The firmware's showMessage / ask / askChoice block until answered; these are the same dialogs
  * without blocking: the answer arrives as an event. Dialogs and documents need a parent.
  *
@@ -62,6 +63,11 @@ int brt_claim_name(BrtRuntime *, const char *service_name);
  * the rows and widgets added in the same turn are in place when it is first drawn and spoken. A
  * message's timeout starts, and a dialog's sound plays, when it is shown. Container ids, and row
  * and widget ids within a container, are the app's; destroying a container frees its id. */
+/* TEXT AND TRANSLATION. The firmware looks up every label, message and question it shows or
+ * speaks in its message catalog (gettext domain "br", in the device's language), as it does for
+ * its own apps: text that is one of its message ids comes out translated ("Mess_Confirm" is "ok"
+ * in English, "Mess_Cancel" "cancel"), and anything else as is. Its ids all look like
+ * "Mess_EndOfFile", so ordinary text is not affected. */
 #define BRT_NO_PARENT UINT32_MAX
 /* NAME is the firmware's internal name for the container, seen only in its logs: the firmware
  * shows and speaks rows, never a container title. */
@@ -70,8 +76,8 @@ int brt_create_container(BrtRuntime *, uint32_t container, uint32_t parent, cons
  * as the firmware's own messages do: 0 none, 6 error beep, 8 invalid key, 19 completed, 22 default. */
 int brt_create_message(BrtRuntime *, uint32_t container, uint32_t parent, const char *text,
                        unsigned timeout_ms, int feedback);
-/* Enter on the confirm row answers 1; Enter on the cancel row or Exit answers 0. The labels are
- * the app's (the firmware's own "Mess_Confirm"/"Mess_Cancel" keys are not translated for it). */
+/* Enter on the confirm row answers 1; Enter on the cancel row or Exit answers 0. The firmware's
+ * own apps label the rows "Mess_Confirm" and "Mess_Cancel" (see TEXT AND TRANSLATION). */
 int brt_create_question(BrtRuntime *, uint32_t container, uint32_t parent, const char *question,
                         const char *confirm, const char *cancel, int feedback);
 /* ROWS are the choices (row id, label); the cursor starts on INITIAL < COUNT. */
@@ -87,7 +93,27 @@ int brt_create_document(BrtRuntime *, uint32_t container, uint32_t parent, const
 /* Replace a document's text. Its setters take no lock, so this fails (when applied) while it is
  * showing: set the text before showing it. */
 int brt_set_document(BrtRuntime *, uint32_t container, const char *text);
+/* The firmware's PleaseWaitContainer: MESSAGE in one row (a LoadingPrompt) with the firmware's
+ * waiting animation (dots), spoken when shown and again from time to time and on Enter, while
+ * the app works; the app closes it (brt_close_container) when done. Exit closes it to its PARENT
+ * (required) too, reported as CLOSED: the app may treat that as cancelling the work. FLAGS:
+ *   BRT_WAIT_PERCENT  the row starts with the percentage done ("30% Copying"), from
+ *                     brt_set_progress (none done until then, which the firmware shows as 1%)
+ *   BRT_WAIT_STEP     the row starts with the current step, from brt_set_step ("Book 2 Copying")
+ * With both, the step comes first. */
+enum BrtWaitFlags { BRT_WAIT_PERCENT = 1, BRT_WAIT_STEP = 2 };
+int brt_create_wait(BrtRuntime *, uint32_t container, uint32_t parent, const char *message, unsigned flags);
+/* Replace a wait screen's message (PleaseWaitContainer::setMessage); it is spoken. */
+int brt_set_wait(BrtRuntime *, uint32_t container, const char *message);
+/* DONE of TOTAL units of work (0 < TOTAL, DONE <= TOTAL), shown as a percentage with
+ * BRT_WAIT_PERCENT (LoadingPrompt::setTotalWorkToDo / setTotalWorkDone). */
+int brt_set_progress(BrtRuntime *, uint32_t container, unsigned done, unsigned total);
+/* The current step, shown with BRT_WAIT_STEP (LoadingPrompt::setCurrentStepLabel). */
+int brt_set_step(BrtRuntime *, uint32_t container, const char *text);
 int brt_show_container(BrtRuntime *, uint32_t container);
+/* Close a container with a parent, as Container::close() does: if it is showing, its parent
+ * becomes current. Nothing is reported (the app closed it); it can be shown again or destroyed. */
+int brt_close_container(BrtRuntime *, uint32_t container);
 /* Fails for the root and for a container with children (destroy those first). The container
  * that is showing can be destroyed once another has been shown (brt_show_container before it):
  * that one becomes current at once. Otherwise, applying it fails. */
@@ -110,6 +136,14 @@ enum BrtEventKind { BRT_EVENT_ACTIVATED = 1, BRT_EVENT_CLOSED, BRT_EVENT_EXIT, B
 enum BrtCloseReason { BRT_CLOSED_BY_USER = 0, BRT_CLOSED_BY_TIMEOUT = 1 };
 typedef struct { enum BrtEventKind kind; uint32_t container; uint32_t row; int32_t value; } BrtEvent;
 int brt_poll_event(BrtRuntime *, int milliseconds, BrtEvent *);
+/* A TOAST: the firmware's notification centre (com.humanware.app.notification, the service that
+ * BaseApp::displayToast calls over D-Bus) shows TEXT over whatever is current, this app's
+ * screens or another app's, so it works while the app is in the background too. It stays until
+ * the user dismisses it. FEEDBACK is a FeedbackType sound (see brt_create_message).
+ * The flags are the service's own: BRT_TOAST_FLUSH sets flushAppQueue (this app's notifications
+ * still queued there are dropped), BRT_TOAST_LOG sets logged. Applied at once (not queued). */
+enum BrtToastFlags { BRT_TOAST_FLUSH = 1, BRT_TOAST_LOG = 2 };
+int brt_toast(BrtRuntime *, const char *text, int feedback, unsigned flags);
 /* ROWS AND WIDGETS of a list container (the root, or one from brt_create_container). Rows are
  * addressed by display index: action rows and widgets together, in the order shown. */
 /* Replace every row; toggles, text fields and choices are removed too. The cursor keeps its

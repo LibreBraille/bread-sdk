@@ -103,6 +103,8 @@ struct BrtRuntime {
     void (*diff_focus)(void*) = nullptr;
     bool (*original_document_key)(void*,const void*) = nullptr;
     void (*original_document_focus)(void*) = nullptr;
+    std::array<void*,46> wait_table{};      // >= profile->wait_words (44)
+    bool (*original_wait_key)(void*,const void*) = nullptr;
     void *last_focus = nullptr;             // the prompt last reported as focused
     std::array<void*,44> root_table{};
     std::array<void*,5> key_table{};
@@ -123,12 +125,13 @@ struct BrtRuntime {
      *   AskChoice askChoice's dialog: a Container whose rows each answer and close it
      *   Question  the firmware's QuestionDialog (the question, a confirm row and a cancel row)
  *   Document  the firmware's DocumentReaderContainer: long read-only text to read through
+     *   Wait      the firmware's PleaseWaitContainer: a message and progress while the app works
      * Closing returns to the parent, as Container::close() does: the firmware itself does that on
      * Exit for a Container with a parent; the runtime does it when a dialog is answered or
      * dismissed. Closing does not destroy; the app does (brt_destroy_container). Every kind but
      * questions is a plain Container sharing root_table, so keys, focus and text-field commits
      * reach the same hooks. serial names one instance (applications may reuse ids). */
-    enum class ContainerKind { List, Message, AskChoice, Question, Document };
+    enum class ContainerKind { List, Message, AskChoice, Question, Document, Wait };
     struct Container {
         uint64_t serial = 0; uint32_t id = 0; ContainerKind kind = ContainerKind::List;
         std::shared_ptr<Container> parent;
@@ -432,24 +435,30 @@ struct BrtRuntime {
         symbol<void(*)(void*,int,bool)>(libraries[0], "_ZN10EditPrompt21performNavigationEchoENS_18navigationEchoTypeEb")
             (prompt, 3, true);
     }
-    /* A document's key handler (SpeakableDocument::onKey, its vtable word 33): the firmware reads
-     * the document and closes it to its parent on Exit, reported as CLOSED. */
+    /* The key handlers of documents (SpeakableDocument::onKey) and wait screens (Container::onKey,
+     * vtable word 33): the firmware handles the key, and when it closes the container to its
+     * parent (on Exit) that is reported as CLOSED. */
     static bool document_key(void *container, const void *event) {
-        auto self = instance; if (!self) return false;
+        auto self = instance; return self && self->chain_key(container, event, self->original_document_key);
+    }
+    static bool wait_key(void *container, const void *event) {
+        auto self = instance; return self && self->chain_key(container, event, self->original_wait_key);
+    }
+    bool chain_key(void *container, const void *event, bool (*original)(void*,const void*)) {
         std::shared_ptr<Container> node;
         {
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            if (self->closing) return false;
-            ++self->native_depth; ++self->generation;
-            node = self->node_of_native(container);
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (closing) return false;
+            ++native_depth; ++generation;
+            node = node_of_native(container);
         }
         bool handled = false;
         try {
-            handled = self->original_document_key(container, event);
-            if (node) self->after_native_key(node, container, handled, event);
+            handled = original(container, event);
+            if (node) after_native_key(node, container, handled, event);
         }
-        catch (...) { self->finish_native(); throw; }
-        self->finish_native(); return handled;
+        catch (...) { finish_native(); throw; }
+        finish_native(); return handled;
     }
     void after_native_key(const std::shared_ptr<Container> &node, void *container, bool handled, const void *event) noexcept {
         try {
@@ -1425,6 +1434,99 @@ struct BrtRuntime {
         }
         set_document_content(node.native.get(), document_text(text), 0);
     }
+    /* PleaseWaitContainer(parent, message): a Container whose one row is a LoadingPrompt showing the
+     * message, with a waiting animation and, once the app reports work, progress. The firmware's
+     * own users show it while they work and close it with closeNormally; Exit closes it to the
+     * parent (its onClose then calls a cancel std::function, which stays empty here). */
+    void create_wait_now(uint64_t serial, uint32_t id, uint32_t parent, const std::string &message, unsigned flags) {
+        if (!profile->wait_bytes) throw std::runtime_error("wait screen unavailable for this firmware profile");
+        auto node = new_node(serial, id, ContainerKind::Wait, parent);
+        if (!wait_table[2]) {
+            auto source = symbol<void**>(libraries[0], "_ZTV19PleaseWaitContainer");
+            if (static_cast<size_t>(profile->wait_words) > wait_table.size()) throw std::runtime_error("wait vtable too large");
+            std::copy(source, source + profile->wait_words, wait_table.begin());
+            original_wait_key = reinterpret_cast<bool(*)(void*,const void*)>(wait_table[33]);
+            wait_table[33] = reinterpret_cast<void*>(wait_key);
+        }
+        void *p = ::operator new(profile->wait_bytes);
+        try {
+            bool percent = flags & BRT_WAIT_PERCENT, steps = flags & BRT_WAIT_STEP;
+            if (profile->hwlabel)
+                symbol<void*(*)(void*,void*,int,bool,bool,const void*)>(libraries[0], "_ZN19PleaseWaitContainerC1EP9ContaineribbRK7HWLabel")
+                    (p, parent_native(*node), 0, percent, steps, make_hwlabel(message.c_str()));
+            else
+                symbol<void*(*)(void*,void*,int,bool,bool,Shared)>(libraries[0], "_ZN19PleaseWaitContainerC1EP9ContaineribbSt10shared_ptrI5LabelE")
+                    (p, parent_native(*node), 0, percent, steps, label(message.c_str()));
+        }
+        catch (...) { ::operator delete(p); throw; }
+        *static_cast<void***>(p) = wait_table.data() + 2;
+        node->native = Shared(p, [](void *v){ dispose(v, 4); });
+        /* 2.6's LoadingPrompt leaves its work counts uninitialized (and divides by the work to
+         * do unguarded, so a stray 0 would raise SIGFPE in its animation thread): start both
+         * firmwares at none of 1 done. */
+        if (flags & BRT_WAIT_PERCENT) set_progress_now(*node, 0, 1);
+        add_node(node);
+    }
+    /* PleaseWaitContainer::setMessage(label): LoadingPrompt::setWaitMsg. */
+    void set_wait_now(Container &node, const std::string &message) {
+        if (profile->hwlabel)
+            symbol<void(*)(void*,const void*)>(libraries[0], "_ZN19PleaseWaitContainer10setMessageE7HWLabel")
+                (node.native.get(), make_hwlabel(message.c_str()));
+        else
+            symbol<void(*)(void*,Shared)>(libraries[0], "_ZN19PleaseWaitContainer10setMessageESt10shared_ptrI5LabelE")
+                (node.native.get(), label(message.c_str()));
+    }
+    /* Its LoadingPrompt's work to do and work done (setTotalWorkToDo / setTotalWorkDone), as
+     * SystemSettings reports a download's progress. */
+    void set_progress_now(Container &node, int done, int total) {
+        void *prompt = progress_row(node);
+        symbol<void(*)(void*,int)>(libraries[0], "_ZN13LoadingPrompt16setTotalWorkToDoEi")(prompt, total);
+        symbol<void(*)(void*,int)>(libraries[0], "_ZN13LoadingPrompt16setTotalWorkDoneEi")(prompt, done);
+    }
+    /* Its LoadingPrompt's current step (setCurrentStepLabel). */
+    void set_step_now(Container &node, const std::string &text) {
+        void *prompt = progress_row(node);
+        if (profile->hwlabel)
+            symbol<void(*)(void*,const void*)>(libraries[0], "_ZN13LoadingPrompt19setCurrentStepLabelERK7HWLabel")(prompt, make_hwlabel(text.c_str()));
+        else    /* 2.6 joins the step to the message as is; 3.1 joins label segments with a space */
+            symbol<void(*)(void*,const std::string&)>(libraries[0],
+                "_ZN13LoadingPrompt19setCurrentStepLabelERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")
+                (prompt, text.empty() || text.back() == ' ' ? text : text + ' ');
+    }
+    void *progress_row(Container &node) {
+        void *prompt = *reinterpret_cast<void**>(static_cast<char*>(node.native.get()) + profile->wait_progress);
+        if (!prompt) throw std::runtime_error("wait screen has no progress row");
+        return prompt;
+    }
+    /* Container::close() for the app: its parent becomes current if it is showing, and a pending
+     * show of it is dropped. Nothing is reported: the app closed it. */
+    void close_container_now(const std::shared_ptr<Container> &node) {
+        std::shared_ptr<Container> parent; bool showing;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (closing || std::find(nodes.begin(), nodes.end(), node) == nodes.end()) return;
+            if (!node->parent) throw std::runtime_error("container has no parent to return to");
+            if (show == node->serial) show = 0;
+            node->deadline = Clock::time_point{};
+            parent = node->parent;
+            showing = current == node->native.get();
+        }
+        if (showing) set_current(*parent);
+    }
+    /* BaseApp::displayToast(label, feedback, queue, logging): the firmware's notification centre
+     * (com.humanware.app.notification) shows it over whatever is current, for this app. */
+    void toast_now(const std::string &text, int sound, int queue, int logging) {
+        if (profile->hwlabel)
+            symbol<void(*)(void*,const void*,int,int,int)>(libraries[0],
+                "_ZN7BaseApp12displayToastERK7HWLabel12FeedbackTypeN13Notifications5QueueENS4_7LoggingE")
+                (app, make_hwlabel(text.c_str()), sound, queue, logging);
+        else {
+            Shared message = label(text.c_str());
+            symbol<void(*)(void*,const Shared*,int,int,int)>(libraries[0],
+                "_ZN7BaseApp12displayToastERKSt10shared_ptrI5LabelE12FeedbackTypeN13Notifications5QueueENS6_7LoggingE")
+                (app, &message, sound, queue, logging);
+        }
+    }
     /* Make a container current (at the next poll, see flush). A message's timeout starts and a
      * dialog's sound plays when it is shown, as with the firmware's own. */
     void show_now(const std::shared_ptr<Container> &node) {
@@ -2041,6 +2143,83 @@ extern "C" int brt_set_document(BrtRuntime *self, uint32_t id, const char *text)
         return self->enqueue_on(serial, [self, content = std::string(text)](const std::shared_ptr<Container> &node) {
             self->set_document_now(*node, content);
         });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_create_wait(BrtRuntime *self, uint32_t id, uint32_t parent, const char *message, unsigned flags) {
+    try {
+        error.clear();
+        if (!self || !message || (flags & ~unsigned(BRT_WAIT_PERCENT | BRT_WAIT_STEP))) throw std::runtime_error("invalid wait screen");
+        self->check();
+        if (!self->profile->wait_bytes) throw std::runtime_error("wait screen unavailable for this firmware profile");
+        return create_container(self, id, ContainerKind::Wait, parent, [self, id, parent, text = std::string(message), flags](uint64_t serial) {
+            self->create_wait_now(serial, id, parent, text, flags);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+/* The serial of container ID, which must be of KIND (WHAT names it in the error). */
+static uint64_t projected_of(BrtRuntime *self, uint32_t id, ContainerKind kind, const char *what) {
+    std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+    auto node = self->find_projected_container(id);
+    if (!node) throw std::runtime_error("unknown container id");
+    if (node->kind != kind) throw std::runtime_error(what);
+    return node->serial;
+}
+extern "C" int brt_set_wait(BrtRuntime *self, uint32_t id, const char *message) {
+    try {
+        error.clear(); if (!self || !message) throw std::runtime_error("invalid wait screen");
+        self->check();
+        uint64_t serial = projected_of(self, id, ContainerKind::Wait, "not a wait screen");
+        return self->enqueue_on(serial, [self, text = std::string(message)](const std::shared_ptr<Container> &node) {
+            self->set_wait_now(*node, text);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_set_progress(BrtRuntime *self, uint32_t id, unsigned done, unsigned total) {
+    try {
+        error.clear();
+        if (!self || !total || done > total || total > INT32_MAX) throw std::runtime_error("invalid progress");
+        self->check();
+        uint64_t serial = projected_of(self, id, ContainerKind::Wait, "not a wait screen");
+        return self->enqueue_on(serial, [self, done, total](const std::shared_ptr<Container> &node) {
+            self->set_progress_now(*node, static_cast<int>(done), static_cast<int>(total));
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_set_step(BrtRuntime *self, uint32_t id, const char *text) {
+    try {
+        error.clear(); if (!self || !text) throw std::runtime_error("invalid step");
+        self->check();
+        uint64_t serial = projected_of(self, id, ContainerKind::Wait, "not a wait screen");
+        return self->enqueue_on(serial, [self, step = std::string(text)](const std::shared_ptr<Container> &node) {
+            self->set_step_now(*node, step);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_close_container(BrtRuntime *self, uint32_t id) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid container");
+        self->check();
+        uint64_t serial;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            auto node = self->find_projected_container(id);
+            if (!node) throw std::runtime_error("unknown container id");
+            if (node->parent == BRT_NO_PARENT) throw std::runtime_error("container has no parent to return to");
+            serial = node->serial;
+        }
+        return self->enqueue([self, serial] {
+            if (auto node = self->node_by_serial(serial)) self->close_container_now(node);
+        }, serial);
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_toast(BrtRuntime *self, const char *text, int feedback, unsigned flags) {
+    try {
+        error.clear();
+        if (!self || !text || feedback < 0 || (flags & ~unsigned(BRT_TOAST_FLUSH | BRT_TOAST_LOG)))
+            throw std::runtime_error("invalid toast");
+        self->check();
+        self->toast_now(text, feedback, (flags & BRT_TOAST_FLUSH) ? 1 : 0, (flags & BRT_TOAST_LOG) ? 1 : 0);
+        return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_show_container(BrtRuntime *self, uint32_t id) {

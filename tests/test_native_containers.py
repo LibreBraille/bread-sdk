@@ -220,7 +220,20 @@ int main() {
     assert(brt_create_document(&rt, 60, 0, "Help", "One\nTwo") == 1);
     assert(brt_set_document(&rt, 60, "Three") == 1 && brt_set_document(&rt, 5, "x") == -1);
     assert(std::string(brt_error()) == "not a document");
+    // Wait screens, closing by the app, toasts: validation (the native work needs the firmware).
+    assert(nls31->wait_bytes == 296 && nls31->wait_progress == 244 && nls31->wait_words == 44);
+    assert(brt_create_wait(&rt, 61, BRT_NO_PARENT, "Copying", 0) == -1);   // needs a parent
+    assert(brt_create_wait(&rt, 61, 0, "Copying", 4) == -1);               // unknown flag
+    assert(brt_create_wait(&rt, 61, 0, "Copying", BRT_WAIT_PERCENT | BRT_WAIT_STEP) == 1);
+    assert(brt_set_progress(&rt, 61, 3, 10) == 1);
+    assert(brt_set_progress(&rt, 61, 11, 10) == -1 && brt_set_progress(&rt, 61, 0, 0) == -1);
+    assert(brt_set_wait(&rt, 61, "Saving") == 1 && brt_set_step(&rt, 61, "Disc 2") == 1);
+    assert(brt_set_wait(&rt, 5, "x") == -1 && std::string(brt_error()) == "not a wait screen");
+    assert(brt_close_container(&rt, 61) == 1);
+    assert(brt_close_container(&rt, 0) == -1);                              // nothing to return to
+    assert(brt_toast(&rt, "x", 0, 4) == -1 && brt_toast(&rt, "x", -1, 0) == -1);
     rt.profile = classic;
+    assert(classic->wait_bytes == 288 && classic->wait_progress == 236 && classic->wait_words == 44);
     assert(brt_add_status(&rt, 5, 83, "1 of 9", BRT_STATUS_DIFF) == -1);    // 3.1 only
     assert(std::string(brt_error()) == "diff status rows unavailable for this firmware profile");
     rt.profile = nls31;
@@ -233,6 +246,8 @@ int main() {
     rt.profile = unknown;
     assert(brt_create_question(&rt, 21, 0, "Q?", "Yes", "No", 0) == -1);
     assert(std::string(brt_error()) == "question dialog unavailable for this firmware profile");
+    assert(brt_create_wait(&rt, 62, 0, "Copying", 0) == -1);
+    assert(std::string(brt_error()) == "wait screen unavailable for this firmware profile");
 
     rt.retired.clear(); rt.root_node().actions.clear();
     while (rt.nodes.size() > 1) rt.nodes.pop_back();

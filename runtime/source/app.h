@@ -48,6 +48,13 @@ int bread_app_ask(BreadApp *,uint32_t screen,const char *question,const char *co
 int bread_app_ask_choice(BreadApp *,uint32_t screen,const BrtRow *rows,size_t count,size_t initial);
 /* Long read-only text to read through (the firmware's document reader); Exit closes it. */
 int bread_app_document(BreadApp *,uint32_t screen,const char *text);
+/* The firmware's wait screen while the app works (see brt_create_wait): FLAGS BRT_WAIT_PERCENT,
+ * BRT_WAIT_STEP. Pop it when the work is done; Exit closes it (BREAD_EVENT_CLOSED), which the
+ * app may treat as cancelling the work. */
+int bread_app_wait(BreadApp *,uint32_t screen,const char *message,unsigned flags);
+int bread_app_set_wait(BreadApp *,uint32_t screen,const char *message);
+int bread_app_progress(BreadApp *,uint32_t screen,unsigned done,unsigned total);
+int bread_app_step(BreadApp *,uint32_t screen,const char *text);
 int bread_app_pop(BreadApp *,uint32_t screen);
 /* The top screen's id. */
 uint32_t bread_app_top(BreadApp *);
@@ -81,6 +88,9 @@ int bread_app_choice_value(BreadApp *,uint32_t screen,uint32_t id);
 /* Status rows (see brt_add_status): FLAGS BRT_STATUS_DIFF; ANNOUNCE speaks a focused row's update. */
 int bread_app_add_status(BreadApp *,uint32_t screen,uint32_t id,const char *text,unsigned flags);
 int bread_app_set_status(BreadApp *,uint32_t screen,uint32_t id,const char *text,int announce);
+/* A toast from the firmware's notification centre, shown over whatever is current, also while
+ * the app is in the background (see brt_toast): FLAGS BRT_TOAST_FLUSH, BRT_TOAST_LOG. */
+int bread_app_toast(BreadApp *,const char *text,int feedback,unsigned flags);
 /* 0 closed; 1 native handlers still unwinding, poll and retry. */
 int bread_app_close(BreadApp *);
 const char *bread_app_error(void);
