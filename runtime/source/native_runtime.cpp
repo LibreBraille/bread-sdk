@@ -6,10 +6,12 @@
 #include "activation.h"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cxxabi.h>
 #include <cstring>
 #include <dlfcn.h>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -70,7 +72,8 @@ void dispose(void *object, unsigned slot) {
 struct NativeConnection;
 struct ConnectionDelete { void operator()(NativeConnection *p) const { dispose(p, 1); } };
 using Connection = std::unique_ptr<NativeConnection, ConnectionDelete>;
-struct Action { void *prompt; uint32_t id; std::string text; };
+/* ref keeps the prompt alive independently of its Container (see BrtRuntime::retired). */
+struct Action { void *prompt; uint32_t id; std::string text; Shared ref; };
 }
 
 struct BrtRuntime {
@@ -88,8 +91,19 @@ struct BrtRuntime {
     std::array<void*,5> key_table{};
     std::array<void*,6> focus_table{};
     std::vector<Action> actions;
-    struct Toggle { void *prompt; uint32_t id; };
+    struct Toggle { void *prompt; uint32_t id; Shared ref; };
     std::vector<Toggle> toggles;
+    /* Live updates. Widget mutations are queued and applied on the opening thread whenever no
+     * native callback is in flight (flush). Prompts removed by a row rebuild stay alive here for
+     * a grace period, because a vendor thread may still be finishing work on one (e.g. an
+     * activation that began before the rebuild). projected_* is the row/toggle set the queue will
+     * produce, so requests can be validated when they are made. */
+    using Clock = std::chrono::steady_clock;
+    std::vector<std::pair<Shared, Clock::time_point>> retired;
+    std::vector<std::function<void()>> pending;
+    size_t projected_rows = 0;
+    std::vector<uint32_t> projected_toggles;
+    std::string apply_error;
     bool toggle_ready = false;
     void (*toggle_content)(void*) = nullptr;
     void (*toggle_audio_timer)(void*) = nullptr;
@@ -408,6 +422,179 @@ struct BrtRuntime {
         toggle_refresh = symbol<void(*)(void*)>(libraries[0], "_ZN6Prompt14refreshDisplayEv");
         toggle_ready = true;
     }
+    bool visible() {
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        return running && focused && root_current && !closing;
+    }
+    /* Prompt::refreshDisplay() == refreshDisplay(true); it draws only if the prompt hasFocus(). */
+    void refresh(void *prompt) {
+        symbol<void(*)(void*)>(libraries[0], "_ZN6Prompt14refreshDisplayEv")(prompt);
+    }
+    void append_action(uint32_t id, const std::string &text) {
+        void *p = ::operator new(profile->prompt_bytes);
+        try {
+            if (profile->hwlabel) {
+                void *lbl = make_hwlabel(text.c_str());
+                symbol<void*(*)(void*,const void*,void*)>(libraries[0], "_ZN11BasicActionC1ERK7HWLabelP9Container")
+                    (p, lbl, root.get());
+            } else {
+                symbol<void*(*)(void*,Shared,void*)>(libraries[0], "_ZN11BasicActionC1ESt10shared_ptrI5LabelEP9Container")
+                    (p, label(text.c_str()), root.get());
+            }
+        }
+        catch (...) { ::operator delete(p); throw; }
+        *static_cast<void***>(p) = action_table.data() + 2;
+        Shared prompt(p, [](void *v){ dispose(v, 2); });
+        symbol<Shared(*)(void*,Shared)>(libraries[0], "_ZN9Container9addPromptESt10shared_ptrI6PromptE")
+            (root.get(), prompt);
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        actions.push_back({p, id, text, prompt});
+    }
+    /* Container::clear and addPrompt take the Container's own mutex, which key navigation also
+     * holds, so a key landing mid-rebuild sees a consistent (possibly shorter) list. */
+    void rebuild_rows(const std::vector<std::pair<uint32_t,std::string>> &rows) {
+        int index = 0;
+        if (running) index = symbol<int(*)(const void*)>(libraries[0], "_ZNK9Container15getCurrentIndexEv")(root.get());
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            auto now = Clock::now();
+            for (auto &action : actions) retired.emplace_back(std::move(action.ref), now);
+            for (auto &toggle : toggles) retired.emplace_back(std::move(toggle.ref), now);
+            actions.clear(); toggles.clear();
+        }
+        symbol<void(*)(void*)>(libraries[0], "_ZN9Container5clearEv")(root.get());
+        for (const auto &row : rows) append_action(row.first, row.second);
+        if (running && !rows.empty()) {
+            index = std::max(0, std::min(index, static_cast<int>(rows.size()) - 1));
+            symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi")(root.get(), index);
+            if (visible())
+                symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(root.get(), true);
+        }
+    }
+    /* setLabel(..., false) stays inside the Prompt's mutex (drops the cached content, stores the
+     * label) and makes no Container call; the redraw is a separate, focus-gated call. */
+    void set_label_now(size_t row, const std::string &text) {
+        void *p; Shared keep;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (row >= actions.size()) throw std::runtime_error("invalid row label");
+            if (actions[row].text == text) return;
+            p = actions[row].prompt; keep = actions[row].ref;
+        }
+        if (profile->hwlabel) {
+            void *lbl = make_hwlabel(text.c_str());
+            symbol<bool(*)(void*,const void*,bool)>(libraries[0], "_ZN6Prompt8setLabelE7HWLabelb")(p, lbl, false);
+        } else {
+            symbol<bool(*)(void*,Shared,bool)>(libraries[0], "_ZN6Prompt8setLabelESt10shared_ptrI5LabelEb")
+                (p, label(text.c_str()), false);
+        }
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (row < actions.size() && actions[row].prompt == p) actions[row].text = text;
+        }
+        if (visible()) refresh(p);
+    }
+    void add_toggle_now(uint32_t id, const std::string &label_text, const std::string &on_label,
+                        const std::string &off_label, bool initial) {
+        ensure_toggle();
+        /* Two empty std::functions (manager pointer null): the stock constructor copies them into
+         * the prompt and never calls them, because toggle_activate replaces activatePrompt. 16 bytes
+         * is the pinned 32-bit layout (_Any_data 8 + _M_manager 4 + _M_invoker 4); brt_open already
+         * asserts sizeof(void*)==4 on target, and the host-compiled tests never reach the real ctor.
+         * The copy only reads the (zero) manager pointer, so a larger host std::function stays in bounds. */
+        alignas(8) unsigned char empty_fn[32] = {0};
+        void *p = ::operator new(profile->toggle_bytes);
+        try {
+            if (profile->hwlabel) {
+                void *lbl = make_hwlabel(label_text.c_str());
+                void *on = make_hwlabel(on_label.c_str());
+                void *off = make_hwlabel(off_label.c_str());
+                void *trailing = make_hwlabel("");
+                symbol<void*(*)(void*,const void*,void*,const void*,const void*,bool,const void*,const void*,const void*)>(
+                    libraries[0],
+                    "_ZN17ToggleValuePromptC1ERK7HWLabelP9ContainerS0_S0_bRKSt8functionIFvbEERKS5_IFbbEES0_")
+                    (p, lbl, root.get(), on, off, initial, empty_fn, empty_fn, trailing);
+            } else {
+                std::string trailing;
+                symbol<void*(*)(void*,Shared,void*,const std::string&,const std::string&,bool,const void*,const void*,const std::string&)>(
+                    libraries[0],
+                    "_ZN17ToggleValuePromptC1ESt10shared_ptrI5LabelEP9ContainerRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESC_bRKSt8functionIFvbEERKSD_IFbbEESC_")
+                    (p, label(label_text.c_str()), root.get(), on_label, off_label, initial, empty_fn, empty_fn, trailing);
+            }
+        }
+        catch (...) { ::operator delete(p); throw; }
+        *static_cast<void***>(p) = toggle_table.data() + 2;
+        Shared prompt(p, [](void *v){ dispose(v, 2); });
+        symbol<Shared(*)(void*,Shared)>(libraries[0], "_ZN9Container9addPromptESt10shared_ptrI6PromptE")
+            (root.get(), prompt);
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        toggles.push_back({p, id, prompt});
+    }
+    /* An application-initiated state change: same content rebuild as toggle_activate, but it is
+     * not reported through brt_poll (the application already knows). */
+    void set_toggle_now(uint32_t id, bool state) {
+        void *p = nullptr; Shared keep;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            for (const auto &toggle : toggles) if (toggle.id == id) { p = toggle.prompt; keep = toggle.ref; break; }
+            if (!p) throw std::runtime_error("unknown toggle id");
+            auto value = static_cast<unsigned char*>(p) + profile->toggle_value;
+            if ((*value != 0) == state) return;
+            *value = state ? 1 : 0;
+        }
+        toggle_content(p);
+        if (visible()) refresh(p);
+    }
+    /* Apply queued updates while no native callback is in flight. Vendor hooks never wait on
+     * this, so it cannot deadlock against a vendor thread; a key dispatch that starts mid-update
+     * is serialized by the toolkit's own Container/Prompt mutexes. Returns true when the queue is
+     * empty. Expired retired prompts are destroyed here, outside ui_mutex. */
+    bool flush() {
+        for (;;) {
+            std::function<void()> op;
+            std::vector<Shared> expired;
+            {
+                std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+                if (closing) { pending.clear(); return true; }
+                if (native_depth || focus_transition) return pending.empty();
+                auto cutoff = Clock::now() - std::chrono::seconds(10);
+                while (!retired.empty() && retired.front().second < cutoff) {
+                    expired.push_back(std::move(retired.front().first));
+                    retired.erase(retired.begin());
+                }
+                if (pending.empty()) return true;
+                op = std::move(pending.front());
+                pending.erase(pending.begin());
+            }
+            expired.clear();
+            try { op(); }
+            catch (const std::exception &e) {
+                std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+                if (apply_error.empty()) apply_error = e.what();
+            }
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            ++generation;
+        }
+    }
+    /* flush, then surface the first failure of an update applied by it. */
+    bool drain() {
+        bool done = flush();
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        if (!apply_error.empty()) {
+            std::string message = std::move(apply_error); apply_error.clear();
+            throw std::runtime_error("live update failed: " + message);
+        }
+        return done;
+    }
+    /* 0 applied, 1 queued (a later brt_poll applies it), -1 if applying it failed. */
+    int enqueue(std::function<void()> op) {
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (pending.size() >= 256) throw std::runtime_error("live update queue full");
+            pending.push_back(std::move(op));
+        }
+        return drain() ? 0 : 1;
+    }
     ~BrtRuntime() {
         /* Stop/join any constructor dispatch before releasing native observers. */
         if (async && connection && leave) leave(connection.get());
@@ -420,6 +607,9 @@ struct BrtRuntime {
          * queued keys from entering native code. Container D1 reads its BaseApp
          * pointer, so destroy root while app is alive, without the SDK mutex. */
         if (app) symbol<void(*)(void*)>(libraries[0], "_ZN7BaseApp21unsetCurrentContainerEv")(app);
+        /* Drop the SDK's own prompt references before the root, so live prompts are destroyed by
+         * their Container and retired ones here, both while Container and app are alive. */
+        pending.clear(); actions.clear(); toggles.clear(); retired.clear();
         root.reset();
         if (app) dispose(app, 5);
         app = nullptr;
@@ -530,57 +720,29 @@ extern "C" int brt_set_rows(BrtRuntime *self, const BrtRow *rows, size_t count) 
     try {
         error.clear(); if (!self || (!rows && count) || count > 512) throw std::runtime_error("invalid rows");
         self->check();
-        {
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            if (self->running || self->native_depth || self->focus_transition) return 1;
-        }
-        symbol<void(*)(void*)>(self->libraries[0], "_ZN9Container5clearEv")(self->root.get());
-        /* Container::clear destroyed every prompt, toggles included; drop their stale handles. */
-        self->actions.clear(); self->actions.reserve(count); self->toggles.clear();
+        std::vector<std::pair<uint32_t,std::string>> copy; copy.reserve(count);
         for (size_t i = 0; i < count; ++i) {
             if (!rows[i].label) throw std::runtime_error("missing row label");
-            void *p = ::operator new(self->profile->prompt_bytes);
-            try {
-                if (self->profile->hwlabel) {
-                    void *lbl = self->make_hwlabel(rows[i].label);
-                    symbol<void*(*)(void*,const void*,void*)>(self->libraries[0], "_ZN11BasicActionC1ERK7HWLabelP9Container")
-                        (p, lbl, self->root.get());
-                } else {
-                    symbol<void*(*)(void*,Shared,void*)>(self->libraries[0], "_ZN11BasicActionC1ESt10shared_ptrI5LabelEP9Container")
-                        (p, self->label(rows[i].label), self->root.get());
-                }
-            }
-            catch (...) { ::operator delete(p); throw; }
-            *static_cast<void***>(p) = self->action_table.data() + 2;
-            Shared prompt(p, [](void *v){ dispose(v, 2); });
-            symbol<Shared(*)(void*,Shared)>(self->libraries[0], "_ZN9Container9addPromptESt10shared_ptrI6PromptE")
-                (self->root.get(), prompt);
-            self->actions.push_back({p, rows[i].id, rows[i].label});
+            copy.emplace_back(rows[i].id, rows[i].label);
         }
-        return 0;
+        {
+            /* A new row set clears toggles too, so it supersedes every queued update. */
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            self->pending.clear();
+            self->projected_rows = count; self->projected_toggles.clear();
+        }
+        return self->enqueue([self, copy = std::move(copy)] { self->rebuild_rows(copy); });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_set_label(BrtRuntime *self, size_t row, const char *text) {
     try {
-        error.clear(); if (!self || row >= self->actions.size() || !text) throw std::runtime_error("invalid row label");
+        error.clear(); if (!self || !text) throw std::runtime_error("invalid row label");
         self->check();
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            if (self->running || self->native_depth || self->focus_transition) return 1;
+            if (row >= self->projected_rows) throw std::runtime_error("invalid row label");
         }
-        if (self->actions[row].text == text) return 0;
-        /* Keep the Container/row identity. Native setLabel invalidates its content;
-         * pan restoration and an explicit visible refresh still need a live probe. */
-        if (self->profile->hwlabel) {
-            void *lbl = self->make_hwlabel(text);
-            symbol<bool(*)(void*,const void*,bool)>(self->libraries[0], "_ZN6Prompt8setLabelE7HWLabelb")
-                (self->actions[row].prompt, lbl, false);
-        } else {
-            symbol<bool(*)(void*,Shared,bool)>(self->libraries[0], "_ZN6Prompt8setLabelESt10shared_ptrI5LabelEb")
-                (self->actions[row].prompt, self->label(text), false);
-        }
-        self->actions[row].text = text;
-        return 0;
+        return self->enqueue([self, row, value = std::string(text)] { self->set_label_now(row, value); });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_add_toggle(BrtRuntime *self, uint32_t id, const char *label,
@@ -592,41 +754,26 @@ extern "C" int brt_add_toggle(BrtRuntime *self, uint32_t id, const char *label,
         if (!self->profile->toggle_bytes) throw std::runtime_error("toggle widget unavailable for this firmware profile");
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            if (self->running || self->native_depth || self->focus_transition) return 1;
+            auto &ids = self->projected_toggles;
+            if (std::find(ids.begin(), ids.end(), id) != ids.end()) throw std::runtime_error("duplicate toggle id");
+            ids.push_back(id);
         }
-        self->ensure_toggle();
-        /* Two empty std::functions (manager pointer null): the stock constructor copies them into
-         * the prompt and never calls them, because toggle_activate replaces activatePrompt. 16 bytes
-         * is the pinned 32-bit layout (_Any_data 8 + _M_manager 4 + _M_invoker 4); brt_open already
-         * asserts sizeof(void*)==4 on target, and the host-compiled tests never reach the real ctor.
-         * The copy only reads the (zero) manager pointer, so a larger host std::function stays in bounds. */
-        alignas(8) unsigned char empty_fn[32] = {0};
-        void *p = ::operator new(self->profile->toggle_bytes);
-        try {
-            if (self->profile->hwlabel) {
-                void *lbl = self->make_hwlabel(label);
-                void *on = self->make_hwlabel(on_label);
-                void *off = self->make_hwlabel(off_label);
-                void *trailing = self->make_hwlabel("");
-                symbol<void*(*)(void*,const void*,void*,const void*,const void*,bool,const void*,const void*,const void*)>(
-                    self->libraries[0],
-                    "_ZN17ToggleValuePromptC1ERK7HWLabelP9ContainerS0_S0_bRKSt8functionIFvbEERKS5_IFbbEES0_")
-                    (p, lbl, self->root.get(), on, off, initial != 0, empty_fn, empty_fn, trailing);
-            } else {
-                std::string on(on_label), off(off_label), trailing;
-                symbol<void*(*)(void*,Shared,void*,const std::string&,const std::string&,bool,const void*,const void*,const std::string&)>(
-                    self->libraries[0],
-                    "_ZN17ToggleValuePromptC1ESt10shared_ptrI5LabelEP9ContainerRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESC_bRKSt8functionIFvbEERKSD_IFbbEESC_")
-                    (p, self->label(label), self->root.get(), on, off, initial != 0, empty_fn, empty_fn, trailing);
-            }
+        return self->enqueue([self, id, text = std::string(label), on = std::string(on_label),
+                              off = std::string(off_label), first = initial != 0] {
+            self->add_toggle_now(id, text, on, off, first);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_set_toggle(BrtRuntime *self, uint32_t id, int state) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid toggle update");
+        self->check();
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            auto &ids = self->projected_toggles;
+            if (std::find(ids.begin(), ids.end(), id) == ids.end()) throw std::runtime_error("unknown toggle id");
         }
-        catch (...) { ::operator delete(p); throw; }
-        *static_cast<void***>(p) = self->toggle_table.data() + 2;
-        Shared prompt(p, [](void *v){ dispose(v, 2); });
-        symbol<Shared(*)(void*,Shared)>(self->libraries[0], "_ZN9Container9addPromptESt10shared_ptrI6PromptE")
-            (self->root.get(), prompt);
-        self->toggles.push_back({p, id});
-        return 0;
+        return self->enqueue([self, id, on = state != 0] { self->set_toggle_now(id, on); });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_toggle_state(BrtRuntime *self, uint32_t id) {
@@ -685,6 +832,7 @@ extern "C" int brt_poll(BrtRuntime *self, int milliseconds, uint32_t *row) {
             throw std::runtime_error("invalid poll");
         self->check();
         for (unsigned i = 0; i < 64 && self->dispatch(self->connection.get()); ++i) {}
+        self->drain();
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             if (self->input_overflow) throw std::runtime_error("native input queue overflow; restart application");
@@ -714,6 +862,7 @@ extern "C" int brt_poll_input(BrtRuntime *self, int milliseconds, BrtInput *inpu
             throw std::runtime_error("invalid input poll");
         self->check();
         for (unsigned i=0; i<64 && self->dispatch(self->connection.get()); ++i) {}
+        self->drain();
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             if (self->input_overflow) throw std::runtime_error("native input queue overflow; restart application");

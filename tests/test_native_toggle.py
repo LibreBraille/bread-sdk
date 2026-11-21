@@ -3,7 +3,9 @@
 The real widget construction (dlsym of the firmware constructor, vtable clone, addPrompt)
 needs the full firmware environment and is validated on the emulator/device. This checks the
 host-testable half: that activating a toggle flips its state byte, rebuilds and refreshes the native
-display content once, reports the row id like an action, and that brt_toggle_state reads it back.
+display content once, reports the row id like an action, and that brt_toggle_state reads it back; and
+the live-update queue: updates apply immediately when no native callback is in flight, are queued
+(and applied by a later flush) while one is, are validated when requested, and surface failures.
 """
 from pathlib import Path
 import os
@@ -79,6 +81,28 @@ int main() {
     runtime.closing = true;                                      // closing suppresses activation
     assert(!BrtRuntime::toggle_activate(object.data()));
     runtime.closing = false;
+
+    // Live updates: app-set state applies at once when no native callback is in flight.
+    runtime.projected_toggles = {7};
+    rebuilt = 0;
+    assert(brt_set_toggle(&runtime, 7, 1) == 0);
+    assert(object[profile->toggle_value] == 1 && rebuilt == 1);
+    assert(runtime.activated.size() == 2);                       // not reported as an activation
+    assert(brt_set_toggle(&runtime, 7, 1) == 0 && rebuilt == 1); // no-op when unchanged
+
+    runtime.native_depth = 1;                                    // a key is being dispatched
+    assert(brt_set_toggle(&runtime, 7, 0) == 1);                 // queued, not applied
+    assert(object[profile->toggle_value] == 1 && brt_toggle_state(&runtime, 7) == 1);
+    runtime.native_depth = 0;
+    assert(runtime.flush());                                     // what brt_poll does
+    assert(object[profile->toggle_value] == 0 && rebuilt == 2);
+
+    assert(brt_set_toggle(&runtime, 99, 1) == -1);               // validated when requested
+    assert(brt_set_label(&runtime, 0, "x") == -1);               // no rows
+    bool reported = false;
+    try { runtime.enqueue([] { throw std::runtime_error("boom"); }); }
+    catch (const std::exception &e) { reported = std::string(e.what()) == "live update failed: boom"; }
+    assert(reported && runtime.pending.empty());
 
     BrtRuntime::instance = nullptr;
     puts("native toggle tests passed");

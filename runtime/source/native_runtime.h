@@ -29,20 +29,30 @@ BrtRuntime *brt_open(const char *library_directory, const char *name, int activi
 int brt_claim_name(BrtRuntime *, const char *service_name);
 /* Call public methods on the opening thread. Native keys run on a vendor worker;
  * focus callbacks run on the bus dispatcher. Snapshot locks never cover vendor
- * calls. Live widget updates are disabled after start (return 1) until a safe
- * native worker mutation boundary is established; 0 means applied before start. */
+ * calls.
+ * Widget updates (brt_set_rows, brt_set_label, brt_add_toggle, brt_set_toggle) work
+ * before and after start, including on the visible screen. Each is validated when
+ * called, then applied in call order on this thread whenever no native callback is in
+ * flight: 0 = applied now, 1 = queued (brt_poll / brt_poll_input apply it), -1 = invalid
+ * or failed (brt_error; a failure of a queued update is reported by the poll that applied
+ * it). A visible change redraws the focused row; rows it removes are freed after a grace
+ * period, since a vendor thread may still be finishing work on one. */
+/* Replace every row; toggles are removed too. The cursor keeps its position, clamped. */
 int brt_set_rows(BrtRuntime *, const BrtRow *, size_t);
 int brt_set_label(BrtRuntime *, size_t, const char *);
-/* Append a native ToggleValuePrompt row after the brt_set_rows actions, sharing their
- * container and pre-start constraints (returns 1 deferred if running, like brt_set_rows;
- * a fresh brt_set_rows clears toggles too). on_label/off_label are the value text for the
- * two states; initial != 0 starts in the first (on) state. Activating the row (Enter)
- * flips the state, refreshes the native display, and reports the row id through brt_poll,
- * exactly like an action row; read the new state with brt_toggle_state. Returns -1 and sets
- * brt_error on a firmware profile whose ToggleValuePrompt ABI is not yet characterized. */
+/* Append a native ToggleValuePrompt row after the brt_set_rows actions, in their container
+ * (a fresh brt_set_rows clears toggles too); ids must be unique. on_label/off_label are the
+ * value text for the two states; initial != 0 starts in the first (on) state. Activating
+ * the row (Enter) flips the state, refreshes the native display, and reports the row id
+ * through brt_poll, exactly like an action row; read the new state with brt_toggle_state.
+ * Returns -1 and sets brt_error on a firmware profile whose ToggleValuePrompt ABI is not
+ * yet characterized. */
 int brt_add_toggle(BrtRuntime *, uint32_t id, const char *label,
                    const char *on_label, const char *off_label, int initial);
-/* Current state of a toggle row by id: 1 = first/on, 0 = second/off, -1 unknown/error. */
+/* Set a toggle row's state from the application (1 = first/on). Not reported by brt_poll. */
+int brt_set_toggle(BrtRuntime *, uint32_t id, int state);
+/* Current state of a toggle row by id: 1 = first/on, 0 = second/off, -1 unknown/error.
+ * Reflects applied updates only. */
 int brt_toggle_state(BrtRuntime *, uint32_t id);
 int brt_state(BrtRuntime *, BrtState *);
 /* Native toolkit cache revision, including language/profile/table changes. */
