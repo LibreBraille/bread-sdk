@@ -11,6 +11,9 @@ struct BreadApp {
  uint32_t translation_revision;int has_translation_revision;
  unsigned flags;int has_view,started,has_frame,seen_focused,seen_root,cursor_visible,home_requested,busy;size_t cursor,cursor_limit;
  uint8_t frame[40];BrtInput pending[32],queued;size_t pending_read,pending_count;int has_queued;
+ /* Screens: stack[0] is the root (container 0). Events: a ring filled by bread_app_poll. */
+ int widgets;struct {uint32_t id;unsigned flags;} stack[32];size_t depth;
+ BreadEvent events[64];size_t event_read,event_count;int event_overflow;
 };
 static char last_error[512];
 /* Only one native runtime can exist. A failed open still retains its allocation
@@ -60,10 +63,11 @@ static void announce(void *user,const char *text,unsigned long context,unsigned 
 }
 BreadApp *bread_app_open(const BreadAppOptions *options){
  if(failed_open){if(bread_app_close(failed_open)){snprintf(last_error,sizeof last_error,"prior failed open is still closing; original error: %.440s",failed_error);return NULL;}failed_open=NULL;}
- if(!options||!options->name||!options->service_name||options->activity<=0){error("invalid app metadata");return NULL;}
+ if(!options||!options->name||!options->service_name||options->activity<=0||(options->flags&~(unsigned)BREAD_APP_WIDGETS)){error("invalid app metadata");return NULL;}
  size_t width=options->width?options->width:(size_t)bread_app_cells();
  if(width!=20&&width!=40){error("unsupported braille width");return NULL;}
  BreadApp *self=calloc(1,sizeof *self);if(!self)return NULL;self->width=width;
+ self->widgets=(options->flags&BREAD_APP_WIDGETS)!=0;self->depth=1;
  self->native=brt_open("/usr/lib",options->name,options->activity);
  if(!self->native){error(brt_error());free(self);return NULL;}
  fprintf(stderr,"shared app: claim stable service\n");
@@ -75,7 +79,7 @@ BreadApp *bread_app_open(const BreadAppOptions *options){
  if(!self->view){error("view creation failed");close_failed_open(self);return NULL;}
  BrtSurfaceOptions surface={0};
  fprintf(stderr,"shared app: register native surface\n");
- if(brt_set_surface(self->native,&surface)||brt_start(self->native)){error(brt_error());close_failed_open(self);return NULL;}
+ if((!self->widgets&&brt_set_surface(self->native,&surface))||brt_start(self->native)){error(brt_error());close_failed_open(self);return NULL;}
  self->started=1;BrtState initial;
  fprintf(stderr,"shared app: ready\n");
  if(!brt_state(self->native,&initial)){self->seen_epoch=initial.focus_epoch;self->seen_focused=initial.focused;self->seen_root=initial.root_current;}
@@ -83,12 +87,43 @@ BreadApp *bread_app_open(const BreadAppOptions *options){
 }
 int bread_app_surface(BreadApp *self,uint64_t id,unsigned flags){
  if(!self)return -1;
+ if(self->widgets){error("the root is a widget list (BREAD_APP_WIDGETS)");return -1;}
  if(self->has_view&&self->view_id==id&&self->flags==flags)return 0;
  BrtSurfaceOptions options={flags};int result=brt_set_surface(self->native,&options);
  if(result<0){error(brt_error());return -1;}
  if(result>0)return result;
  self->pending_read=self->pending_count=0;self->has_queued=0;
  self->view_id=id;self->flags=flags;self->has_view=1;return result;
+}
+static int stacked(BreadApp *self,uint32_t screen){
+ for(size_t i=0;i<self->depth;i++)if(self->stack[i].id==screen)return (int)i;
+ return -1;
+}
+/* Destroy screens from the top down to index I (the firmware or bread_app_pop has already shown
+ * the one below). */
+static void unstack(BreadApp *self,size_t i){
+ while(self->depth>i){self->depth--;(void)brt_destroy_container(self->native,self->stack[self->depth].id);}
+}
+static void take(BreadApp *self,const BrtEvent *e){
+ int i=stacked(self,e->container);if(i<0)return; /* popped by the app meanwhile */
+ BreadEvent out={BREAD_EVENT_ACTIVATED,e->container,e->row,e->value};
+ switch(e->kind){
+  case BRT_EVENT_ACTIVATED:break;
+  case BRT_EVENT_EXIT:out.kind=BREAD_EVENT_BACK;break;
+  case BRT_EVENT_CLOSED:case BRT_EVENT_ANSWERED:
+   out.kind=e->kind==BRT_EVENT_CLOSED?BREAD_EVENT_CLOSED:BREAD_EVENT_ANSWERED;
+   if(i>0)unstack(self,(size_t)i);
+   break;
+  default:return;
+ }
+ if(self->event_count==64){self->event_overflow=1;return;}
+ self->events[(self->event_read+self->event_count++)%64]=out;
+}
+/* Runtime events (activations, closes, answers): the first poll may wait MS. */
+static int gather(BreadApp *self,int ms){
+ BrtEvent e;int r;
+ while((r=brt_poll_event(self->native,ms,&e))==1){take(self,&e);ms=0;}
+ return r;
 }
 static int decode_text(BreadApp *self,BrtInput *input,const BrtState *state){
  if(input->kind!=BRT_INPUT_TEXT||input->value<0x2800||input->value>0x28ff)return 1;
@@ -109,9 +144,10 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
   * waits for a modal to finish. Leave new SDK inputs queued until then. */
  int ready=0;
  if(self->has_queued||self->pending_read<self->pending_count){
-  uint32_t ignored;int result=brt_poll(self->native,ms,&ignored);if(result<0)return result;
+  int result=gather(self,ms);if(result<0)return result;
  }else ready=brt_poll_input(self->native,ms,input);
  if(ready<0)return ready;
+ if(gather(self,0)<0){error(brt_error());return -1;}
  BrtState state;
  if(brt_state(self->native,&state))return -1;
  if(ready&&input->focus_epoch!=state.focus_epoch)ready=0;
@@ -138,7 +174,7 @@ size_t bread_app_content_width(BreadApp *self,int busy,int percent){return self?
 int bread_app_present(BreadApp *self,const BreadAppFrame *row,size_t *extent,size_t *occupied){
  if(extent)*extent=0;
  if(occupied)*occupied=0;
- if(!self||!row||!extent||!occupied)return 0;
+ if(!self||!row||!extent||!occupied||self->widgets)return 0;
  BrtState state;if(brt_state(self->native,&state)||!state.focused||!state.root_current||state.native_depth||state.focus_transition)return 0;
  uint32_t revision;if(brt_translation_revision(self->native,&revision))return 0;
  if(!self->has_translation_revision||self->translation_revision!=revision){
@@ -153,6 +189,67 @@ int bread_app_present(BreadApp *self,const BreadAppFrame *row,size_t *extent,siz
 int bread_app_backtranslate(BreadApp *self,unsigned dots,uint32_t *text,size_t cap){return self?bread_translation_backward(self->translation,dots,text,cap):-1;}
 int bread_app_home(BreadApp *self){return self?brt_home(self->native):-1;}
 int bread_app_focus(BreadApp *self,int activity){return self?brt_focus(self->native,activity):-1;}
+static int failed(int result){if(result<0)error(brt_error());return result;}
+static int over(BreadApp *self,uint32_t screen,unsigned flags,int created){
+ if(failed(created)<0)return -1;
+ int shown=failed(brt_show_container(self->native,screen));
+ if(shown<0){(void)brt_destroy_container(self->native,screen);return -1;}
+ self->stack[self->depth].id=screen;self->stack[self->depth].flags=flags;self->depth++;
+ return created|shown;
+}
+static int room(BreadApp *self){
+ if(!self)return 0;
+ if(self->depth==sizeof self->stack/sizeof *self->stack){error("too many screens");return 0;}
+ return 1;
+}
+static uint32_t top(BreadApp *self){return self->stack[self->depth-1].id;}
+int bread_app_push(BreadApp *self,uint32_t screen,unsigned flags){
+ if(!room(self))return -1;
+ if(flags&~(unsigned)BREAD_SCREEN_MANUAL_BACK){error("invalid screen flags");return -1;}
+ /* With a parent, the firmware itself closes the screen to it on Exit. */
+ uint32_t parent=flags&BREAD_SCREEN_MANUAL_BACK?BRT_NO_PARENT:top(self);
+ return over(self,screen,flags,brt_create_container(self->native,screen,parent,"bread screen"));
+}
+int bread_app_message(BreadApp *self,uint32_t screen,const char *text,unsigned timeout_ms,int feedback){
+ if(!room(self))return -1;
+ return over(self,screen,0,brt_create_message(self->native,screen,top(self),text,timeout_ms,feedback));
+}
+int bread_app_ask(BreadApp *self,uint32_t screen,const char *question,const char *confirm,const char *cancel,int feedback){
+ if(!room(self))return -1;
+ return over(self,screen,0,brt_create_question(self->native,screen,top(self),question,confirm,cancel,feedback));
+}
+int bread_app_ask_choice(BreadApp *self,uint32_t screen,const BrtRow *rows,size_t count,size_t initial){
+ if(!room(self))return -1;
+ return over(self,screen,0,brt_create_ask_choice(self->native,screen,top(self),"bread choice",rows,count,initial));
+}
+int bread_app_pop(BreadApp *self,uint32_t screen){
+ if(!self)return -1;
+ int i=stacked(self,screen);
+ if(i<=0){error(i?"unknown screen":"the root screen cannot be popped");return -1;}
+ if(failed(brt_show_container(self->native,self->stack[i-1].id))<0)return -1;
+ unstack(self,(size_t)i);return 0;
+}
+uint32_t bread_app_top(BreadApp *self){return self?top(self):0;}
+int bread_app_event(BreadApp *self,BreadEvent *event){
+ if(!self||!event)return -1;
+ if(self->event_overflow){error("widget event queue overflow; restart application");return -1;}
+ if(!self->event_count)return 0;
+ *event=self->events[self->event_read];self->event_read=(self->event_read+1)%64;self->event_count--;return 1;
+}
+#define NATIVE(call) return self?failed(call):-1
+int bread_app_rows(BreadApp *self,uint32_t screen,const BrtRow *rows,size_t count){NATIVE(brt_set_rows(self->native,screen,rows,count));}
+int bread_app_label(BreadApp *self,uint32_t screen,size_t row,const char *text){NATIVE(brt_set_label(self->native,screen,row,text));}
+int bread_app_cursor(BreadApp *self,uint32_t screen,size_t row){NATIVE(brt_set_cursor(self->native,screen,row));}
+int bread_app_add_toggle(BreadApp *self,uint32_t screen,uint32_t id,const char *label,const char *on,const char *off,int initial){NATIVE(brt_add_toggle(self->native,screen,id,label,on,off,initial));}
+int bread_app_set_toggle(BreadApp *self,uint32_t screen,uint32_t id,int state){NATIVE(brt_set_toggle(self->native,screen,id,state));}
+int bread_app_toggle_state(BreadApp *self,uint32_t screen,uint32_t id){NATIVE(brt_toggle_state(self->native,screen,id));}
+int bread_app_add_text(BreadApp *self,uint32_t screen,uint32_t id,const char *label,const char *initial,unsigned flags){NATIVE(brt_add_text(self->native,screen,id,label,initial,flags));}
+int bread_app_set_text(BreadApp *self,uint32_t screen,uint32_t id,const char *value){NATIVE(brt_set_text(self->native,screen,id,value));}
+int bread_app_text_value(BreadApp *self,uint32_t screen,uint32_t id,char *buffer,size_t size){NATIVE(brt_text_value(self->native,screen,id,buffer,size));}
+int bread_app_add_choice(BreadApp *self,uint32_t screen,uint32_t id,const char *label,const char *const *options,size_t count,size_t initial){NATIVE(brt_add_choice(self->native,screen,id,label,options,count,initial));}
+int bread_app_set_choice(BreadApp *self,uint32_t screen,uint32_t id,size_t index){NATIVE(brt_set_choice(self->native,screen,id,index));}
+int bread_app_choice_value(BreadApp *self,uint32_t screen,uint32_t id){NATIVE(brt_choice_value(self->native,screen,id));}
+#undef NATIVE
 int bread_app_close(BreadApp *self){
  if(!self)return 0;
  if(self->native){

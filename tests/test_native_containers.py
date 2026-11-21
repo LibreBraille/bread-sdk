@@ -1,0 +1,192 @@
+"""Exercise the runtime's containers and events without loading firmware libraries.
+
+Building containers, making them current and the firmware's own key handling need the firmware
+environment and are covered by the emulator UI tests. This checks the host-testable half: create,
+show and destroy are validated when requested (unique ids, parents that exist, dialogs need a
+parent, the root and containers with children are not destroyed, widgets only in list
+containers); requests queue while a native callback is in flight; events carry the container;
+an askChoice row answers, a message's row dismisses and a question's confirm/cancel answers, each
+closing to the parent without destroying; destroying keeps objects for the grace period and
+refuses the showing container; a message times out; the key hook reports CLOSED when the
+firmware closed a container to its parent and EXIT when a container without one left Exit
+unhandled.
+"""
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@unittest.skipUnless(os.name == 'posix' and shutil.which('g++'), 'requires Linux C++ toolchain')
+class NativeContainers(unittest.TestCase):
+    def test_containers_projection_and_events(self):
+        sdk = ROOT / 'runtime/bread-app-runtime/source'
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'containers.cpp'
+            binary = Path(temporary) / 'containers'
+            source.write_text(r'''
+#include "native_runtime.cpp"
+#include <cassert>
+#include <cstring>
+#include <string>
+using C = BrtRuntime::Container;
+using K = BrtRuntime::ContainerKind;
+static int fake_current_storage;
+static void *fake_current = nullptr;
+static void *current_of(void *) { return fake_current; }
+static void no_combo(void *, const void *) {}
+static void no_destroy(void *) {}
+static int exit_command(void *, const void *, const char *, char *out, size_t size) {
+    std::snprintf(out, size, "Exit"); return 0;
+}
+static std::shared_ptr<C> make(BrtRuntime &rt, uint64_t serial, uint32_t id, K kind, std::shared_ptr<C> parent) {
+    auto node = std::make_shared<C>();
+    node->serial = serial; node->id = id; node->kind = kind; node->parent = parent;
+    node->native = Shared(new int(0), [](void *p) { delete static_cast<int*>(p); });
+    rt.nodes.push_back(node);
+    return node;
+}
+int main() {
+    const bread_native::Profile *nls31 = nullptr, *unknown = nullptr;
+    for (const auto &candidate : bread_native::profiles) {
+        if (!std::strcmp(candidate.name, "nls-3.1")) nls31 = &candidate;
+        if (!std::strcmp(candidate.name, "nls")) unknown = &candidate;
+    }
+    assert(nls31 && nls31->question_bytes == 328 && nls31->question_confirm == 256);
+    for (const auto &candidate : bread_native::profiles)
+        if (!std::strcmp(candidate.name, "braille-reader-2.6"))
+            assert(candidate.question_bytes == 320 && candidate.question_confirm == 248);
+    assert(unknown && unknown->question_bytes == 0);
+
+    BrtRuntime rt;
+    rt.profile = nls31;
+    BrtRuntime::instance = &rt;
+    assert(rt.nodes.size() == 1 && rt.root_node().serial == 1 && !rt.root_node().parent);
+
+    // Requests are validated when made; while a key is in flight they queue.
+    rt.native_depth = 1;
+    assert(brt_create_container(&rt, 5, BRT_NO_PARENT, "Settings") == 1);
+    assert(brt_create_container(&rt, 5, 0, "Again") == -1);
+    assert(std::string(brt_error()) == "duplicate container id");
+    assert(brt_create_container(&rt, 6, 42, "Orphan") == -1);
+    assert(std::string(brt_error()) == "unknown parent container");
+    assert(brt_create_container(&rt, BRT_NO_PARENT, 0, "Bad") == -1);
+    assert(brt_create_message(&rt, 7, BRT_NO_PARENT, "Saved", 0, 0) == -1);   // dialogs need a parent
+    assert(std::string(brt_error()) == "a dialog needs a parent to return to");
+    assert(brt_create_message(&rt, 7, 5, "Saved", 0, -1) == -1);              // bad feedback
+    assert(brt_create_message(&rt, 7, 5, "Saved", 0, 0) == 1);
+    BrtRow options[] = {{1, "Name"}, {2, "Date"}};
+    assert(brt_create_ask_choice(&rt, 9, 5, "Sort", options, 2, 2) == -1);    // initial out of range
+    assert(brt_create_ask_choice(&rt, 9, 5, "Sort", options, 2, 1) == 1);
+    assert(brt_create_question(&rt, 20, 5, "Delete?", "", "Keep", 0) == -1);  // labels required
+    assert(brt_create_question(&rt, 20, 5, "Delete?", "Delete", "Keep", 0) == 1);
+    BrtRow rows[] = {{51, "Alpha"}};
+    assert(brt_set_rows(&rt, 9, rows, 1) == -1);                              // not a list
+    assert(std::string(brt_error()) == "only list containers hold rows and widgets");
+    assert(brt_set_rows(&rt, 42, rows, 1) == -1);
+    assert(brt_set_rows(&rt, 5, rows, 1) == 1 && brt_set_label(&rt, 5, 0, "A") == 1);
+    assert(brt_set_label(&rt, 0, 0, "x") == -1);                              // the root has no rows yet
+    assert(brt_show_container(&rt, 42) == -1 && brt_show_container(&rt, 9) == 1);
+    assert(brt_destroy_container(&rt, 0) == -1);                              // the root stays
+    assert(brt_destroy_container(&rt, 5) == -1);                              // it has children
+    assert(std::string(brt_error()) == "container has children; destroy them first");
+    assert(brt_destroy_container(&rt, 20) == 1 && brt_destroy_container(&rt, 20) == -1);
+    assert(brt_create_question(&rt, 20, 5, "Again?", "Yes", "No", 0) == 1);  // an id freed by destroy
+    assert(rt.nodes.size() == 1);                                             // nothing applied yet
+    rt.pending.clear(); rt.native_depth = 0;
+    rt.projected_containers.resize(1);
+
+    // Events carry the container; dialogs close to their parent and stay until destroyed.
+    auto list = make(rt, 10, 5, K::List, nullptr);
+    unsigned char row_a = 0, row_b = 0, choice_row = 0, other_row = 0, message_row = 0;
+    rt.root_node().actions.push_back({&row_a, 1, "First", {}});
+    list->actions.push_back({&row_b, 51, "Alpha", {}});
+    assert(BrtRuntime::activate(&row_b) && BrtRuntime::activate(&row_a));
+    assert(rt.events.size() == 2 && rt.events[0].kind == BRT_EVENT_ACTIVATED && rt.events[0].container == 5 &&
+           rt.events[0].row == 51 && rt.events[1].container == 0 && rt.events[1].row == 1);
+    rt.events.clear();
+
+    auto ask = make(rt, 11, 9, K::AskChoice, list);
+    ask->actions.push_back({&other_row, 1, "Name", {}});
+    ask->actions.push_back({&choice_row, 2, "Date", {}});
+    assert(BrtRuntime::activate(&choice_row));                                // choosing answers + closes
+    assert(rt.events.size() == 1 && rt.events[0].kind == BRT_EVENT_ANSWERED && rt.events[0].container == 9 &&
+           rt.events[0].row == 2 && rt.events[0].value == 1);
+    assert(rt.nodes.size() == 3 && ask->actions.size() == 2);                 // closed, not destroyed
+    rt.events.clear();
+
+    auto message = make(rt, 12, 7, K::Message, list);
+    message->actions.push_back({&message_row, 0, "Saved", {}});
+    assert(BrtRuntime::activate(&message_row));
+    assert(rt.events.size() == 1 && rt.events[0].kind == BRT_EVENT_CLOSED && rt.events[0].container == 7 &&
+           rt.events[0].value == BRT_CLOSED_BY_USER);
+    rt.events.clear();
+
+    auto question = make(rt, 13, 20, K::Question, list);
+    rt.answer(question, 0);                                                   // Exit or the cancel row
+    assert(rt.events.size() == 1 && rt.events[0].kind == BRT_EVENT_ANSWERED && rt.events[0].container == 20 &&
+           rt.events[0].value == 0);
+    rt.events.clear();
+
+    // Destroying: never the showing container; otherwise kept for the grace period.
+    rt.current = question->native.get();
+    bool refused = false;
+    try { rt.destroy_node(question); } catch (const std::exception &e) { refused = std::string(e.what()).find("showing") != std::string::npos; }
+    assert(refused && rt.nodes.size() == 5);
+    rt.current = nullptr;
+    rt.destroy_node(question);
+    assert(rt.nodes.size() == 4 && !rt.retired.empty() && !question->parent);
+    rt.answer(question, 1);                                                   // a destroyed dialog: nothing
+    assert(rt.events.empty());
+    rt.destroy_node(rt.nodes.front());                                        // the root never goes
+    assert(rt.nodes.size() == 4);
+
+    // A shown message past its timeout closes as timed out, once.
+    message->deadline = BrtRuntime::Clock::now() - std::chrono::milliseconds(1);
+    rt.expire_messages(); rt.expire_messages();
+    assert(rt.events.size() == 1 && rt.events[0].kind == BRT_EVENT_CLOSED && rt.events[0].container == 7 &&
+           rt.events[0].value == BRT_CLOSED_BY_TIMEOUT);
+    rt.events.clear();
+
+    // The key hook: the firmware closed a container to its parent -> CLOSED; Exit left unhandled
+    // in one without a parent -> EXIT; otherwise nothing.
+    rt.current_container = current_of;
+    rt.combination_ctor = no_combo; rt.combination_destroy = no_destroy; rt.command = exit_command;
+    uint32_t chord[5] = {2, 255, 0, 0xF811, 1};
+    fake_current = list->native.get();
+    rt.after_native_key(ask, ask->native.get(), true, chord);
+    assert(rt.events.size() == 1 && rt.events[0].kind == BRT_EVENT_CLOSED && rt.events[0].container == 9);
+    rt.events.clear();
+    rt.after_native_key(list, list->native.get(), false, chord);
+    assert(rt.events.size() == 1 && rt.events[0].kind == BRT_EVENT_EXIT && rt.events[0].container == 5);
+    rt.events.clear();
+    fake_current = &fake_current_storage;
+    rt.after_native_key(ask, ask->native.get(), true, chord);                  // handled, still showing
+    rt.after_native_key(ask, ask->native.get(), false, chord);                 // has a parent: no EXIT
+    assert(rt.events.empty());
+
+    // An uncharacterized firmware refuses questions.
+    rt.profile = unknown;
+    assert(brt_create_question(&rt, 21, 0, "Q?", "Yes", "No", 0) == -1);
+    assert(std::string(brt_error()) == "question dialog unavailable for this firmware profile");
+
+    rt.retired.clear(); rt.root_node().actions.clear();
+    while (rt.nodes.size() > 1) rt.nodes.pop_back();
+    BrtRuntime::instance = nullptr;
+    puts("native container tests passed");
+}
+''')
+            subprocess.run(['g++', '-std=c++17', '-O2', '-Wno-subobject-linkage',
+                            '-I' + str(sdk), str(source), str(sdk / 'native_keys.cpp'),
+                            '-ldl', '-pthread', '-o', str(binary)], check=True)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('native container tests passed', result.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()

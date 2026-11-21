@@ -97,65 +97,79 @@ struct BrtRuntime {
     struct Text { void *prompt; uint32_t id; std::string value; Shared ref; };
     struct Choice { void *prompt; uint32_t id; size_t index; Shared ref; };
     using Clock = std::chrono::steady_clock;
-    /* The screen stack, bottom to top. screens[0] is the root list (id 0, serial 1), which never
-     * closes. A list screen holds rows and widgets; a message is one row of text that any key but
-     * panning dismisses; each row of a menu answers and closes it; a question is the firmware's
-     * QuestionDialog. Every kind but questions is a plain Container sharing root_table, so keys,
-     * focus and text-field commits reach the same hooks. serial names one screen instance
-     * (applications may reuse ids). */
-    enum class ScreenKind { List, Message, Menu, Question };
-    struct Screen {
-        uint64_t serial = 0; uint32_t id = 0; ScreenKind kind = ScreenKind::List; unsigned flags = 0;
-        Shared container;
+    /* Containers, as the firmware has them. nodes[0] is the root (id 0, serial 1), created with
+     * the app and never destroyed. The app creates more, each optionally with a parent, and makes
+     * one current (brt_show_container). Kinds, after the firmware's:
+     *   List      a Container of rows and widgets
+     *   Message   showMessage's MessageDialog (rebuilt; its constructor is not exported): one row
+     *             of text that any key but panning dismisses, or a timeout
+     *   AskChoice askChoice's dialog: a Container whose rows each answer and close it
+     *   Question  the firmware's QuestionDialog (the question, a confirm row and a cancel row)
+     * Closing returns to the parent, as Container::close() does: the firmware itself does that on
+     * Exit for a Container with a parent; the runtime does it when a dialog is answered or
+     * dismissed. Closing does not destroy; the app does (brt_destroy_container). Every kind but
+     * questions is a plain Container sharing root_table, so keys, focus and text-field commits
+     * reach the same hooks. serial names one instance (applications may reuse ids). */
+    enum class ContainerKind { List, Message, AskChoice, Question };
+    struct Container {
+        uint64_t serial = 0; uint32_t id = 0; ContainerKind kind = ContainerKind::List;
+        std::shared_ptr<Container> parent;
+        Shared native;          // the firmware Container (or QuestionDialog)
         std::vector<Action> actions;
         std::vector<Toggle> toggles;
         std::vector<Text> texts;
         std::vector<Choice> choices;
-        Clock::time_point deadline{};   // message timeout; the epoch means none
+        unsigned timeout_ms = 0;        // message: dismissed this long after it is shown (0: never)
+        int feedback = 0;               // message/question: FeedbackType sound played when shown
+        Clock::time_point deadline{};   // message timeout once shown; the epoch means none
     };
-    std::vector<std::shared_ptr<Screen>> screens{std::make_shared<Screen>(Screen{1, 0, ScreenKind::List, 0, {}, {}, {}, {}, {}, {}})};
+    std::vector<std::shared_ptr<Container>> nodes{std::make_shared<Container>()};
+    BrtRuntime() { nodes.front()->serial = 1; }
     /* Live updates. Mutations are queued and applied on the opening thread whenever no native
-     * callback is in flight (flush). Prompts and screens removed stay alive here for a grace
+     * callback is in flight (flush). Prompts and containers removed stay alive here for a grace
      * period, because a vendor thread may still be finishing work on one (e.g. an activation that
-     * began before a rebuild). Widget operations name their screen by serial and are dropped if it
-     * has closed by the time they apply. */
+     * began before a rebuild). Operations name their container by serial and are dropped if it
+     * has been destroyed by the time they apply. */
     std::vector<std::pair<Shared, Clock::time_point>> retired;
-    struct Pending { uint64_t screen; bool widget; std::function<void()> op; };
+    struct Pending { uint64_t node; bool widget; std::function<void()> op; };
     std::vector<Pending> pending;
     /* What the queue will produce, so requests can be validated when they are made. Widgets are
-     * appended after a screen's action rows, in display order; ids are unique within a screen. */
+     * appended after a container's action rows, in display order; ids are unique within one. */
     enum class Kind { Toggle, Text, Choice };
     struct Projected { Kind kind; uint32_t id; size_t count; };
-    struct ProjectedScreen { uint64_t serial; uint32_t id; ScreenKind kind; size_t rows; std::vector<Projected> widgets; };
-    std::vector<ProjectedScreen> projected_screens{{1, 0, ScreenKind::List, 0, {}}};
-    uint64_t target = 1;        // the list screen widget calls change (serial); 0 once it closed
+    struct ProjectedContainer { uint64_t serial; uint32_t id; ContainerKind kind; uint32_t parent;
+                                size_t rows; std::vector<Projected> widgets; };
+    std::vector<ProjectedContainer> projected_containers{{1, 0, ContainerKind::List, BRT_NO_PARENT, 0, {}}};
     uint64_t next_serial = 2;
-    ProjectedScreen *find_projected_screen(uint64_t serial) {
-        for (auto &screen : projected_screens) if (screen.serial == serial) return &screen;
+    ProjectedContainer *find_projected_container(uint32_t id) {
+        for (auto &node : projected_containers) if (node.id == id) return &node;
         return nullptr;
     }
-    ProjectedScreen &projected_target() {
-        auto screen = find_projected_screen(target);
-        if (!screen) throw std::runtime_error("target screen closed; select a screen");
-        return *screen;
+    ProjectedContainer &projected_list(uint32_t id) {
+        auto node = find_projected_container(id);
+        if (!node) throw std::runtime_error("unknown container id");
+        if (node->kind != ContainerKind::List) throw std::runtime_error("only list containers hold rows and widgets");
+        return *node;
     }
-    bool projected(Kind kind, uint32_t id) { return find_projected(kind, id) != nullptr; }
-    const Projected *find_projected(Kind kind, uint32_t id) {
-        for (const auto &w : projected_target().widgets) if (w.kind == kind && w.id == id) return &w;
+    bool projected(uint32_t container, Kind kind, uint32_t id) { return find_projected(container, kind, id) != nullptr; }
+    const Projected *find_projected(uint32_t container, Kind kind, uint32_t id) {
+        for (const auto &w : projected_list(container).widgets) if (w.kind == kind && w.id == id) return &w;
         return nullptr;
     }
-    void project(Kind kind, uint32_t id, size_t count = 0) {
-        auto &screen = projected_target();
-        for (const auto &w : screen.widgets)
+    void project(uint32_t container, Kind kind, uint32_t id, size_t count = 0) {
+        auto &node = projected_list(container);
+        for (const auto &w : node.widgets)
             if (w.id == id) throw std::runtime_error("duplicate widget id");
-        screen.widgets.push_back({kind, id, count});
+        node.widgets.push_back({kind, id, count});
     }
-    uint64_t project_screen(uint32_t id, ScreenKind kind) {
-        for (const auto &screen : projected_screens)
-            if (screen.id == id) throw std::runtime_error("duplicate screen id");
+    uint64_t project_container(uint32_t id, ContainerKind kind, uint32_t parent) {
+        if (id == BRT_NO_PARENT) throw std::runtime_error("invalid container id");
+        if (find_projected_container(id)) throw std::runtime_error("duplicate container id");
+        if (parent != BRT_NO_PARENT && !find_projected_container(parent)) throw std::runtime_error("unknown parent container");
+        if (kind != ContainerKind::List && parent == BRT_NO_PARENT)
+            throw std::runtime_error("a dialog needs a parent to return to");
         uint64_t serial = next_serial++;
-        projected_screens.push_back({serial, id, kind, 0, {}});
-        if (kind == ScreenKind::List) target = serial;
+        projected_containers.push_back({serial, id, kind, parent, 0, {}});
         return serial;
     }
     std::string apply_error;
@@ -165,7 +179,7 @@ struct BrtRuntime {
     void (*toggle_refresh)(void*) = nullptr;
     std::vector<BrtEvent> events;
     void *current = nullptr;    // BaseApp's current Container, as of the last native callback or switch
-    bool restack = false;       // make the top screen current once the queue is applied
+    uint64_t show = 0;          // container to make current once the queue is applied (serial)
     std::vector<BrtInput> inputs;
     bool input_overflow = false;
     bool surface = false;
@@ -312,28 +326,43 @@ struct BrtRuntime {
         catch (...) { self->finish_native(); throw; }
         self->finish_native();
     }
-    /* Every runtime Container's key handler (the root and pushed screens share root_table).
-     * Surface mode covers the root only; pushed screens are always native. */
+    /* Every runtime Container's key handler (the root and created containers share root_table).
+     * Surface mode covers the root only. Otherwise keys go to the firmware, which closes a
+     * Container with a parent on Exit (Container::close): that is reported as CLOSED. Exit left
+     * unhandled, in a Container without a parent, is reported as EXIT for the app to decide. */
     static bool root_key(void *container, const void *event) {
         auto self = instance; if (!self) return false;
-        bool use_surface; std::shared_ptr<Screen> screen;
+        bool use_surface; std::shared_ptr<Container> node;
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             if (self->closing) return false;
             ++self->native_depth; ++self->generation;
             use_surface = self->surface && container == self->root.get();
-            screen = self->screen_of_container(container);
+            node = self->node_of_native(container);
         }
         bool handled = false;
         try {
             if (use_surface) handled = self->surface_key(event);
             else {
-                try { handled = screen && self->screen_key(screen, event); } catch (...) { handled = false; }
-                if (!handled) handled = self->original_root_key(container, event);
+                try { handled = node && self->message_key(node, event); } catch (...) { handled = false; }
+                if (!handled) {
+                    handled = self->original_root_key(container, event);
+                    if (node) self->after_native_key(node, container, handled, event);
+                }
             }
         }
         catch (...) { self->finish_native(); throw; }
         self->finish_native(); return handled;
+    }
+    void after_native_key(const std::shared_ptr<Container> &node, void *container, bool handled, const void *event) noexcept {
+        try {
+            void *now = current_container ? current_container(app) : nullptr;
+            if (handled && node->parent && now == node->parent->native.get() && now != container) {
+                report({BRT_EVENT_CLOSED, node->id, 0, BRT_CLOSED_BY_USER});
+            } else if (!handled && !node->parent && is_exit(event)) {
+                report({BRT_EVENT_EXIT, node->id, 0, 0});
+            }
+        } catch (...) {}
     }
     static void resume(void *observer, const std::string &argument) {
         auto self = instance; if (!self) return;
@@ -383,17 +412,17 @@ struct BrtRuntime {
         self->finish_native();
     }
     /* 3.1's EditPrompt::onContainerFocusLost leaves edit mode without committing (e.g. when a
-     * firmware message or another app takes the screen mid-edit), leaving typed text displayed
-     * that was never committed. When a screen regains focus, put the committed value back into
+     * firmware message or another app takes the node mid-edit), leaving typed text displayed
+     * that was never committed. When a node regains focus, put the committed value back into
      * any of its fields that is no longer editing but shows something else. */
     void restore_uncommitted(void *container) noexcept {
         std::vector<std::pair<void*,std::string>> fields;
         try {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             if (closing) return;
-            auto screen = screen_of_container(container);
-            if (!screen) return;
-            for (const auto &text : screen->texts) fields.emplace_back(text.prompt, text.value);
+            auto node = node_of_native(container);
+            if (!node) return;
+            for (const auto &text : node->texts) fields.emplace_back(text.prompt, text.value);
         } catch (...) { return; }
         for (const auto &field : fields) {
             try {
@@ -438,49 +467,49 @@ struct BrtRuntime {
         *key_vptr = key_table.data() + 2; *focus_vptr = focus_table.data() + 2;
         *root_vptr = root_table.data() + 2;
     }
-    Screen &root_screen() { return *screens.front(); }
-    std::shared_ptr<Screen> screen_of_container(void *container) {   // caller holds ui_mutex
-        for (const auto &screen : screens) if (screen->container.get() == container) return screen;
+    Container &root_node() { return *nodes.front(); }
+    std::shared_ptr<Container> node_of_native(void *container) {   // caller holds ui_mutex
+        for (const auto &node : nodes) if (node->native.get() == container) return node;
         return nullptr;
     }
-    std::shared_ptr<Screen> screen_by_serial(uint64_t serial) {
+    std::shared_ptr<Container> node_by_serial(uint64_t serial) {
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-        for (const auto &screen : screens) if (screen->serial == serial) return screen;
+        for (const auto &node : nodes) if (node->serial == serial) return node;
         return nullptr;
     }
     bool current_is_ours() {   // caller holds ui_mutex
-        for (const auto &screen : screens) if (screen->container.get() == current) return true;
+        for (const auto &node : nodes) if (node->native.get() == current) return true;
         return false;
     }
     void report(const BrtEvent &event) {
         std::lock_guard<std::mutex> lock(activated_mutex);
         if (events.size() < 256) events.push_back(event);
     }
-    /* An action row (any screen). On a list it is reported; choosing a menu row answers and
-     * closes the menu; Enter on a message dismisses it like any other key. */
+    /* An action row (any container). On a list it is reported; choosing a row of an askChoice
+     * dialog answers and closes it; Enter on a message dismisses it like any other key. */
     static bool activate(void *prompt) noexcept {
         auto self = instance;
         if (!self) return false;
-        std::shared_ptr<Screen> screen; uint32_t id = 0; size_t index = 0;
+        std::shared_ptr<Container> node; uint32_t id = 0; size_t index = 0;
         {
             std::lock_guard<std::recursive_mutex> ui_lock(self->ui_mutex);
             if (self->closing) return false;
-            for (const auto &candidate : self->screens) {
+            for (const auto &candidate : self->nodes) {
                 for (size_t i = 0; i < candidate->actions.size(); ++i)
-                    if (candidate->actions[i].prompt == prompt) { screen = candidate; id = candidate->actions[i].id; index = i; break; }
-                if (screen) break;
+                    if (candidate->actions[i].prompt == prompt) { node = candidate; id = candidate->actions[i].id; index = i; break; }
+                if (node) break;
             }
-            if (!screen) return false;
-            if (screen->kind == ScreenKind::List) {
-                try { self->report({BRT_EVENT_ACTIVATED, screen->id, id, 0}); return true; }
+            if (!node) return false;
+            if (node->kind == ContainerKind::List) {
+                try { self->report({BRT_EVENT_ACTIVATED, node->id, id, 0}); return true; }
                 catch (...) { return false; }
             }
         }
         try {
-            BrtEvent event = screen->kind == ScreenKind::Menu
-                ? BrtEvent{BRT_EVENT_ANSWERED, screen->id, id, static_cast<int32_t>(index)}
-                : BrtEvent{BRT_EVENT_CLOSED, screen->id, 0, BRT_CLOSED_BY_USER};
-            self->close_screen(screen, &event);
+            BrtEvent event = node->kind == ContainerKind::AskChoice
+                ? BrtEvent{BRT_EVENT_ANSWERED, node->id, id, static_cast<int32_t>(index)}
+                : BrtEvent{BRT_EVENT_CLOSED, node->id, 0, BRT_CLOSED_BY_USER};
+            self->close_to_parent(node, event);
         } catch (...) {}
         return true;
     }
@@ -498,9 +527,9 @@ struct BrtRuntime {
         {
             std::lock_guard<std::recursive_mutex> ui_lock(self->ui_mutex);
             if (self->closing) return false;
-            const Screen *owner = nullptr; uint32_t id = 0;
-            for (const auto &screen : self->screens) {
-                for (const auto &toggle : screen->toggles) if (toggle.prompt == prompt) { owner = screen.get(); id = toggle.id; break; }
+            const Container *owner = nullptr; uint32_t id = 0;
+            for (const auto &node : self->nodes) {
+                for (const auto &toggle : node->toggles) if (toggle.prompt == prompt) { owner = node.get(); id = toggle.id; break; }
                 if (owner) break;
             }
             if (!owner) return false;
@@ -538,10 +567,10 @@ struct BrtRuntime {
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             bool done = self->closing;
-            for (const auto &screen : self->screens) {
+            for (const auto &node : self->nodes) {
                 if (done) break;
-                for (auto &text : screen->texts) if (text.prompt == prompt) {
-                    try { if (value) text.value = utf8(*value); self->report({BRT_EVENT_ACTIVATED, screen->id, text.id, 0}); }
+                for (auto &text : node->texts) if (text.prompt == prompt) {
+                    try { if (value) text.value = utf8(*value); self->report({BRT_EVENT_ACTIVATED, node->id, text.id, 0}); }
                     catch (...) {}
                     done = true; break;
                 }
@@ -559,8 +588,8 @@ struct BrtRuntime {
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             if (self->closing) return;
-            for (const auto &screen : self->screens) {
-                for (const auto &text : screen->texts) if (text.prompt == prompt) { found = true; value = text.value; break; }
+            for (const auto &node : self->nodes) {
+                for (const auto &text : node->texts) if (text.prompt == prompt) { found = true; value = text.value; break; }
                 if (found) break;
             }
         }
@@ -569,31 +598,31 @@ struct BrtRuntime {
     }
     /* A choice's value-changed std::function (key thread, from MultipleValuePrompt::onChangeValue
      * after it stored the new selection). The std::any is the one given to addValue: the index. */
-    void choice_changed(const std::weak_ptr<Screen> &owner, uint32_t id, const std::any &value) noexcept {
+    void choice_changed(const std::weak_ptr<Container> &owner, uint32_t id, const std::any &value) noexcept {
         auto index = std::any_cast<int>(&value);
         if (!index || *index < 0) return;
-        auto screen = owner.lock();
-        if (!screen) return;
+        auto node = owner.lock();
+        if (!node) return;
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
         if (closing) return;
-        for (auto &choice : screen->choices) if (choice.id == id) {
+        for (auto &choice : node->choices) if (choice.id == id) {
             choice.index = static_cast<size_t>(*index);
-            try { report({BRT_EVENT_ACTIVATED, screen->id, id, 0}); } catch (...) {}
+            try { report({BRT_EVENT_ACTIVATED, node->id, id, 0}); } catch (...) {}
             return;
         }
     }
-    void retire_widgets(Screen &screen) {   // caller holds ui_mutex
+    void retire_widgets(Container &node) {   // caller holds ui_mutex
         auto now = Clock::now();
-        for (auto &action : screen.actions) retired.emplace_back(std::move(action.ref), now);
-        for (auto &toggle : screen.toggles) retired.emplace_back(std::move(toggle.ref), now);
-        for (auto &text : screen.texts) retired.emplace_back(std::move(text.ref), now);
-        for (auto &choice : screen.choices) retired.emplace_back(std::move(choice.ref), now);
-        screen.actions.clear(); screen.toggles.clear(); screen.texts.clear(); screen.choices.clear();
+        for (auto &action : node.actions) retired.emplace_back(std::move(action.ref), now);
+        for (auto &toggle : node.toggles) retired.emplace_back(std::move(toggle.ref), now);
+        for (auto &text : node.texts) retired.emplace_back(std::move(text.ref), now);
+        for (auto &choice : node.choices) retired.emplace_back(std::move(choice.ref), now);
+        node.actions.clear(); node.toggles.clear(); node.texts.clear(); node.choices.clear();
     }
-    /* Make SCREEN BaseApp's current Container. setCurrentContainer(c, display, arg) closes the old
-     * one, calls c's onFocus, and draws c only if display is set, so a screen switched while the app
+    /* Make NODE BaseApp's current Container. setCurrentContainer(c, display, arg) closes the old
+     * one, calls c's onFocus, and draws c only if display is set, so a node switched while the app
      * is in the background is not drawn over the foreground app (resume draws it). */
-    void set_current(Screen &screen) {
+    void set_current(Container &node) {
         bool show;
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
@@ -601,32 +630,52 @@ struct BrtRuntime {
             show = focused && !focus_transition;
         }
         symbol<void(*)(void*,void*,bool,bool)>(libraries[0], "_ZN7BaseApp19setCurrentContainerEP9Containerbb")
-            (app, screen.container.get(), show, true);
+            (app, node.native.get(), show, true);
         void *now = current_container ? current_container(app) : nullptr;
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
         current = now; root_current = now == root.get(); ++generation;
     }
-    /* Close a screen other than the root: drop it from the stack and the projection, keep its
-     * Container and prompts alive for the grace period, report EVENT (if any), and if it was on
-     * top make the screen below current. Runs on the key thread when the user closes a screen
-     * (as the firmware closes its own sub-lists) or on the opening thread. */
-    void close_screen(const std::shared_ptr<Screen> &screen, const BrtEvent *event) {
-        std::shared_ptr<Screen> below;
+    /* What Container::close() does: make the parent current (the container stays, for the app to
+     * show again or destroy), and report EVENT. The firmware does this itself on Exit in a
+     * Container with a parent; the runtime does it when a dialog is answered, dismissed or times
+     * out. Runs on the key thread or the opening thread, without ui_mutex. */
+    void close_to_parent(const std::shared_ptr<Container> &node, const BrtEvent &event) {
+        std::shared_ptr<Container> parent; bool showing;
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-            auto it = std::find(screens.begin(), screens.end(), screen);
-            if (closing || it == screens.end() || it == screens.begin()) return;
-            bool top = it + 1 == screens.end();
-            screens.erase(it);
-            projected_screens.erase(std::remove_if(projected_screens.begin(), projected_screens.end(),
-                [&](const ProjectedScreen &p) { return p.serial == screen->serial; }), projected_screens.end());
-            if (target == screen->serial) target = 0;
-            retire_widgets(*screen);
-            retired.emplace_back(screen->container, Clock::now());
-            if (top) below = screens.back();
-            if (event) report(*event);
+            if (closing || std::find(nodes.begin(), nodes.end(), node) == nodes.end()) return;
+            node->deadline = Clock::time_point{};
+            parent = node->parent;
+            showing = current == node->native.get();
+            report(event);
         }
-        if (below) set_current(*below);
+        if (parent && showing) set_current(*parent);
+    }
+    /* Remove a container (not the root): its Container and prompts stay alive for the grace
+     * period. The projection was already withdrawn when it was requested. If it is showing,
+     * another container must have been shown since: that switch happens first (rather than at the
+     * next poll). A pending show of this container is dropped. */
+    void destroy_node(const std::shared_ptr<Container> &node) {
+        std::shared_ptr<Container> next;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            auto it = std::find(nodes.begin(), nodes.end(), node);
+            if (closing || it == nodes.end() || it == nodes.begin()) return;
+            if (show == node->serial) show = 0;
+            if (current == node->native.get()) {
+                for (const auto &candidate : nodes) if (candidate->serial == show) next = candidate;
+                if (!next) throw std::runtime_error("container is showing; show another first");
+                show = 0;
+            }
+        }
+        if (next) { set_current(*next); shown(*next); }
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        auto it = std::find(nodes.begin(), nodes.end(), node);
+        if (it == nodes.end()) return;
+        nodes.erase(it);
+        retire_widgets(*node);
+        retired.emplace_back(node->native, Clock::now());
+        node->parent.reset();
     }
     Shared label(const char *text) {
         void *p = ::operator new(28);
@@ -666,69 +715,69 @@ struct BrtRuntime {
         toggle_refresh = symbol<void(*)(void*)>(libraries[0], "_ZN6Prompt14refreshDisplayEv");
         toggle_ready = true;
     }
-    bool visible(const Screen &screen) {
+    bool visible(const Container &node) {
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-        return running && focused && !closing && current == screen.container.get();
+        return running && focused && !closing && current == node.native.get();
     }
     /* Prompt::refreshDisplay() == refreshDisplay(true); it draws only if the prompt hasFocus(). */
     void refresh(void *prompt) {
         symbol<void(*)(void*)>(libraries[0], "_ZN6Prompt14refreshDisplayEv")(prompt);
     }
-    /* addPrompt; a screen that is showing with no rows yet shows its new first row, unless the
-     * caller draws the screen itself afterwards (a row rebuild), which would say it twice. */
-    void add_prompt(Screen &screen, const Shared &prompt, bool show_first = true) {
-        bool first = show_first && row_count(screen) == 0;
+    /* addPrompt; a node that is showing with no rows yet shows its new first row, unless the
+     * caller draws the node itself afterwards (a row rebuild), which would say it twice. */
+    void add_prompt(Container &node, const Shared &prompt, bool show_first = true) {
+        bool first = show_first && row_count(node) == 0;
         symbol<Shared(*)(void*,Shared)>(libraries[0], "_ZN9Container9addPromptESt10shared_ptrI6PromptE")
-            (screen.container.get(), prompt);
-        if (first && visible(screen))
-            symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(screen.container.get(), true);
+            (node.native.get(), prompt);
+        if (first && visible(node))
+            symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(node.native.get(), true);
     }
-    void append_action(Screen &screen, uint32_t id, const std::string &text, bool show_first = true) {
+    void append_action(Container &node, uint32_t id, const std::string &text, bool show_first = true) {
         void *p = ::operator new(profile->prompt_bytes);
         try {
             if (profile->hwlabel) {
                 void *lbl = make_hwlabel(text.c_str());
                 symbol<void*(*)(void*,const void*,void*)>(libraries[0], "_ZN11BasicActionC1ERK7HWLabelP9Container")
-                    (p, lbl, screen.container.get());
+                    (p, lbl, node.native.get());
             } else {
                 symbol<void*(*)(void*,Shared,void*)>(libraries[0], "_ZN11BasicActionC1ESt10shared_ptrI5LabelEP9Container")
-                    (p, label(text.c_str()), screen.container.get());
+                    (p, label(text.c_str()), node.native.get());
             }
         }
         catch (...) { ::operator delete(p); throw; }
         *static_cast<void***>(p) = action_table.data() + 2;
         Shared prompt(p, [](void *v){ dispose(v, 2); });
-        add_prompt(screen, prompt, show_first);
+        add_prompt(node, prompt, show_first);
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-        screen.actions.push_back({p, id, text, prompt});
+        node.actions.push_back({p, id, text, prompt});
     }
     /* Container::clear and addPrompt take the Container's own mutex, which key navigation also
      * holds, so a key landing mid-rebuild sees a consistent (possibly shorter) list. */
-    void rebuild_rows(Screen &screen, const std::vector<std::pair<uint32_t,std::string>> &rows) {
+    void rebuild_rows(Container &node, const std::vector<std::pair<uint32_t,std::string>> &rows) {
         int index = 0;
-        if (running) index = symbol<int(*)(const void*)>(libraries[0], "_ZNK9Container15getCurrentIndexEv")(screen.container.get());
+        if (running) index = symbol<int(*)(const void*)>(libraries[0], "_ZNK9Container15getCurrentIndexEv")(node.native.get());
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-            retire_widgets(screen);
+            retire_widgets(node);
         }
-        symbol<void(*)(void*)>(libraries[0], "_ZN9Container5clearEv")(screen.container.get());
-        for (const auto &row : rows) append_action(screen, row.first, row.second, false);
+        symbol<void(*)(void*)>(libraries[0], "_ZN9Container5clearEv")(node.native.get());
+        for (const auto &row : rows) append_action(node, row.first, row.second, false);
         if (running && !rows.empty()) {
             index = std::max(0, std::min(index, static_cast<int>(rows.size()) - 1));
-            symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi")(screen.container.get(), index);
-            if (visible(screen))
-                symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(screen.container.get(), true);
+            symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi")(node.native.get(), index);
+            if (visible(node))
+                symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(node.native.get(), true);
         }
     }
     /* setLabel(..., false) stays inside the Prompt's mutex (drops the cached content, stores the
      * label) and makes no Container call; the redraw is a separate, focus-gated call. */
-    void set_label_now(Screen &screen, size_t row, const std::string &text) {
+    void set_label_now(Container &node, size_t row, const std::string &text) {
         void *p; Shared keep;
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-            if (row >= screen.actions.size()) throw std::runtime_error("invalid row label");
-            if (screen.actions[row].text == text) return;
-            p = screen.actions[row].prompt; keep = screen.actions[row].ref;
+            if (row >= node.actions.size()) throw std::runtime_error("invalid row label");
+            if (node.actions[row].text == text) return;
+            p = node.actions[row].prompt; keep = node.actions[row].ref;
         }
         if (profile->hwlabel) {
             void *lbl = make_hwlabel(text.c_str());
@@ -739,11 +788,11 @@ struct BrtRuntime {
         }
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-            if (row < screen.actions.size() && screen.actions[row].prompt == p) screen.actions[row].text = text;
+            if (row < node.actions.size() && node.actions[row].prompt == p) node.actions[row].text = text;
         }
-        if (visible(screen)) refresh(p);
+        if (visible(node)) refresh(p);
     }
-    void add_toggle_now(Screen &screen, uint32_t id, const std::string &label_text, const std::string &on_label,
+    void add_toggle_now(Container &node, uint32_t id, const std::string &label_text, const std::string &on_label,
                         const std::string &off_label, bool initial) {
         ensure_toggle();
         /* Two empty std::functions (manager pointer null): the stock constructor copies them into
@@ -762,44 +811,44 @@ struct BrtRuntime {
                 symbol<void*(*)(void*,const void*,void*,const void*,const void*,bool,const void*,const void*,const void*)>(
                     libraries[0],
                     "_ZN17ToggleValuePromptC1ERK7HWLabelP9ContainerS0_S0_bRKSt8functionIFvbEERKS5_IFbbEES0_")
-                    (p, lbl, screen.container.get(), on, off, initial, empty_fn, empty_fn, trailing);
+                    (p, lbl, node.native.get(), on, off, initial, empty_fn, empty_fn, trailing);
             } else {
                 std::string trailing;
                 symbol<void*(*)(void*,Shared,void*,const std::string&,const std::string&,bool,const void*,const void*,const std::string&)>(
                     libraries[0],
                     "_ZN17ToggleValuePromptC1ESt10shared_ptrI5LabelEP9ContainerRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESC_bRKSt8functionIFvbEERKSD_IFbbEESC_")
-                    (p, label(label_text.c_str()), screen.container.get(), on_label, off_label, initial, empty_fn, empty_fn, trailing);
+                    (p, label(label_text.c_str()), node.native.get(), on_label, off_label, initial, empty_fn, empty_fn, trailing);
             }
         }
         catch (...) { ::operator delete(p); throw; }
         *static_cast<void***>(p) = toggle_table.data() + 2;
         Shared prompt(p, [](void *v){ dispose(v, 2); });
-        add_prompt(screen, prompt);
+        add_prompt(node, prompt);
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-        screen.toggles.push_back({p, id, prompt});
+        node.toggles.push_back({p, id, prompt});
     }
     /* An application-initiated state change: same content rebuild as toggle_activate, but it is
      * not reported (the application already knows). */
-    void set_toggle_now(Screen &screen, uint32_t id, bool state) {
+    void set_toggle_now(Container &node, uint32_t id, bool state) {
         void *p = nullptr; Shared keep;
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-            for (const auto &toggle : screen.toggles) if (toggle.id == id) { p = toggle.prompt; keep = toggle.ref; break; }
+            for (const auto &toggle : node.toggles) if (toggle.id == id) { p = toggle.prompt; keep = toggle.ref; break; }
             if (!p) throw std::runtime_error("unknown toggle id");
             auto value = static_cast<unsigned char*>(p) + profile->toggle_value;
             if ((*value != 0) == state) return;
             *value = state ? 1 : 0;
         }
         toggle_content(p);
-        if (visible(screen)) refresh(p);
+        if (visible(node)) refresh(p);
     }
     /* EditPrompt(label, string initial, Container*, bool silent, bool numbersOnly, bool clearOnFocus).
      * Label and string are by value, so passed by invisible reference; the caller (here) destroys
      * them. The firmware's own vtable is kept: commit/cancel arrive at root_validate/root_discard,
-     * because the plain constructor makes the parent Container (a screen, sharing root_table) the
+     * because the plain constructor makes the parent Container (a node, sharing root_table) the
      * validator. silent suppresses speech echo of the field (not the braille display); numbersOnly
      * makes the firmware reject a commit containing anything but 0-9 with its own message. */
-    void add_text_now(Screen &screen, uint32_t id, const std::string &label_text, const std::string &initial, unsigned flags) {
+    void add_text_now(Container &node, uint32_t id, const std::string &label_text, const std::string &initial, unsigned flags) {
         if (!profile->edit_bytes) throw std::runtime_error("text field unavailable for this firmware profile");
         bool silent = flags & BRT_TEXT_SILENT, numeric = flags & BRT_TEXT_NUMERIC;
         void *p = ::operator new(profile->edit_bytes);
@@ -808,18 +857,18 @@ struct BrtRuntime {
                 void *lbl = make_hwlabel(label_text.c_str());
                 symbol<void*(*)(void*,const void*,std::string,void*,bool,bool,bool)>(libraries[0],
                     "_ZN10EditPromptC1E7HWLabelNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEP9Containerbbb")
-                    (p, lbl, initial, screen.container.get(), silent, numeric, false);
+                    (p, lbl, initial, node.native.get(), silent, numeric, false);
             } else {
                 symbol<void*(*)(void*,Shared,std::string,void*,bool,bool,bool)>(libraries[0],
                     "_ZN10EditPromptC1ESt10shared_ptrI5LabelENSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEP9Containerbbb")
-                    (p, label(label_text.c_str()), initial, screen.container.get(), silent, numeric, false);
+                    (p, label(label_text.c_str()), initial, node.native.get(), silent, numeric, false);
             }
         }
         catch (...) { ::operator delete(p); throw; }
         Shared prompt(p, [](void *v){ dispose(v, 2); });
-        add_prompt(screen, prompt);
+        add_prompt(node, prompt);
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-        screen.texts.push_back({p, id, initial, prompt});
+        node.texts.push_back({p, id, initial, prompt});
     }
     /* EditPrompt::setValue(const string&, bool followCursor) -> EditableContent::setValue: converts
      * to wide text, puts the cursor at 0 and clears the changed flag. It takes no lock, so it is
@@ -828,41 +877,41 @@ struct BrtRuntime {
         symbol<void(*)(void*,const std::string&,bool)>(libraries[0],
             "_ZN10EditPrompt8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb")(prompt, value, true);
     }
-    void set_text_now(Screen &screen, uint32_t id, const std::string &value) {
+    void set_text_now(Container &node, uint32_t id, const std::string &value) {
         void *p = nullptr; Shared keep;
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-            for (const auto &text : screen.texts) if (text.id == id) { p = text.prompt; keep = text.ref; break; }
+            for (const auto &text : node.texts) if (text.id == id) { p = text.prompt; keep = text.ref; break; }
             if (!p) throw std::runtime_error("unknown text field id");
             if (static_cast<unsigned char*>(p)[profile->edit_mode]) throw std::runtime_error("text field is being edited");
         }
         text_set_value(p, value);
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-            for (auto &text : screen.texts) if (text.prompt == p) { text.value = value; break; }
+            for (auto &text : node.texts) if (text.prompt == p) { text.value = value; break; }
         }
-        if (visible(screen)) refresh(p);
+        if (visible(node)) refresh(p);
     }
     /* MultipleValuePrompt(label, Container*, std::function<void(std::any)> changed), then
      * addValue(label, std::any) per option with the option's index as the value, and
      * setSelection(initial). Enter opens the firmware's own selection list (a sub-Container it
      * makes current); choosing an entry stores the selection, calls changed, and closes the list.
      * Its other two std::functions stay empty, which it checks before calling. */
-    void add_choice_now(const std::shared_ptr<Screen> &screen, uint32_t id, const std::string &label_text,
+    void add_choice_now(const std::shared_ptr<Container> &node, uint32_t id, const std::string &label_text,
                         const std::vector<std::string> &options, size_t initial) {
         if (!profile->choice_bytes) throw std::runtime_error("choice row unavailable for this firmware profile");
-        std::weak_ptr<Screen> owner = screen;
+        std::weak_ptr<Container> owner = node;
         std::function<void(std::any)> changed = [this, owner, id](std::any value) { choice_changed(owner, id, value); };
         void *p = ::operator new(profile->choice_bytes);
         try {
             if (profile->hwlabel) {
                 void *lbl = make_hwlabel(label_text.c_str());
                 symbol<void*(*)(void*,const void*,void*,std::function<void(std::any)>)>(libraries[0],
-                    "_ZN19MultipleValuePromptC1E7HWLabelP9ContainerSt8functionIFvSt3anyEE")(p, lbl, screen->container.get(), changed);
+                    "_ZN19MultipleValuePromptC1E7HWLabelP9ContainerSt8functionIFvSt3anyEE")(p, lbl, node->native.get(), changed);
             } else {
                 symbol<void*(*)(void*,Shared,void*,std::function<void(std::any)>)>(libraries[0],
                     "_ZN19MultipleValuePromptC1ESt10shared_ptrI5LabelEP9ContainerSt8functionIFvSt3anyEE")
-                    (p, label(label_text.c_str()), screen->container.get(), changed);
+                    (p, label(label_text.c_str()), node->native.get(), changed);
             }
         }
         catch (...) { ::operator delete(p); throw; }
@@ -879,50 +928,51 @@ struct BrtRuntime {
         }
         symbol<void(*)(void*,int)>(libraries[0], "_ZN19MultipleValuePrompt12setSelectionEi")(p, static_cast<int>(initial));
         symbol<void(*)(void*)>(libraries[0], "_ZN19MultipleValuePrompt11initContentEv")(p);
-        add_prompt(*screen, prompt);
+        add_prompt(*node, prompt);
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-        screen->choices.push_back({p, id, initial, prompt});
+        node->choices.push_back({p, id, initial, prompt});
     }
     /* setSelection only stores the index; initContent rebuilds the "label: value" text. */
-    void set_choice_now(Screen &screen, uint32_t id, size_t index) {
+    void set_choice_now(Container &node, uint32_t id, size_t index) {
         void *p = nullptr; Shared keep;
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-            for (const auto &choice : screen.choices) if (choice.id == id) { p = choice.prompt; keep = choice.ref; break; }
+            for (const auto &choice : node.choices) if (choice.id == id) { p = choice.prompt; keep = choice.ref; break; }
             if (!p) throw std::runtime_error("unknown choice id");
         }
         symbol<void(*)(void*,int)>(libraries[0], "_ZN19MultipleValuePrompt12setSelectionEi")(p, static_cast<int>(index));
         symbol<void(*)(void*)>(libraries[0], "_ZN19MultipleValuePrompt11initContentEv")(p);
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-            for (auto &choice : screen.choices) if (choice.prompt == p) { choice.index = index; break; }
+            for (auto &choice : node.choices) if (choice.prompt == p) { choice.index = index; break; }
         }
-        if (visible(screen)) refresh(p);
+        if (visible(node)) refresh(p);
     }
-    /* Rows in a screen's Container: the actions, then appended widgets in the order added. */
-    size_t row_count(const Screen &screen) {
+    /* Rows in a node's Container: the actions, then appended widgets in the order added. */
+    size_t row_count(const Container &node) {
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-        return screen.actions.size() + screen.toggles.size() + screen.texts.size() + screen.choices.size();
+        return node.actions.size() + node.toggles.size() + node.texts.size() + node.choices.size();
     }
-    void set_cursor_now(Screen &screen, size_t index) {
-        if (index >= row_count(screen)) throw std::runtime_error("invalid cursor row");
-        symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi")(screen.container.get(), static_cast<int>(index));
-        if (visible(screen))
-            symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(screen.container.get(), true);
+    void set_cursor_now(Container &node, size_t index) {
+        if (index >= row_count(node)) throw std::runtime_error("invalid cursor row");
+        symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi")(node.native.get(), static_cast<int>(index));
+        if (visible(node))
+            symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(node.native.get(), true);
     }
-    /* A Container for a pushed screen, built like the root (no parent: Exit is the runtime's) and
-     * given root_table, so its keys, focus and text-field commits reach the runtime's hooks. */
-    Shared make_container(const std::string &title) {
+    /* A Container built like the root, with PARENT (or none), and given root_table, so its keys,
+     * focus and text-field commits reach the runtime's hooks. The trailing label stays empty: with
+     * a parent, a non-empty one would add the firmware's own close row. */
+    Shared make_container(const std::string &name, void *parent) {
         void *memory = ::operator new(profile->container_bytes);
         try {
             if (profile->hwlabel) {
-                void *name_label = make_hwlabel(title.c_str());
+                void *name_label = make_hwlabel(name.c_str());
                 void *empty_label = make_hwlabel("");
                 symbol<void*(*)(void*,const void*,void*,void*,const void*)>(libraries[0],
-                    "_ZN9ContainerC1ERK7HWLabelP7BaseAppPS_S0_")(memory, name_label, app, nullptr, empty_label);
+                    "_ZN9ContainerC1ERK7HWLabelP7BaseAppPS_S0_")(memory, name_label, app, parent, empty_label);
             } else {
                 symbol<void*(*)(void*,const std::string&,void*,void*,Shared)>(libraries[0], container_ctor)
-                    (memory, title, app, nullptr, Shared{});
+                    (memory, name, app, parent, Shared{});
             }
         }
         catch (...) { ::operator delete(memory); throw; }
@@ -931,26 +981,29 @@ struct BrtRuntime {
         *static_cast<void***>(memory) = root_table.data() + 2;
         return container;
     }
-    /* Put a built screen on top. The next poll makes it current (see flush). */
-    void push_now(const std::shared_ptr<Screen> &screen) {
+    std::shared_ptr<Container> new_node(uint64_t serial, uint32_t id, ContainerKind kind, uint32_t parent_id) {
+        auto node = std::make_shared<Container>();
+        node->serial = serial; node->id = id; node->kind = kind;
+        if (parent_id != BRT_NO_PARENT) {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            for (const auto &candidate : nodes) if (candidate->id == parent_id) node->parent = candidate;
+            if (!node->parent) throw std::runtime_error("unknown parent container");
+        }
+        return node;
+    }
+    void add_node(const std::shared_ptr<Container> &node) {
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-        if (closing) return;
-        screens.push_back(screen);
-        restack = true;
+        if (!closing) nodes.push_back(node);
     }
-    std::shared_ptr<Screen> new_screen(uint64_t serial, uint32_t id, ScreenKind kind, unsigned flags) {
-        auto screen = std::make_shared<Screen>();
-        screen->serial = serial; screen->id = id; screen->kind = kind; screen->flags = flags;
-        return screen;
-    }
-    void push_list_now(uint64_t serial, uint32_t id, const std::string &title, unsigned flags) {
-        auto screen = new_screen(serial, id, ScreenKind::List, flags);
-        screen->container = make_container(title);
-        push_now(screen);
+    void *parent_native(const Container &node) { return node.parent ? node.parent->native.get() : nullptr; }
+    void create_list_now(uint64_t serial, uint32_t id, uint32_t parent, const std::string &name) {
+        auto node = new_node(serial, id, ContainerKind::List, parent);
+        node->native = make_container(name, parent_native(*node));
+        add_node(node);
     }
     /* The firmware's feedback sound (error beep, ...), as showMessage and ask play it:
      * BaseProcess::getDbusNotifier()->doFeedback(type). Best effort: a missing notification
-     * service must not stop the screen from showing. */
+     * service must not stop the dialog from showing. */
     void feedback(int type) noexcept {
         if (!type) return;
         try {
@@ -961,24 +1014,24 @@ struct BrtRuntime {
                 : "_ZN13Notifications8Notifier10doFeedbackE12FeedbackType")(notifier, type);
         } catch (...) {}
     }
-    void push_message_now(uint64_t serial, uint32_t id, const std::string &text, unsigned timeout_ms, int sound) {
-        auto screen = new_screen(serial, id, ScreenKind::Message, 0);
-        screen->container = make_container("");
-        append_action(*screen, 0, text);
-        if (timeout_ms) screen->deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
-        feedback(sound);
-        push_now(screen);
+    void create_message_now(uint64_t serial, uint32_t id, uint32_t parent, const std::string &text,
+                            unsigned timeout_ms, int sound) {
+        auto node = new_node(serial, id, ContainerKind::Message, parent);
+        node->native = make_container("", parent_native(*node));
+        append_action(*node, 0, text);
+        node->timeout_ms = timeout_ms; node->feedback = sound;
+        add_node(node);
     }
     /* QuestionDialog(question, BaseApp*, Container* parent, bool waitForSpeech, confirm, cancel):
      * a Container whose rows are the question, a confirm row and a cancel row; Enter on the
      * confirm row calls onConfirm, Enter on the cancel row or Exit calls onCancel, and each calls
-     * its std::function. No parent (its Exit is onCancel) and no wait for speech, as filemanager
-     * uses it. The functions answer and close the screen; the dialog itself reads `this` after
-     * they return, which the retired list keeps alive. Its own vtable is kept. */
-    void push_question_now(uint64_t serial, uint32_t id, const std::string &question, const std::string &confirm,
-                           const std::string &cancel, int sound) {
+     * its std::function. Without wait for speech, as filemanager uses it. The functions answer and
+     * return to the parent, as the firmware's own non-blocking users do in theirs; the dialog reads
+     * `this` after they return, which is fine since closing does not destroy. Its vtable is kept. */
+    void create_question_now(uint64_t serial, uint32_t id, uint32_t parent, const std::string &question,
+                             const std::string &confirm, const std::string &cancel, int sound) {
         if (!profile->question_bytes) throw std::runtime_error("question dialog unavailable for this firmware profile");
-        auto screen = new_screen(serial, id, ScreenKind::Question, 0);
+        auto node = new_node(serial, id, ContainerKind::Question, parent);
         void *p = ::operator new(profile->question_bytes);
         try {
             if (profile->hwlabel) {
@@ -986,107 +1039,112 @@ struct BrtRuntime {
                 void *yes = make_hwlabel(confirm.c_str());
                 void *no = make_hwlabel(cancel.c_str());
                 symbol<void*(*)(void*,const void*,void*,void*,bool,const void*,const void*)>(libraries[0],
-                    "_ZN14QuestionDialogC1E7HWLabelP7BaseAppP9ContainerbS0_S0_")(p, text, app, nullptr, false, yes, no);
+                    "_ZN14QuestionDialogC1E7HWLabelP7BaseAppP9ContainerbS0_S0_")
+                    (p, text, app, parent_native(*node), false, yes, no);
             } else {
                 symbol<void*(*)(void*,Shared,void*,void*,bool,Shared,Shared)>(libraries[0],
                     "_ZN14QuestionDialogC1ESt10shared_ptrI5LabelEP7BaseAppP9ContainerbS2_S2_")
-                    (p, label(question.c_str()), app, nullptr, false, label(confirm.c_str()), label(cancel.c_str()));
+                    (p, label(question.c_str()), app, parent_native(*node), false, label(confirm.c_str()), label(cancel.c_str()));
             }
         }
         catch (...) { ::operator delete(p); throw; }
-        screen->container = Shared(p, [](void *v){ dispose(v, 4); });
-        std::weak_ptr<Screen> owner = screen;
+        node->native = Shared(p, [](void *v){ dispose(v, 4); });
+        std::weak_ptr<Container> owner = node;
         auto functions = reinterpret_cast<std::function<void()>*>(static_cast<char*>(p) + profile->question_confirm);
         functions[0] = [this, owner] { answer(owner, 1); };
         functions[1] = [this, owner] { answer(owner, 0); };
-        feedback(sound);
-        push_now(screen);
+        node->feedback = sound;
+        add_node(node);
     }
     /* A question's confirm (1) or cancel (0), on the key thread. */
-    void answer(const std::weak_ptr<Screen> &owner, int32_t value) noexcept {
-        auto screen = owner.lock();
-        if (!screen) return;
-        try {
-            BrtEvent event{BRT_EVENT_ANSWERED, screen->id, 0, value};
-            close_screen(screen, &event);
-        } catch (...) {}
+    void answer(const std::weak_ptr<Container> &owner, int32_t value) noexcept {
+        auto node = owner.lock();
+        if (!node) return;
+        try { close_to_parent(node, {BRT_EVENT_ANSWERED, node->id, 0, value}); } catch (...) {}
     }
-    void push_menu_now(uint64_t serial, uint32_t id, const std::string &title,
-                       const std::vector<std::pair<uint32_t,std::string>> &rows, size_t initial) {
-        auto screen = new_screen(serial, id, ScreenKind::Menu, 0);
-        screen->container = make_container(title);
-        for (const auto &row : rows) append_action(*screen, row.first, row.second);
-        symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi")(screen->container.get(), static_cast<int>(initial));
-        push_now(screen);
+    /* askChoice's dialog, non-blocking: a Container (with a parent, so the firmware closes it on
+     * Exit) whose rows each answer and close it. */
+    void create_ask_choice_now(uint64_t serial, uint32_t id, uint32_t parent, const std::string &name,
+                               const std::vector<std::pair<uint32_t,std::string>> &rows, size_t initial) {
+        auto node = new_node(serial, id, ContainerKind::AskChoice, parent);
+        node->native = make_container(name, parent_native(*node));
+        for (const auto &row : rows) append_action(*node, row.first, row.second);
+        symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi")(node->native.get(), static_cast<int>(initial));
+        add_node(node);
     }
-    /* Keys a pushed screen handles itself, on the key thread: a message closes on any key but
-     * panning; Exit closes a list or menu (a list pushed with BRT_SCREEN_MANUAL_BACK reports BACK
-     * instead), except while one of its text fields is being edited, where Exit cancels the edit.
-     * Releases and the duplicate raw type-0 reports pass through. */
-    bool screen_key(const std::shared_ptr<Screen> &screen, const void *event) {
-        if (!event || screen->serial == 1 || screen->kind == ScreenKind::Question) return false;
-        std::array<uint32_t,5> raw{}; std::memcpy(raw.data(), event, 20);
-        if ((raw[0] != 1 && raw[0] != 2) || (raw[1] != 1 && raw[1] != 255)) return false;
-        char list_command[96]{}, prompt_command[96]{};
-        if (raw[0] == 2) {
-            if (!combination_ctor || !combination_destroy || !command) return false;
-            alignas(4) unsigned char combo[24]{};
-            combination_ctor(combo, event);
-            struct Cleanup { void *p; void(*destroy)(void*); ~Cleanup(){destroy(p);} } cleanup{combo,combination_destroy};
-            if (command(app, combo, "Container", list_command, sizeof list_command) < 0) return false;
-            if (command(app, combo, "Prompt", prompt_command, sizeof prompt_command) < 0) return false;
-        }
-        if (screen->kind == ScreenKind::Message) {
-            if (!std::strcmp(prompt_command, "PanLeft") || !std::strcmp(prompt_command, "PanRight")) return false;
-            BrtEvent event{BRT_EVENT_CLOSED, screen->id, 0, BRT_CLOSED_BY_USER};
-            close_screen(screen, &event);
-            return true;
-        }
-        if (raw[0] != 2 || std::strcmp(list_command, "Exit")) return false;
+    /* Make a container current (at the next poll, see flush). A message's timeout starts and a
+     * dialog's sound plays when it is shown, as with the firmware's own. */
+    void show_now(const std::shared_ptr<Container> &node) {
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        show = node->serial;
+    }
+    void shown(Container &node) {
+        int sound;
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-            for (const auto &text : screen->texts)
-                if (static_cast<unsigned char*>(text.prompt)[profile->edit_mode]) return false;
-            if (screen->kind == ScreenKind::List && (screen->flags & BRT_SCREEN_MANUAL_BACK)) {
-                report({BRT_EVENT_BACK, screen->id, 0, 0});
-                return true;
-            }
+            if (node.kind == ContainerKind::Message && node.timeout_ms)
+                node.deadline = Clock::now() + std::chrono::milliseconds(node.timeout_ms);
+            sound = node.feedback;
         }
-        BrtEvent closed{BRT_EVENT_CLOSED, screen->id, 0, BRT_CLOSED_BY_USER};
-        close_screen(screen, &closed);
+        feedback(sound);
+    }
+    /* A message is dismissed by any key but panning (as a non-blocking MessageDialog is), on the
+     * key thread. Releases and the duplicate raw type-0 reports pass through. */
+    bool message_key(const std::shared_ptr<Container> &node, const void *event) {
+        if (!event || node->kind != ContainerKind::Message) return false;
+        std::array<uint32_t,5> raw{}; std::memcpy(raw.data(), event, 20);
+        if ((raw[0] != 1 && raw[0] != 2) || (raw[1] != 1 && raw[1] != 255)) return false;
+        if (raw[0] == 2) {
+            char prompt_command[96]{};
+            if (resolve(event, "Prompt", prompt_command, sizeof prompt_command) < 0) return false;
+            if (!std::strcmp(prompt_command, "PanLeft") || !std::strcmp(prompt_command, "PanRight")) return false;
+        }
+        close_to_parent(node, {BRT_EVENT_CLOSED, node->id, 0, BRT_CLOSED_BY_USER});
         return true;
     }
-    /* Messages past their timeout close (reported as closed by timeout), on the opening thread. */
+    /* The keymap command a key event resolves to in CONTEXT, or -1. */
+    int resolve(const void *event, const char *context, char *out, size_t size) {
+        if (!combination_ctor || !combination_destroy || !command) return -1;
+        alignas(4) unsigned char combo[24]{};
+        combination_ctor(combo, event);
+        struct Cleanup { void *p; void(*destroy)(void*); ~Cleanup(){destroy(p);} } cleanup{combo,combination_destroy};
+        return command(app, combo, context, out, size);
+    }
+    bool is_exit(const void *event) {
+        if (!event) return false;
+        std::array<uint32_t,5> raw{}; std::memcpy(raw.data(), event, 20);
+        if (raw[0] != 2 || (raw[1] != 1 && raw[1] != 255)) return false;
+        char name[96]{};
+        return resolve(event, "Container", name, sizeof name) >= 0 && !std::strcmp(name, "Exit");
+    }
+    /* Messages past their timeout close to their parent (reported as closed by timeout). */
     void expire_messages() {
-        std::vector<std::shared_ptr<Screen>> due;
+        std::vector<std::shared_ptr<Container>> due;
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             if (closing || native_depth || focus_transition) return;
             auto now = Clock::now();
-            for (const auto &screen : screens)
-                if (screen->kind == ScreenKind::Message && screen->deadline != Clock::time_point{} && screen->deadline <= now)
-                    due.push_back(screen);
+            for (const auto &node : nodes)
+                if (node->kind == ContainerKind::Message && node->deadline != Clock::time_point{} && node->deadline <= now)
+                    due.push_back(node);
         }
-        for (const auto &screen : due) {
-            BrtEvent event{BRT_EVENT_CLOSED, screen->id, 0, BRT_CLOSED_BY_TIMEOUT};
-            close_screen(screen, &event);
-        }
+        for (const auto &node : due) close_to_parent(node, {BRT_EVENT_CLOSED, node->id, 0, BRT_CLOSED_BY_TIMEOUT});
     }
     /* Apply queued updates while no native callback is in flight. Vendor hooks never wait on
      * this, so it cannot deadlock against a vendor thread; a key dispatch that starts mid-update
      * is serialized by the toolkit's own Container/Prompt mutexes. Returns true when the queue is
      * empty. Expired retired objects are destroyed here, outside ui_mutex, and only while one of
-     * the runtime's own screens is current: a choice's selection list (a firmware sub-Container)
-     * holds a raw pointer back to its prompt until it closes. Once the queue is empty, a screen
-     * pushed meanwhile is made current, when SHOW is set: by the polls, not by each request, so
-     * rows and widgets an app adds in the same turn as the push are in place before it is first
-     * drawn and spoken. */
-    bool flush(bool show_pushed = true) {
+     * the runtime's own nodes is current: a choice's selection list (a firmware sub-Container)
+     * holds a raw pointer back to its prompt until it closes. Once the queue is empty, a container
+     * shown meanwhile is made current, when MAKE_CURRENT is set: by the polls, not by each request,
+     * so rows and widgets an app adds in the same turn are in place before it is first drawn and
+     * spoken. */
+    bool flush(bool make_current = true) {
         expire_messages();
         for (;;) {
             std::function<void()> op;
             std::vector<Shared> expired;
-            std::shared_ptr<Screen> show;
+            std::shared_ptr<Container> showing;
             {
                 std::lock_guard<std::recursive_mutex> lock(ui_mutex);
                 if (closing) { pending.clear(); return true; }
@@ -1097,18 +1155,18 @@ struct BrtRuntime {
                     retired.erase(retired.begin());
                 }
                 if (pending.empty()) {
-                    if (!restack || !running || !show_pushed) return true;
-                    restack = false;
-                    if (screens.back()->container.get() == current) return true;
-                    show = screens.back();
+                    if (!show || !running || !make_current) return true;
+                    for (const auto &node : nodes) if (node->serial == show) showing = node;
+                    show = 0;
+                    if (!showing || showing->native.get() == current) return true;
                 } else {
                     op = std::move(pending.front().op);
                     pending.erase(pending.begin());
                 }
             }
             expired.clear();
-            if (show) {
-                try { set_current(*show); }
+            if (showing) {
+                try { set_current(*showing); shown(*showing); }
                 catch (const std::exception &e) {
                     std::lock_guard<std::recursive_mutex> lock(ui_mutex);
                     if (apply_error.empty()) apply_error = e.what();
@@ -1125,8 +1183,8 @@ struct BrtRuntime {
         }
     }
     /* flush, then surface the first failure of an update applied by it. */
-    bool drain(bool show_pushed = true) {
-        bool done = flush(show_pushed);
+    bool drain(bool make_current = true) {
+        bool done = flush(make_current);
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
         if (!apply_error.empty()) {
             std::string message = std::move(apply_error); apply_error.clear();
@@ -1135,18 +1193,18 @@ struct BrtRuntime {
         return done;
     }
     /* 0 applied, 1 queued (a later brt_poll applies it), -1 if applying it failed. */
-    int enqueue(std::function<void()> op, uint64_t screen = 0, bool widget = false) {
+    int enqueue(std::function<void()> op, uint64_t node = 0, bool widget = false) {
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             if (pending.size() >= 256) throw std::runtime_error("live update queue full");
-            pending.push_back({screen, widget, std::move(op)});
+            pending.push_back({node, widget, std::move(op)});
         }
         return drain(false) ? 0 : 1;
     }
-    /* A widget operation on the screen with SERIAL; dropped if that screen has closed meanwhile. */
-    int enqueue_on(uint64_t serial, std::function<void(const std::shared_ptr<Screen>&)> op) {
+    /* A widget operation on the node with SERIAL; dropped if that node has closed meanwhile. */
+    int enqueue_on(uint64_t serial, std::function<void(const std::shared_ptr<Container>&)> op) {
         return enqueue([this, serial, op = std::move(op)] {
-            if (auto screen = screen_by_serial(serial)) op(screen);
+            if (auto node = node_by_serial(serial)) op(node);
         }, serial, true);
     }
     ~BrtRuntime() {
@@ -1164,13 +1222,13 @@ struct BrtRuntime {
         /* Drop the SDK's own prompt references before the root, so live prompts are destroyed by
          * their Container and retired ones here, both while Container and app are alive. */
         pending.clear();
-        for (auto it = screens.rbegin(); it != screens.rend(); ++it) {
-            auto &screen = **it;
-            screen.actions.clear(); screen.toggles.clear(); screen.texts.clear(); screen.choices.clear();
+        for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
+            auto &node = **it;
+            node.actions.clear(); node.toggles.clear(); node.texts.clear(); node.choices.clear();
         }
         retired.clear();
-        while (screens.size() > 1) screens.pop_back();   // pushed screens' Containers, top first
-        screens.clear();
+        while (nodes.size() > 1) nodes.pop_back();   // created Containers, newest first
+        nodes.clear();
         root.reset();
         if (app) dispose(app, 5);
         app = nullptr;
@@ -1242,7 +1300,7 @@ extern "C" BrtRuntime *brt_open(const char *directory, const char *name, int act
         catch (...) { ::operator delete(memory); throw; }
         auto destroy = symbol<void(*)(void*)>(self->libraries[0], "_ZN9ContainerD0Ev");
         self->root = Shared(memory, [destroy](void *v){ destroy(v); });
-        self->screens.front()->container = self->root;
+        self->nodes.front()->native = self->root;
         auto table = symbol<void**>(self->libraries[0], "_ZTV11BasicAction");
         std::copy(table, table + self->profile->action_words, self->action_table.begin());
         self->action_table[3] = symbol<void*>(self->libraries[0], "_ZN6PromptD1Ev");
@@ -1278,14 +1336,24 @@ extern "C" int brt_claim_name(BrtRuntime *self, const char *name) {
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-using Screen = BrtRuntime::Screen;
-using ScreenKind = BrtRuntime::ScreenKind;
+using Container = BrtRuntime::Container;
+using ContainerKind = BrtRuntime::ContainerKind;
 using Kind = BrtRuntime::Kind;
-/* The target screen as applied (for value queries), or an error once it has closed. */
-static std::shared_ptr<Screen> applied_target(BrtRuntime *self) {
+/* A list container as applied (for value queries). */
+static std::shared_ptr<Container> applied_list(BrtRuntime *self, uint32_t id) {
     std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-    for (const auto &screen : self->screens) if (screen->serial == self->target) return screen;
-    throw std::runtime_error("target screen closed; select a screen");
+    for (const auto &node : self->nodes) if (node->id == id) {
+        if (node->kind != ContainerKind::List) throw std::runtime_error("only list containers hold rows and widgets");
+        return node;
+    }
+    throw std::runtime_error("unknown container id");
+}
+/* Validate a widget request against CONTAINER's projection (under ui_mutex) and return its serial. */
+template <typename F> static uint64_t on_list(BrtRuntime *self, uint32_t container, F check) {
+    std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+    auto &node = self->projected_list(container);
+    check(node);
+    return node.serial;
 }
 static std::vector<std::pair<uint32_t,std::string>> copy_rows(const BrtRow *rows, size_t count) {
     if ((!rows && count) || count > 512) throw std::runtime_error("invalid rows");
@@ -1296,105 +1364,87 @@ static std::vector<std::pair<uint32_t,std::string>> copy_rows(const BrtRow *rows
     }
     return copy;
 }
-extern "C" int brt_set_rows(BrtRuntime *self, const BrtRow *rows, size_t count) {
+extern "C" int brt_set_rows(BrtRuntime *self, uint32_t container, const BrtRow *rows, size_t count) {
     try {
         error.clear(); if (!self) throw std::runtime_error("invalid rows");
         auto copy = copy_rows(rows, count);
         self->check();
-        uint64_t serial;
-        {
-            /* A new row set clears the screen's widgets too, so it supersedes the screen's queued
-             * widget updates. */
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            auto &screen = self->projected_target();
-            serial = screen.serial;
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
+            /* A new row set clears the container's widgets too, so it supersedes its queued widget
+             * updates. */
             self->pending.erase(std::remove_if(self->pending.begin(), self->pending.end(),
-                [&](const BrtRuntime::Pending &op) { return op.widget && op.screen == serial; }), self->pending.end());
-            screen.rows = count; screen.widgets.clear();
-        }
-        return self->enqueue_on(serial, [self, copy = std::move(copy)](const std::shared_ptr<Screen> &screen) {
-            self->rebuild_rows(*screen, copy);
+                [&](const BrtRuntime::Pending &op) { return op.widget && op.node == node.serial; }), self->pending.end());
+            node.rows = count; node.widgets.clear();
+        });
+        return self->enqueue_on(serial, [self, copy = std::move(copy)](const std::shared_ptr<Container> &node) {
+            self->rebuild_rows(*node, copy);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-extern "C" int brt_set_label(BrtRuntime *self, size_t row, const char *text) {
+extern "C" int brt_set_label(BrtRuntime *self, uint32_t container, size_t row, const char *text) {
     try {
         error.clear(); if (!self || !text) throw std::runtime_error("invalid row label");
         self->check();
-        uint64_t serial;
-        {
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            auto &screen = self->projected_target();
-            if (row >= screen.rows) throw std::runtime_error("invalid row label");
-            serial = screen.serial;
-        }
-        return self->enqueue_on(serial, [self, row, value = std::string(text)](const std::shared_ptr<Screen> &screen) {
-            self->set_label_now(*screen, row, value);
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
+            if (row >= node.rows) throw std::runtime_error("invalid row label");
+        });
+        return self->enqueue_on(serial, [self, row, value = std::string(text)](const std::shared_ptr<Container> &node) {
+            self->set_label_now(*node, row, value);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-extern "C" int brt_add_toggle(BrtRuntime *self, uint32_t id, const char *label,
+extern "C" int brt_add_toggle(BrtRuntime *self, uint32_t container, uint32_t id, const char *label,
                               const char *on_label, const char *off_label, int initial) {
     try {
         error.clear();
         if (!self || !label || !on_label || !off_label) throw std::runtime_error("invalid toggle row");
         self->check();
         if (!self->profile->toggle_bytes) throw std::runtime_error("toggle widget unavailable for this firmware profile");
-        uint64_t serial;
-        {
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            self->project(Kind::Toggle, id);
-            serial = self->target;
-        }
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &) {
+            self->project(container, Kind::Toggle, id);
+        });
         return self->enqueue_on(serial, [self, id, text = std::string(label), on = std::string(on_label),
-                                         off = std::string(off_label), first = initial != 0](const std::shared_ptr<Screen> &screen) {
-            self->add_toggle_now(*screen, id, text, on, off, first);
+                                         off = std::string(off_label), first = initial != 0](const std::shared_ptr<Container> &node) {
+            self->add_toggle_now(*node, id, text, on, off, first);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-extern "C" int brt_set_toggle(BrtRuntime *self, uint32_t id, int state) {
+extern "C" int brt_set_toggle(BrtRuntime *self, uint32_t container, uint32_t id, int state) {
     try {
         error.clear(); if (!self) throw std::runtime_error("invalid toggle update");
         self->check();
-        uint64_t serial;
-        {
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            if (!self->projected(Kind::Toggle, id)) throw std::runtime_error("unknown toggle id");
-            serial = self->target;
-        }
-        return self->enqueue_on(serial, [self, id, on = state != 0](const std::shared_ptr<Screen> &screen) {
-            self->set_toggle_now(*screen, id, on);
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &) {
+            if (!self->projected(container, Kind::Toggle, id)) throw std::runtime_error("unknown toggle id");
+        });
+        return self->enqueue_on(serial, [self, id, on = state != 0](const std::shared_ptr<Container> &node) {
+            self->set_toggle_now(*node, id, on);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-extern "C" int brt_set_cursor(BrtRuntime *self, size_t index) {
+extern "C" int brt_set_cursor(BrtRuntime *self, uint32_t container, size_t index) {
     try {
         error.clear(); if (!self) throw std::runtime_error("invalid cursor row");
         self->check();
-        uint64_t serial;
-        {
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            auto &screen = self->projected_target();
-            if (index >= screen.rows + screen.widgets.size()) throw std::runtime_error("invalid cursor row");
-            serial = screen.serial;
-        }
-        return self->enqueue_on(serial, [self, index](const std::shared_ptr<Screen> &screen) {
-            self->set_cursor_now(*screen, index);
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
+            if (index >= node.rows + node.widgets.size()) throw std::runtime_error("invalid cursor row");
+        });
+        return self->enqueue_on(serial, [self, index](const std::shared_ptr<Container> &node) {
+            self->set_cursor_now(*node, index);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-extern "C" int brt_toggle_state(BrtRuntime *self, uint32_t id) {
+extern "C" int brt_toggle_state(BrtRuntime *self, uint32_t container, uint32_t id) {
     try {
         error.clear(); if (!self) throw std::runtime_error("invalid toggle query");
         self->check();
-        auto screen = applied_target(self);
+        auto node = applied_list(self, container);
         std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-        for (const auto &toggle : screen->toggles) if (toggle.id == id)
+        for (const auto &toggle : node->toggles) if (toggle.id == id)
             return *(static_cast<unsigned char*>(toggle.prompt) + self->profile->toggle_value) ? 1 : 0;
         throw std::runtime_error("unknown toggle id");
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-extern "C" int brt_add_text(BrtRuntime *self, uint32_t id, const char *label, const char *initial,
+extern "C" int brt_add_text(BrtRuntime *self, uint32_t container, uint32_t id, const char *label, const char *initial,
                             unsigned flags) {
     try {
         error.clear();
@@ -1402,40 +1452,34 @@ extern "C" int brt_add_text(BrtRuntime *self, uint32_t id, const char *label, co
             throw std::runtime_error("invalid text field");
         self->check();
         if (!self->profile->edit_bytes) throw std::runtime_error("text field unavailable for this firmware profile");
-        uint64_t serial;
-        {
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            self->project(Kind::Text, id);
-            serial = self->target;
-        }
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &) {
+            self->project(container, Kind::Text, id);
+        });
         return self->enqueue_on(serial, [self, id, text = std::string(label), value = std::string(initial), flags]
-                                (const std::shared_ptr<Screen> &screen) {
-            self->add_text_now(*screen, id, text, value, flags);
+                                (const std::shared_ptr<Container> &node) {
+            self->add_text_now(*node, id, text, value, flags);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-extern "C" int brt_set_text(BrtRuntime *self, uint32_t id, const char *value) {
+extern "C" int brt_set_text(BrtRuntime *self, uint32_t container, uint32_t id, const char *value) {
     try {
         error.clear(); if (!self || !value) throw std::runtime_error("invalid text update");
         self->check();
-        uint64_t serial;
-        {
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            if (!self->projected(Kind::Text, id)) throw std::runtime_error("unknown text field id");
-            serial = self->target;
-        }
-        return self->enqueue_on(serial, [self, id, text = std::string(value)](const std::shared_ptr<Screen> &screen) {
-            self->set_text_now(*screen, id, text);
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &) {
+            if (!self->projected(container, Kind::Text, id)) throw std::runtime_error("unknown text field id");
+        });
+        return self->enqueue_on(serial, [self, id, text = std::string(value)](const std::shared_ptr<Container> &node) {
+            self->set_text_now(*node, id, text);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-extern "C" int brt_text_value(BrtRuntime *self, uint32_t id, char *buffer, size_t size) {
+extern "C" int brt_text_value(BrtRuntime *self, uint32_t container, uint32_t id, char *buffer, size_t size) {
     try {
         error.clear(); if (!self || (!buffer && size)) throw std::runtime_error("invalid text query");
         self->check();
-        auto screen = applied_target(self);
+        auto node = applied_list(self, container);
         std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-        for (const auto &text : screen->texts) if (text.id == id) {
+        for (const auto &text : node->texts) if (text.id == id) {
             if (text.value.size() > INT32_MAX) throw std::runtime_error("text value too long");
             if (size) {
                 size_t n = std::min(text.value.size(), size - 1);
@@ -1446,8 +1490,8 @@ extern "C" int brt_text_value(BrtRuntime *self, uint32_t id, char *buffer, size_
         throw std::runtime_error("unknown text field id");
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-extern "C" int brt_add_choice(BrtRuntime *self, uint32_t id, const char *label, const char *const *options,
-                              size_t count, size_t initial) {
+extern "C" int brt_add_choice(BrtRuntime *self, uint32_t container, uint32_t id, const char *label,
+                              const char *const *options, size_t count, size_t initial) {
     try {
         error.clear();
         if (!self || !label || !options || !count || count > INT32_MAX || initial >= count)
@@ -1459,144 +1503,142 @@ extern "C" int brt_add_choice(BrtRuntime *self, uint32_t id, const char *label, 
         }
         self->check();
         if (!self->profile->choice_bytes) throw std::runtime_error("choice row unavailable for this firmware profile");
-        uint64_t serial;
-        {
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            self->project(Kind::Choice, id, count);
-            serial = self->target;
-        }
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &) {
+            self->project(container, Kind::Choice, id, count);
+        });
         return self->enqueue_on(serial, [self, id, text = std::string(label), values = std::move(values), initial]
-                                (const std::shared_ptr<Screen> &screen) {
-            self->add_choice_now(screen, id, text, values, initial);
+                                (const std::shared_ptr<Container> &node) {
+            self->add_choice_now(node, id, text, values, initial);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-extern "C" int brt_set_choice(BrtRuntime *self, uint32_t id, size_t index) {
+extern "C" int brt_set_choice(BrtRuntime *self, uint32_t container, uint32_t id, size_t index) {
     try {
         error.clear(); if (!self) throw std::runtime_error("invalid choice update");
         self->check();
-        uint64_t serial;
-        {
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            auto choice = self->find_projected(Kind::Choice, id);
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &) {
+            auto choice = self->find_projected(container, Kind::Choice, id);
             if (!choice) throw std::runtime_error("unknown choice id");
             if (index >= choice->count) throw std::runtime_error("invalid choice index");
-            serial = self->target;
-        }
-        return self->enqueue_on(serial, [self, id, index](const std::shared_ptr<Screen> &screen) {
-            self->set_choice_now(*screen, id, index);
+        });
+        return self->enqueue_on(serial, [self, id, index](const std::shared_ptr<Container> &node) {
+            self->set_choice_now(*node, id, index);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-extern "C" int brt_choice_value(BrtRuntime *self, uint32_t id) {
+extern "C" int brt_choice_value(BrtRuntime *self, uint32_t container, uint32_t id) {
     try {
         error.clear(); if (!self) throw std::runtime_error("invalid choice query");
         self->check();
-        auto screen = applied_target(self);
+        auto node = applied_list(self, container);
         std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-        for (const auto &choice : screen->choices) if (choice.id == id) return static_cast<int>(choice.index);
+        for (const auto &choice : node->choices) if (choice.id == id) return static_cast<int>(choice.index);
         throw std::runtime_error("unknown choice id");
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-/* Project a new screen (validated now), then queue its construction. On a failed build the
- * projection is withdrawn so later requests are not validated against a screen that never was. */
-static int push_screen(BrtRuntime *self, uint32_t id, ScreenKind kind, std::function<void(uint64_t)> build) {
+/* Project a new container (validated now), then queue its construction. On a failed build the
+ * projection is withdrawn so later requests are not validated against one that never was. */
+static int create_container(BrtRuntime *self, uint32_t id, ContainerKind kind, uint32_t parent,
+                            std::function<void(uint64_t)> build) {
     uint64_t serial;
     {
         std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-        serial = self->project_screen(id, kind);
+        serial = self->project_container(id, kind, parent);
     }
     return self->enqueue([self, serial, build = std::move(build)] {
         try { build(serial); }
         catch (...) {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            auto &list = self->projected_screens;
+            auto &list = self->projected_containers;
             list.erase(std::remove_if(list.begin(), list.end(),
-                [&](const BrtRuntime::ProjectedScreen &p) { return p.serial == serial; }), list.end());
-            if (self->target == serial) self->target = 0;
+                [&](const BrtRuntime::ProjectedContainer &p) { return p.serial == serial; }), list.end());
             throw;
         }
-    });
+    }, serial);
 }
-extern "C" int brt_push_screen(BrtRuntime *self, uint32_t id, const char *title, unsigned flags) {
+extern "C" int brt_create_container(BrtRuntime *self, uint32_t id, uint32_t parent, const char *name) {
     try {
-        error.clear();
-        if (!self || !title || (flags & ~unsigned(BRT_SCREEN_MANUAL_BACK))) throw std::runtime_error("invalid screen");
+        error.clear(); if (!self || !name) throw std::runtime_error("invalid container");
         self->check();
-        return push_screen(self, id, ScreenKind::List, [self, id, text = std::string(title), flags](uint64_t serial) {
-            self->push_list_now(serial, id, text, flags);
+        return create_container(self, id, ContainerKind::List, parent, [self, id, parent, text = std::string(name)](uint64_t serial) {
+            self->create_list_now(serial, id, parent, text);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-extern "C" int brt_push_message(BrtRuntime *self, uint32_t id, const char *text, unsigned timeout_ms, int feedback) {
+extern "C" int brt_create_message(BrtRuntime *self, uint32_t id, uint32_t parent, const char *text,
+                                  unsigned timeout_ms, int feedback) {
     try {
         error.clear(); if (!self || !text || feedback < 0) throw std::runtime_error("invalid message");
         self->check();
-        return push_screen(self, id, ScreenKind::Message,
-                           [self, id, message = std::string(text), timeout_ms, feedback](uint64_t serial) {
-            self->push_message_now(serial, id, message, timeout_ms, feedback);
+        return create_container(self, id, ContainerKind::Message, parent,
+                                [self, id, parent, message = std::string(text), timeout_ms, feedback](uint64_t serial) {
+            self->create_message_now(serial, id, parent, message, timeout_ms, feedback);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-extern "C" int brt_push_question(BrtRuntime *self, uint32_t id, const char *question, const char *confirm,
-                                 const char *cancel, int feedback) {
+extern "C" int brt_create_question(BrtRuntime *self, uint32_t id, uint32_t parent, const char *question,
+                                   const char *confirm, const char *cancel, int feedback) {
     try {
         error.clear();
         if (!self || !question || !confirm || !cancel || !*confirm || !*cancel || feedback < 0)
             throw std::runtime_error("invalid question");
         self->check();
         if (!self->profile->question_bytes) throw std::runtime_error("question dialog unavailable for this firmware profile");
-        return push_screen(self, id, ScreenKind::Question,
-                           [self, id, text = std::string(question), yes = std::string(confirm), no = std::string(cancel),
-                            feedback](uint64_t serial) {
-            self->push_question_now(serial, id, text, yes, no, feedback);
+        return create_container(self, id, ContainerKind::Question, parent,
+                                [self, id, parent, text = std::string(question), yes = std::string(confirm),
+                                 no = std::string(cancel), feedback](uint64_t serial) {
+            self->create_question_now(serial, id, parent, text, yes, no, feedback);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-extern "C" int brt_push_menu(BrtRuntime *self, uint32_t id, const char *title, const BrtRow *rows, size_t count,
-                             size_t initial) {
+extern "C" int brt_create_ask_choice(BrtRuntime *self, uint32_t id, uint32_t parent, const char *name,
+                                     const BrtRow *rows, size_t count, size_t initial) {
     try {
         error.clear();
-        if (!self || !title || !count || initial >= count) throw std::runtime_error("invalid menu");
+        if (!self || !name || !count || initial >= count) throw std::runtime_error("invalid choice dialog");
         auto copy = copy_rows(rows, count);
         self->check();
-        return push_screen(self, id, ScreenKind::Menu,
-                           [self, id, text = std::string(title), copy = std::move(copy), initial](uint64_t serial) {
-            self->push_menu_now(serial, id, text, copy, initial);
+        return create_container(self, id, ContainerKind::AskChoice, parent,
+                                [self, id, parent, text = std::string(name), copy = std::move(copy), initial](uint64_t serial) {
+            self->create_ask_choice_now(serial, id, parent, text, copy, initial);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-extern "C" int brt_pop_screen(BrtRuntime *self, uint32_t id) {
+extern "C" int brt_show_container(BrtRuntime *self, uint32_t id) {
     try {
-        error.clear(); if (!self) throw std::runtime_error("invalid screen");
+        error.clear(); if (!self) throw std::runtime_error("invalid container");
         self->check();
-        uint64_t serial = 0;
+        uint64_t serial;
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            if (!id) throw std::runtime_error("the root screen cannot be closed");
-            auto &list = self->projected_screens;
-            auto it = std::find_if(list.begin(), list.end(), [&](const BrtRuntime::ProjectedScreen &p) { return p.id == id; });
-            if (it == list.end()) throw std::runtime_error("unknown screen id");
-            serial = it->serial;
-            list.erase(it);
-            if (self->target == serial) self->target = 0;
+            auto node = self->find_projected_container(id);
+            if (!node) throw std::runtime_error("unknown container id");
+            serial = node->serial;
         }
         return self->enqueue([self, serial] {
-            if (auto screen = self->screen_by_serial(serial)) self->close_screen(screen, nullptr);
-        });
+            if (auto node = self->node_by_serial(serial)) self->show_now(node);
+        }, serial);
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-extern "C" int brt_select_screen(BrtRuntime *self, uint32_t id) {
+extern "C" int brt_destroy_container(BrtRuntime *self, uint32_t id) {
     try {
-        error.clear(); if (!self) throw std::runtime_error("invalid screen");
+        error.clear(); if (!self) throw std::runtime_error("invalid container");
         self->check();
-        std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-        for (const auto &screen : self->projected_screens) if (screen.id == id) {
-            if (screen.kind != ScreenKind::List) throw std::runtime_error("only list screens hold rows and widgets");
-            self->target = screen.serial;
-            return 0;
+        uint64_t serial;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            if (!id) throw std::runtime_error("the root container cannot be destroyed");
+            auto &list = self->projected_containers;
+            auto it = std::find_if(list.begin(), list.end(), [&](const BrtRuntime::ProjectedContainer &p) { return p.id == id; });
+            if (it == list.end()) throw std::runtime_error("unknown container id");
+            for (const auto &other : list)
+                if (other.parent == id) throw std::runtime_error("container has children; destroy them first");
+            serial = it->serial;
+            list.erase(it);
         }
-        throw std::runtime_error("unknown screen id");
+        return self->enqueue([self, serial] {
+            if (auto node = self->node_by_serial(serial)) self->destroy_node(node);
+        }, serial);
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_state(BrtRuntime *self, BrtState *state) {
@@ -1622,8 +1664,9 @@ extern "C" int brt_start(BrtRuntime *self) {
         void *top;
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            top = self->screens.back()->container.get();
-            self->restack = false;
+            top = self->root.get();
+            for (const auto &node : self->nodes) if (node->serial == self->show) top = node->native.get();
+            self->show = 0;
         }
         symbol<void(*)(void*,void*,bool,bool)>(self->libraries[0], "_ZN7BaseApp19setCurrentContainerEP9Containerbb")
             (self->app, top, false, false);
