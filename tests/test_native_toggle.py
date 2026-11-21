@@ -1,0 +1,96 @@
+"""Exercise the native ToggleValuePrompt state machine without loading firmware libraries.
+
+The real widget construction (dlsym of the firmware constructor, vtable clone, addPrompt)
+needs the full firmware environment and is validated on the emulator/device. This checks the
+host-testable half: that activating a toggle flips its state byte, rebuilds and refreshes the native
+display content once, reports the row id like an action, and that brt_toggle_state reads it back.
+"""
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@unittest.skipUnless(os.name == 'posix' and shutil.which('g++'), 'requires Linux C++ toolchain')
+class NativeToggle(unittest.TestCase):
+    def test_activation_flips_state_refreshes_and_reports(self):
+        sdk = ROOT / 'runtime/bread-app-runtime/source'
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'toggle.cpp'
+            binary = Path(temporary) / 'toggle'
+            source.write_text(r'''
+#include "native_runtime.cpp"
+#include <cassert>
+#include <cstring>
+#include <vector>
+#include <string>
+static int refreshed, rebuilt, timers;
+static std::string order;
+static void fake_content(void *) { ++rebuilt; order += 'c'; }
+static void fake_timer(void *) { ++timers; order += 't'; }
+static void fake_refresh(void *) { ++refreshed; order += 'r'; }
+int main() {
+    const bread_native::Profile *profile = nullptr;
+    for (const auto &candidate : bread_native::profiles)
+        if (!std::strcmp(candidate.name, "nls-3.1")) profile = &candidate;
+    assert(profile && profile->toggle_bytes == 208 && profile->toggle_value == 0x94 && profile->toggle_words == 29);
+    const bread_native::Profile *classic = nullptr;
+    for (const auto &candidate : bread_native::profiles)
+        if (!std::strcmp(candidate.name, "braille-reader-2.6")) classic = &candidate;
+    assert(classic && classic->toggle_bytes == 192 && classic->toggle_value == 0x80);
+    // A firmware whose toggle ABI is not characterized must refuse, never guess.
+    const bread_native::Profile *unknown = nullptr;
+    for (const auto &candidate : bread_native::profiles)
+        if (!std::strcmp(candidate.name, "nls")) unknown = &candidate;
+    assert(unknown && unknown->toggle_bytes == 0);
+
+    BrtRuntime runtime;
+    runtime.profile = profile;
+    BrtRuntime::instance = &runtime;
+    runtime.toggle_content = fake_content;
+    runtime.toggle_audio_timer = fake_timer;
+    runtime.toggle_refresh = fake_refresh;
+
+    std::vector<unsigned char> object(profile->toggle_bytes, 0); // state byte starts off
+    runtime.toggles.push_back({object.data(), 7});
+
+    assert(BrtRuntime::toggle_activate(object.data()));          // off -> on
+    assert(object[profile->toggle_value] == 1);
+    assert(refreshed == 1 && rebuilt == 1 && timers == 1);
+    assert(order == "ctr");                                      // native order: content, timer, display
+    assert(runtime.activated.size() == 1 && runtime.activated[0] == 7);
+    assert(brt_toggle_state(&runtime, 7) == 1);
+
+    assert(BrtRuntime::toggle_activate(object.data()));          // on -> off
+    assert(object[profile->toggle_value] == 0);
+    assert(refreshed == 2);
+    assert(brt_toggle_state(&runtime, 7) == 0);
+    assert(runtime.activated.size() == 2 && runtime.activated[1] == 7);
+
+    unsigned char stranger = 0;                                  // a prompt we do not own
+    assert(!BrtRuntime::toggle_activate(&stranger));
+    assert(runtime.activated.size() == 2);
+    assert(brt_toggle_state(&runtime, 99) == -1);                // unknown id
+
+    runtime.closing = true;                                      // closing suppresses activation
+    assert(!BrtRuntime::toggle_activate(object.data()));
+    runtime.closing = false;
+
+    BrtRuntime::instance = nullptr;
+    puts("native toggle tests passed");
+}
+''')
+            subprocess.run(['g++', '-std=c++17', '-O2', '-Wno-subobject-linkage',
+                            '-I' + str(sdk), str(source), str(sdk / 'native_keys.cpp'),
+                            '-ldl', '-pthread', '-o', str(binary)], check=True)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('native toggle tests passed', result.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()

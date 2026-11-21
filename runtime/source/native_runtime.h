@@ -33,6 +33,17 @@ int brt_claim_name(BrtRuntime *, const char *service_name);
  * native worker mutation boundary is established; 0 means applied before start. */
 int brt_set_rows(BrtRuntime *, const BrtRow *, size_t);
 int brt_set_label(BrtRuntime *, size_t, const char *);
+/* Append a native ToggleValuePrompt row after the brt_set_rows actions, sharing their
+ * container and pre-start constraints (returns 1 deferred if running, like brt_set_rows;
+ * a fresh brt_set_rows clears toggles too). on_label/off_label are the value text for the
+ * two states; initial != 0 starts in the first (on) state. Activating the row (Enter)
+ * flips the state, refreshes the native display, and reports the row id through brt_poll,
+ * exactly like an action row; read the new state with brt_toggle_state. Returns -1 and sets
+ * brt_error on a firmware profile whose ToggleValuePrompt ABI is not yet characterized. */
+int brt_add_toggle(BrtRuntime *, uint32_t id, const char *label,
+                   const char *on_label, const char *off_label, int initial);
+/* Current state of a toggle row by id: 1 = first/on, 0 = second/off, -1 unknown/error. */
+int brt_toggle_state(BrtRuntime *, uint32_t id);
 int brt_state(BrtRuntime *, BrtState *);
 /* Native toolkit cache revision, including language/profile/table changes. */
 int brt_translation_revision(BrtRuntime *, uint32_t *);

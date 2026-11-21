@@ -83,10 +83,17 @@ struct BrtRuntime {
     std::string service_name;
     int activity = 0;
     std::array<void*,30> action_table{};   // >= profile->action_words (28 classic / 29 on 3.1)
+    std::array<void*,30> toggle_table{};    // >= profile->toggle_words (28 classic / 29 on 3.1)
     std::array<void*,44> root_table{};
     std::array<void*,5> key_table{};
     std::array<void*,6> focus_table{};
     std::vector<Action> actions;
+    struct Toggle { void *prompt; uint32_t id; };
+    std::vector<Toggle> toggles;
+    bool toggle_ready = false;
+    void (*toggle_content)(void*) = nullptr;
+    void (*toggle_audio_timer)(void*) = nullptr;
+    void (*toggle_refresh)(void*) = nullptr;
     std::vector<uint32_t> activated;
     std::vector<BrtInput> inputs;
     bool input_overflow = false;
@@ -332,6 +339,37 @@ struct BrtRuntime {
         }
         return false;
     }
+    /* ToggleValuePrompt's activatePrompt override (same vtable slot as BasicAction::activate).
+     * The stock method flips the state byte, then calls the two std::functions, which are empty
+     * here (we never provide behavior through them) and would throw std::bad_function_call. So we
+     * reimplement its safe effects in its order: flip the state byte, rebuild the "label: value"
+     * content (initContent; without it the display keeps the old value text), reset the audio
+     * refresh timer and refresh the base Prompt display, then report the row like an action. The
+     * toolkit calls run after ui_mutex is released (they re-enter native code), matching the rule
+     * that no vendor call runs under it. */
+    static bool toggle_activate(void *prompt) noexcept {
+        auto self = instance;
+        if (!self) return false;
+        bool found = false; uint32_t id = 0;
+        {
+            std::lock_guard<std::recursive_mutex> ui_lock(self->ui_mutex);
+            if (self->closing) return false;
+            for (const auto &toggle : self->toggles) if (toggle.prompt == prompt) { found = true; id = toggle.id; break; }
+            if (!found) return false;
+            auto state = static_cast<unsigned char*>(prompt) + self->profile->toggle_value;
+            *state = *state ? 0 : 1;
+            try {
+                std::lock_guard<std::mutex> lock(self->activated_mutex);
+                if (self->activated.size() < 64) self->activated.push_back(id);
+            } catch (...) { return false; }
+        }
+        try {
+            self->toggle_content(prompt);
+            self->toggle_audio_timer(prompt);
+            self->toggle_refresh(prompt);
+        } catch (...) {}
+        return true;
+    }
     Shared label(const char *text) {
         void *p = ::operator new(28);
         try { symbol<void*(*)(void*,const std::string&)>(libraries[2], label_ctor)(p, text); }
@@ -354,6 +392,21 @@ struct BrtRuntime {
         symbol<void*(*)(void*,const void*)>(libraries[0],
             "_ZN7HWLabelC1ERKSt6vectorIN5sdbus6StructIJNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEijEEESaIS9_EE")(p, &segments);
         return p;
+    }
+    /* Clone the live, relocated ToggleValuePrompt vtable and override its activatePrompt slot
+     * (profile->activate_slot) with toggle_activate, the same technique install over BasicAction.
+     * Keep the class's own destructor slots so dispose(_,2) runs its real sized delete. Built once,
+     * lazily, so apps that use no toggles never require the symbol. */
+    void ensure_toggle() {
+        if (toggle_ready) return;
+        if (!profile->toggle_bytes) throw std::runtime_error("toggle widget unavailable for this firmware profile");
+        auto table = symbol<void**>(libraries[0], "_ZTV17ToggleValuePrompt");
+        std::copy(table, table + profile->toggle_words, toggle_table.begin());
+        toggle_table[profile->activate_slot] = reinterpret_cast<void*>(toggle_activate);
+        toggle_content = symbol<void(*)(void*)>(libraries[0], "_ZN17ToggleValuePrompt11initContentEv");
+        toggle_audio_timer = symbol<void(*)(void*)>(libraries[0], "_ZN6Prompt26resetAudioRefreshRateTimerEv");
+        toggle_refresh = symbol<void(*)(void*)>(libraries[0], "_ZN6Prompt14refreshDisplayEv");
+        toggle_ready = true;
     }
     ~BrtRuntime() {
         /* Stop/join any constructor dispatch before releasing native observers. */
@@ -482,7 +535,8 @@ extern "C" int brt_set_rows(BrtRuntime *self, const BrtRow *rows, size_t count) 
             if (self->running || self->native_depth || self->focus_transition) return 1;
         }
         symbol<void(*)(void*)>(self->libraries[0], "_ZN9Container5clearEv")(self->root.get());
-        self->actions.clear(); self->actions.reserve(count);
+        /* Container::clear destroyed every prompt, toggles included; drop their stale handles. */
+        self->actions.clear(); self->actions.reserve(count); self->toggles.clear();
         for (size_t i = 0; i < count; ++i) {
             if (!rows[i].label) throw std::runtime_error("missing row label");
             void *p = ::operator new(self->profile->prompt_bytes);
@@ -527,6 +581,62 @@ extern "C" int brt_set_label(BrtRuntime *self, size_t row, const char *text) {
         }
         self->actions[row].text = text;
         return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_add_toggle(BrtRuntime *self, uint32_t id, const char *label,
+                              const char *on_label, const char *off_label, int initial) {
+    try {
+        error.clear();
+        if (!self || !label || !on_label || !off_label) throw std::runtime_error("invalid toggle row");
+        self->check();
+        if (!self->profile->toggle_bytes) throw std::runtime_error("toggle widget unavailable for this firmware profile");
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            if (self->running || self->native_depth || self->focus_transition) return 1;
+        }
+        self->ensure_toggle();
+        /* Two empty std::functions (manager pointer null): the stock constructor copies them into
+         * the prompt and never calls them, because toggle_activate replaces activatePrompt. 16 bytes
+         * is the pinned 32-bit layout (_Any_data 8 + _M_manager 4 + _M_invoker 4); brt_open already
+         * asserts sizeof(void*)==4 on target, and the host-compiled tests never reach the real ctor.
+         * The copy only reads the (zero) manager pointer, so a larger host std::function stays in bounds. */
+        alignas(8) unsigned char empty_fn[32] = {0};
+        void *p = ::operator new(self->profile->toggle_bytes);
+        try {
+            if (self->profile->hwlabel) {
+                void *lbl = self->make_hwlabel(label);
+                void *on = self->make_hwlabel(on_label);
+                void *off = self->make_hwlabel(off_label);
+                void *trailing = self->make_hwlabel("");
+                symbol<void*(*)(void*,const void*,void*,const void*,const void*,bool,const void*,const void*,const void*)>(
+                    self->libraries[0],
+                    "_ZN17ToggleValuePromptC1ERK7HWLabelP9ContainerS0_S0_bRKSt8functionIFvbEERKS5_IFbbEES0_")
+                    (p, lbl, self->root.get(), on, off, initial != 0, empty_fn, empty_fn, trailing);
+            } else {
+                std::string on(on_label), off(off_label), trailing;
+                symbol<void*(*)(void*,Shared,void*,const std::string&,const std::string&,bool,const void*,const void*,const std::string&)>(
+                    self->libraries[0],
+                    "_ZN17ToggleValuePromptC1ESt10shared_ptrI5LabelEP9ContainerRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESC_bRKSt8functionIFvbEERKSD_IFbbEESC_")
+                    (p, self->label(label), self->root.get(), on, off, initial != 0, empty_fn, empty_fn, trailing);
+            }
+        }
+        catch (...) { ::operator delete(p); throw; }
+        *static_cast<void***>(p) = self->toggle_table.data() + 2;
+        Shared prompt(p, [](void *v){ dispose(v, 2); });
+        symbol<Shared(*)(void*,Shared)>(self->libraries[0], "_ZN9Container9addPromptESt10shared_ptrI6PromptE")
+            (self->root.get(), prompt);
+        self->toggles.push_back({p, id});
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_toggle_state(BrtRuntime *self, uint32_t id) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid toggle query");
+        self->check();
+        std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+        for (const auto &toggle : self->toggles) if (toggle.id == id)
+            return *(static_cast<unsigned char*>(toggle.prompt) + self->profile->toggle_value) ? 1 : 0;
+        throw std::runtime_error("unknown toggle id");
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_state(BrtRuntime *self, BrtState *state) {
