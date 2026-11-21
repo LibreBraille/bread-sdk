@@ -372,6 +372,7 @@ struct BrtRuntime {
                 if (!handled) {
                     handled = self->original_root_key(container, event);
                     if (node) self->after_native_key(node, container, handled, event);
+                    if (!handled && node) handled = self->menu_key(node, event);
                 }
             }
         }
@@ -745,6 +746,42 @@ struct BrtRuntime {
         if (original) original(prompt);
         self->report_focus(prompt);
     }
+    /* The id of the row (an action row or a widget) whose prompt is PROMPT. Under ui_mutex. */
+    static bool row_of(const Container &node, const void *prompt, uint32_t &id) {
+        for (const auto &a : node.actions) if (a.prompt == prompt) { id = a.id; return true; }
+        for (const auto &t : node.toggles) if (t.prompt == prompt) { id = t.id; return true; }
+        for (const auto &t : node.texts) if (t.prompt == prompt) { id = t.id; return true; }
+        for (const auto &c : node.choices) if (c.prompt == prompt) { id = c.id; return true; }
+        for (const auto &t : node.statuses) if (t.prompt == prompt) { id = t.id; return true; }
+        return false;
+    }
+    /* The device's context-menu key, which neither the list nor its row handled, on the key thread.
+     * The firmware's own apps bind it in their own keymap contexts; the toolkit's keymap binds it
+     * for every model in its BaseBookshelf context ("ContextualMenu": Space+M on braille keyboards,
+     * Space+H on the NLS eReader, where Space+M is the main menu, and Ctrl+M on the Mantis), so
+     * that is where it is looked up. Reported as MENU with the focused row, for the app to answer
+     * with a menu of its own; not while a text field is being edited. */
+    bool menu_key(const std::shared_ptr<Container> &node, const void *event) noexcept {
+        try {
+            if (node->kind != ContainerKind::List || !event) return false;
+            std::array<uint32_t,5> raw{}; std::memcpy(raw.data(), event, 20);
+            if (raw[0] != 2 || (raw[1] != 1 && raw[1] != 255)) return false;
+            char name[96]{};
+            if (resolve(event, "BaseBookshelf", name, sizeof name) < 0 ||
+                (std::strcmp(name, "ContextualMenu") && std::strcmp(name, "ContextMenu"))) return false;
+            void *focus = focused_prompt(*node);
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            for (const auto &text : node->texts)
+                if (text.prompt == focus && static_cast<unsigned char*>(focus)[profile->edit_mode]) return false;
+            uint32_t id = 0; int32_t index = -1;
+            if (focus && row_of(*node, focus, id)) {
+                auto at = std::find(node->order.begin(), node->order.end(), focus);
+                index = static_cast<int32_t>(at - node->order.begin());
+            }
+            report({BRT_EVENT_MENU, node->id, id, index});
+            return true;
+        } catch (...) { return false; }
+    }
     void report_focus(void *prompt) noexcept {
         try {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
@@ -752,13 +789,8 @@ struct BrtRuntime {
             for (const auto &node : nodes) {
                 auto at = std::find(node->order.begin(), node->order.end(), prompt);
                 if (at == node->order.end()) continue;
-                bool found = false; uint32_t id = 0;
-                for (const auto &a : node->actions) if (a.prompt == prompt) { found = true; id = a.id; }
-                for (const auto &t : node->toggles) if (t.prompt == prompt) { found = true; id = t.id; }
-                for (const auto &t : node->texts) if (t.prompt == prompt) { found = true; id = t.id; }
-                for (const auto &c : node->choices) if (c.prompt == prompt) { found = true; id = c.id; }
-                for (const auto &t : node->statuses) if (t.prompt == prompt) { found = true; id = t.id; }
-                if (!found) return;
+                uint32_t id = 0;
+                if (!row_of(*node, prompt, id)) return;
                 last_focus = prompt;
                 report({BRT_EVENT_FOCUSED, node->id, id, static_cast<int32_t>(at - node->order.begin())});
                 return;

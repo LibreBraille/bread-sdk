@@ -132,9 +132,15 @@ int brt_destroy_container(BrtRuntime *, uint32_t container);
  *              the user (moving, first-letter navigation) or a container becoming current
  *              (Prompt::onFocus). Rows the firmware makes itself (a choice row's list, a
  *              question's rows) are not reported.
+ *   MENU       container, row, value: the device's context-menu key in a list container (Space+M;
+ *              Space+H on the NLS eReader, where Space+M is the main menu; Ctrl+M on a QWERTY
+ *              keyboard), with the focused row's id and display index (row 0 and -1 when it has
+ *              no rows); not while a text field is being edited. The firmware has no general
+ *              context menu of its own (its apps each build theirs): answer it with a menu, such
+ *              as brt_create_ask_choice
  * brt_poll returns only ACTIVATED rows and discards the other kinds; use one or the other. */
 enum BrtEventKind { BRT_EVENT_ACTIVATED = 1, BRT_EVENT_CLOSED, BRT_EVENT_EXIT, BRT_EVENT_ANSWERED,
-    BRT_EVENT_FOCUSED };
+    BRT_EVENT_FOCUSED, BRT_EVENT_MENU };
 enum BrtCloseReason { BRT_CLOSED_BY_USER = 0, BRT_CLOSED_BY_TIMEOUT = 1 };
 typedef struct { enum BrtEventKind kind; uint32_t container; uint32_t row; int32_t value; } BrtEvent;
 int brt_poll_event(BrtRuntime *, int milliseconds, BrtEvent *);

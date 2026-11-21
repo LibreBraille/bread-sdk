@@ -111,6 +111,7 @@ static void take(BreadApp *self,const BrtEvent *e){
   case BRT_EVENT_ACTIVATED:break;
   case BRT_EVENT_EXIT:out.kind=BREAD_EVENT_BACK;break;
   case BRT_EVENT_FOCUSED:out.kind=BREAD_EVENT_FOCUSED;break;
+  case BRT_EVENT_MENU:out.kind=BREAD_EVENT_MENU;break;
   case BRT_EVENT_CLOSED:case BRT_EVENT_ANSWERED:
    out.kind=e->kind==BRT_EVENT_CLOSED?BREAD_EVENT_CLOSED:BREAD_EVENT_ANSWERED;
    if(i>0)unstack(self,(size_t)i);
