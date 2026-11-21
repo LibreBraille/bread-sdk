@@ -83,7 +83,7 @@ int main() {
     runtime.closing = false;
 
     // Live updates: app-set state applies at once when no native callback is in flight.
-    runtime.projected_containers[0].widgets = {{BrtRuntime::Kind::Toggle, 7, 0}};
+    runtime.projected_containers[0].items = {{BrtRuntime::Kind::Toggle, 7, 0}};
     rebuilt = 0;
     assert(brt_set_toggle(&runtime, 0, 7, 1) == 0);
     assert(object[profile->toggle_value] == 1 && rebuilt == 1);

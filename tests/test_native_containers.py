@@ -169,6 +169,42 @@ int main() {
     rt.after_native_key(ask, ask->native.get(), false, chord);                 // has a parent: no EXIT
     assert(rt.events.empty());
 
+    // Row focus: reported with the row's id and display index, once per change of focused row;
+    // a prompt the runtime has not recorded yet (being added) or does not own is not reported.
+    unsigned char r0 = 0, r1 = 0, r2 = 0, pending_row = 0, foreign = 0;
+    list->actions = {{&r0, 51, "Alpha", {}}};
+    list->toggles = {{&r1, 70, {}}};
+    list->actions.push_back({&r2, 53, "Gamma", {}});
+    list->order = {&r0, &r1, &r2, &pending_row};
+    rt.report_focus(&r1); rt.report_focus(&r1);
+    assert(rt.events.size() == 1 && rt.events[0].kind == BRT_EVENT_FOCUSED && rt.events[0].container == 5 &&
+           rt.events[0].row == 70 && rt.events[0].value == 1);
+    rt.report_focus(&r2);
+    assert(rt.events.size() == 2 && rt.events[1].row == 53 && rt.events[1].value == 2);
+    rt.report_focus(&pending_row); rt.report_focus(&foreign);
+    assert(rt.events.size() == 2);
+    rt.report_focus(&r1);                                                     // back again: reported
+    assert(rt.events.size() == 3 && rt.events[2].row == 70);
+    rt.retire_widgets(*list);                                                 // retiring forgets it
+    assert(list->order.empty() && rt.last_focus == nullptr);
+    rt.events.clear(); rt.retired.clear();
+
+    // Inserting and removing rows by display index (validated against the projection).
+    rt.projected_containers.push_back({10, 5, K::List, BRT_NO_PARENT, {}});
+    BrtRow two[] = {{1, "One"}, {2, "Two"}};
+    rt.native_depth = 1;
+    assert(brt_set_rows(&rt, 5, two, 2) == 1);
+    assert(brt_add_toggle(&rt, 5, 70, "Wifi", "On", "Off", 0) == -1 || rt.profile->toggle_bytes);
+    assert(brt_insert_row(&rt, 5, 4, 3, "Far") == -1);                       // past the end
+    assert(brt_insert_row(&rt, 5, 1, 3, "Middle") == 1);                     // One, Middle, Two, (Wifi)
+    assert(brt_set_label(&rt, 5, 1, "Centre") == 1);
+    assert(brt_set_label(&rt, 5, 3, "x") == -1);                             // the toggle
+    assert(std::string(brt_error()) == "not an action row");
+    assert(brt_remove_row(&rt, 5, 0) == 1);                                  // Middle, Two, (Wifi)
+    assert(brt_set_cursor(&rt, 5, 2) == 1 && brt_set_cursor(&rt, 5, 3) == -1);
+    assert(brt_remove_row(&rt, 5, 3) == -1);
+    rt.pending.clear(); rt.native_depth = 0;
+
     // An uncharacterized firmware refuses questions.
     rt.profile = unknown;
     assert(brt_create_question(&rt, 21, 0, "Q?", "Yes", "No", 0) == -1);

@@ -89,6 +89,14 @@ struct BrtRuntime {
     int activity = 0;
     std::array<void*,30> action_table{};   // >= profile->action_words (28 classic / 29 on 3.1)
     std::array<void*,30> toggle_table{};    // >= profile->toggle_words (28 classic / 29 on 3.1)
+    std::array<void*,100> edit_table{};     // >= profile->edit_words (93 / 96)
+    std::array<void*,32> choice_table{};    // >= profile->choice_words (29 / 30)
+    /* Prompt::onFocus (word 12 of every Prompt vtable) as each copied class has it. */
+    void (*action_focus)(void*) = nullptr;
+    void (*toggle_focus)(void*) = nullptr;
+    void (*edit_focus)(void*) = nullptr;
+    void (*choice_focus)(void*) = nullptr;
+    void *last_focus = nullptr;             // the prompt last reported as focused
     std::array<void*,44> root_table{};
     std::array<void*,5> key_table{};
     std::array<void*,6> focus_table{};
@@ -119,6 +127,7 @@ struct BrtRuntime {
         std::vector<Toggle> toggles;
         std::vector<Text> texts;
         std::vector<Choice> choices;
+        std::vector<void*> order;       // every row's prompt (actions and widgets), as displayed
         unsigned timeout_ms = 0;        // message: dismissed this long after it is shown (0: never)
         int feedback = 0;               // message/question: FeedbackType sound played when shown
         Clock::time_point deadline{};   // message timeout once shown; the epoch means none
@@ -133,13 +142,14 @@ struct BrtRuntime {
     std::vector<std::pair<Shared, Clock::time_point>> retired;
     struct Pending { uint64_t node; bool widget; std::function<void()> op; };
     std::vector<Pending> pending;
-    /* What the queue will produce, so requests can be validated when they are made. Widgets are
-     * appended after a container's action rows, in display order; ids are unique within one. */
-    enum class Kind { Toggle, Text, Choice };
+    /* What the queue will produce, so requests can be validated when they are made: each list
+     * container's rows (action rows and widgets) in display order. Widget ids are unique within
+     * a container. */
+    enum class Kind { Action, Toggle, Text, Choice };
     struct Projected { Kind kind; uint32_t id; size_t count; };
     struct ProjectedContainer { uint64_t serial; uint32_t id; ContainerKind kind; uint32_t parent;
-                                size_t rows; std::vector<Projected> widgets; };
-    std::vector<ProjectedContainer> projected_containers{{1, 0, ContainerKind::List, BRT_NO_PARENT, 0, {}}};
+                                std::vector<Projected> items; };
+    std::vector<ProjectedContainer> projected_containers{{1, 0, ContainerKind::List, BRT_NO_PARENT, {}}};
     uint64_t next_serial = 2;
     ProjectedContainer *find_projected_container(uint32_t id) {
         for (auto &node : projected_containers) if (node.id == id) return &node;
@@ -153,14 +163,14 @@ struct BrtRuntime {
     }
     bool projected(uint32_t container, Kind kind, uint32_t id) { return find_projected(container, kind, id) != nullptr; }
     const Projected *find_projected(uint32_t container, Kind kind, uint32_t id) {
-        for (const auto &w : projected_list(container).widgets) if (w.kind == kind && w.id == id) return &w;
+        for (const auto &w : projected_list(container).items) if (w.kind == kind && w.id == id) return &w;
         return nullptr;
     }
     void project(uint32_t container, Kind kind, uint32_t id, size_t count = 0) {
         auto &node = projected_list(container);
-        for (const auto &w : node.widgets)
-            if (w.id == id) throw std::runtime_error("duplicate widget id");
-        node.widgets.push_back({kind, id, count});
+        for (const auto &w : node.items)
+            if (w.kind != Kind::Action && w.id == id) throw std::runtime_error("duplicate widget id");
+        node.items.push_back({kind, id, count});
     }
     uint64_t project_container(uint32_t id, ContainerKind kind, uint32_t parent) {
         if (id == BRT_NO_PARENT) throw std::runtime_error("invalid container id");
@@ -169,7 +179,7 @@ struct BrtRuntime {
         if (kind != ContainerKind::List && parent == BRT_NO_PARENT)
             throw std::runtime_error("a dialog needs a parent to return to");
         uint64_t serial = next_serial++;
-        projected_containers.push_back({serial, id, kind, parent, 0, {}});
+        projected_containers.push_back({serial, id, kind, parent, {}});
         return serial;
     }
     std::string apply_error;
@@ -618,6 +628,52 @@ struct BrtRuntime {
         for (auto &text : node.texts) retired.emplace_back(std::move(text.ref), now);
         for (auto &choice : node.choices) retired.emplace_back(std::move(choice.ref), now);
         node.actions.clear(); node.toggles.clear(); node.texts.clear(); node.choices.clear();
+        for (void *prompt : node.order) if (prompt == last_focus) last_focus = nullptr;
+        node.order.clear();
+    }
+    /* Prompt::onFocus, for every row the runtime makes (vtable word 12): the firmware calls it on
+     * the row it displays as focused (moves, first-letter navigation, a container becoming
+     * current). The class's own onFocus runs first; the row is then reported as FOCUSED, once per
+     * change of focused row. */
+    static void prompt_focus(void *prompt) {
+        auto self = instance;
+        if (!self) return;
+        void **vptr = *static_cast<void***>(prompt);
+        void (*original)(void*) = vptr == self->action_table.data() + 2 ? self->action_focus
+            : vptr == self->toggle_table.data() + 2 ? self->toggle_focus
+            : vptr == self->edit_table.data() + 2 ? self->edit_focus
+            : vptr == self->choice_table.data() + 2 ? self->choice_focus : nullptr;
+        if (original) original(prompt);
+        self->report_focus(prompt);
+    }
+    void report_focus(void *prompt) noexcept {
+        try {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (closing || prompt == last_focus) return;
+            for (const auto &node : nodes) {
+                auto at = std::find(node->order.begin(), node->order.end(), prompt);
+                if (at == node->order.end()) continue;
+                bool found = false; uint32_t id = 0;
+                for (const auto &a : node->actions) if (a.prompt == prompt) { found = true; id = a.id; }
+                for (const auto &t : node->toggles) if (t.prompt == prompt) { found = true; id = t.id; }
+                for (const auto &t : node->texts) if (t.prompt == prompt) { found = true; id = t.id; }
+                for (const auto &c : node->choices) if (c.prompt == prompt) { found = true; id = c.id; }
+                if (!found) return;
+                last_focus = prompt;
+                report({BRT_EVENT_FOCUSED, node->id, id, static_cast<int32_t>(at - node->order.begin())});
+                return;
+            }
+        } catch (...) {}
+    }
+    /* Copy a widget class's live vtable (WORDS from the start of _ZTV) into TABLE and route its
+     * onFocus through prompt_focus, keeping the class's own as ORIGINAL. */
+    template <size_t N> void copy_table(std::array<void*,N> &table, const char *name, int words, void (*&original)(void*)) {
+        if (!words || static_cast<size_t>(words) > N) throw std::runtime_error("widget vtable unavailable for this firmware profile");
+        if (table[2]) return;
+        auto source = symbol<void**>(libraries[0], name);
+        std::copy(source, source + words, table.begin());
+        original = reinterpret_cast<void(*)(void*)>(table[12]);
+        table[12] = reinterpret_cast<void*>(prompt_focus);
     }
     /* Make NODE BaseApp's current Container. setCurrentContainer(c, display, arg) closes the old
      * one, calls c's onFocus, and draws c only if display is set, so a node switched while the app
@@ -710,6 +766,8 @@ struct BrtRuntime {
         auto table = symbol<void**>(libraries[0], "_ZTV17ToggleValuePrompt");
         std::copy(table, table + profile->toggle_words, toggle_table.begin());
         toggle_table[profile->activate_slot] = reinterpret_cast<void*>(toggle_activate);
+        toggle_focus = reinterpret_cast<void(*)(void*)>(toggle_table[12]);
+        toggle_table[12] = reinterpret_cast<void*>(prompt_focus);
         toggle_content = symbol<void(*)(void*)>(libraries[0], "_ZN17ToggleValuePrompt11initContentEv");
         toggle_audio_timer = symbol<void(*)(void*)>(libraries[0], "_ZN6Prompt26resetAudioRefreshRateTimerEv");
         toggle_refresh = symbol<void(*)(void*)>(libraries[0], "_ZN6Prompt14refreshDisplayEv");
@@ -725,14 +783,28 @@ struct BrtRuntime {
     }
     /* addPrompt; a node that is showing with no rows yet shows its new first row, unless the
      * caller draws the node itself afterwards (a row rebuild), which would say it twice. */
-    void add_prompt(Container &node, const Shared &prompt, bool show_first = true) {
+    /* RECORD adds the prompt to the node's own list (under ui_mutex, with the display order), before
+     * anything can draw it: a row drawn as focused must already be known to report_focus. */
+    void add_prompt(Container &node, const Shared &prompt, const std::function<void()> &record,
+                    bool show_first = true, size_t index = SIZE_MAX) {
         bool first = show_first && row_count(node) == 0;
-        symbol<Shared(*)(void*,Shared)>(libraries[0], "_ZN9Container9addPromptESt10shared_ptrI6PromptE")
-            (node.native.get(), prompt);
+        if (index == SIZE_MAX)
+            symbol<Shared(*)(void*,Shared)>(libraries[0], "_ZN9Container9addPromptESt10shared_ptrI6PromptE")
+                (node.native.get(), prompt);
+        else    /* addPrompt(prompt, index) inserts at index (0 <= index <= size). */
+            symbol<Shared(*)(void*,Shared,int)>(libraries[0], "_ZN9Container9addPromptESt10shared_ptrI6PromptEi")
+                (node.native.get(), prompt, static_cast<int>(index));
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (index >= node.order.size()) node.order.push_back(prompt.get());
+            else node.order.insert(node.order.begin() + static_cast<long>(index), prompt.get());
+            record();
+        }
         if (first && visible(node))
             symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(node.native.get(), true);
     }
-    void append_action(Container &node, uint32_t id, const std::string &text, bool show_first = true) {
+    void append_action(Container &node, uint32_t id, const std::string &text, bool show_first = true,
+                       size_t index = SIZE_MAX) {
         void *p = ::operator new(profile->prompt_bytes);
         try {
             if (profile->hwlabel) {
@@ -747,9 +819,7 @@ struct BrtRuntime {
         catch (...) { ::operator delete(p); throw; }
         *static_cast<void***>(p) = action_table.data() + 2;
         Shared prompt(p, [](void *v){ dispose(v, 2); });
-        add_prompt(node, prompt, show_first);
-        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-        node.actions.push_back({p, id, text, prompt});
+        add_prompt(node, prompt, [&] { node.actions.push_back({p, id, text, prompt}); }, show_first, index);
     }
     /* Container::clear and addPrompt take the Container's own mutex, which key navigation also
      * holds, so a key landing mid-rebuild sees a consistent (possibly shorter) list. */
@@ -775,9 +845,13 @@ struct BrtRuntime {
         void *p; Shared keep;
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-            if (row >= node.actions.size()) throw std::runtime_error("invalid row label");
-            if (node.actions[row].text == text) return;
-            p = node.actions[row].prompt; keep = node.actions[row].ref;
+            if (row >= node.order.size()) throw std::runtime_error("invalid row label");
+            p = nullptr;
+            for (const auto &action : node.actions) if (action.prompt == node.order[row]) {
+                if (action.text == text) return;
+                p = action.prompt; keep = action.ref;
+            }
+            if (!p) throw std::runtime_error("not an action row");
         }
         if (profile->hwlabel) {
             void *lbl = make_hwlabel(text.c_str());
@@ -788,7 +862,7 @@ struct BrtRuntime {
         }
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-            if (row < node.actions.size() && node.actions[row].prompt == p) node.actions[row].text = text;
+            for (auto &action : node.actions) if (action.prompt == p) action.text = text;
         }
         if (visible(node)) refresh(p);
     }
@@ -823,9 +897,7 @@ struct BrtRuntime {
         catch (...) { ::operator delete(p); throw; }
         *static_cast<void***>(p) = toggle_table.data() + 2;
         Shared prompt(p, [](void *v){ dispose(v, 2); });
-        add_prompt(node, prompt);
-        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-        node.toggles.push_back({p, id, prompt});
+        add_prompt(node, prompt, [&] { node.toggles.push_back({p, id, prompt}); });
     }
     /* An application-initiated state change: same content rebuild as toggle_activate, but it is
      * not reported (the application already knows). */
@@ -850,6 +922,7 @@ struct BrtRuntime {
      * makes the firmware reject a commit containing anything but 0-9 with its own message. */
     void add_text_now(Container &node, uint32_t id, const std::string &label_text, const std::string &initial, unsigned flags) {
         if (!profile->edit_bytes) throw std::runtime_error("text field unavailable for this firmware profile");
+        copy_table(edit_table, "_ZTV10EditPrompt", profile->edit_words, edit_focus);
         bool silent = flags & BRT_TEXT_SILENT, numeric = flags & BRT_TEXT_NUMERIC;
         void *p = ::operator new(profile->edit_bytes);
         try {
@@ -865,10 +938,9 @@ struct BrtRuntime {
             }
         }
         catch (...) { ::operator delete(p); throw; }
+        *static_cast<void***>(p) = edit_table.data() + 2;   // the primary vptr; its secondary base's stays
         Shared prompt(p, [](void *v){ dispose(v, 2); });
-        add_prompt(node, prompt);
-        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-        node.texts.push_back({p, id, initial, prompt});
+        add_prompt(node, prompt, [&] { node.texts.push_back({p, id, initial, prompt}); });
     }
     /* EditPrompt::setValue(const string&, bool followCursor) -> EditableContent::setValue: converts
      * to wide text, puts the cursor at 0 and clears the changed flag. It takes no lock, so it is
@@ -900,6 +972,7 @@ struct BrtRuntime {
     void add_choice_now(const std::shared_ptr<Container> &node, uint32_t id, const std::string &label_text,
                         const std::vector<std::string> &options, size_t initial) {
         if (!profile->choice_bytes) throw std::runtime_error("choice row unavailable for this firmware profile");
+        copy_table(choice_table, "_ZTV19MultipleValuePrompt", profile->choice_words, choice_focus);
         std::weak_ptr<Container> owner = node;
         std::function<void(std::any)> changed = [this, owner, id](std::any value) { choice_changed(owner, id, value); };
         void *p = ::operator new(profile->choice_bytes);
@@ -915,6 +988,7 @@ struct BrtRuntime {
             }
         }
         catch (...) { ::operator delete(p); throw; }
+        *static_cast<void***>(p) = choice_table.data() + 2;
         Shared prompt(p, [](void *v){ dispose(v, 2); });
         for (size_t i = 0; i < options.size(); ++i) {
             std::any value(static_cast<int>(i));
@@ -928,9 +1002,7 @@ struct BrtRuntime {
         }
         symbol<void(*)(void*,int)>(libraries[0], "_ZN19MultipleValuePrompt12setSelectionEi")(p, static_cast<int>(initial));
         symbol<void(*)(void*)>(libraries[0], "_ZN19MultipleValuePrompt11initContentEv")(p);
-        add_prompt(*node, prompt);
-        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-        node->choices.push_back({p, id, initial, prompt});
+        add_prompt(*node, prompt, [&] { node->choices.push_back({p, id, initial, prompt}); });
     }
     /* setSelection only stores the index; initContent rebuilds the "label: value" text. */
     void set_choice_now(Container &node, uint32_t id, size_t index) {
@@ -948,10 +1020,71 @@ struct BrtRuntime {
         }
         if (visible(node)) refresh(p);
     }
-    /* Rows in a node's Container: the actions, then appended widgets in the order added. */
+    /* Rows in a node's Container: action rows and widgets, in display order. */
     size_t row_count(const Container &node) {
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-        return node.actions.size() + node.toggles.size() + node.texts.size() + node.choices.size();
+        return node.order.size();
+    }
+    /* The prompt the firmware's cursor is on, or null. */
+    void *focused_prompt(Container &node) {
+        if (!running) return nullptr;
+        int index = symbol<int(*)(const void*)>(libraries[0], "_ZNK9Container15getCurrentIndexEv")(node.native.get());
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        return index >= 0 && static_cast<size_t>(index) < node.order.size() ? node.order[index] : nullptr;
+    }
+    /* addPrompt(prompt, index) and removePrompt leave the cursor's index where it was, so a row
+     * inserted or removed above it would silently change the current row under a display still
+     * showing the old one. Put the cursor back on FOCUS (setIndex does not redraw: the same row
+     * stays shown); if FOCUS was removed, show the row that took its place. */
+    void keep_focus(Container &node, void *focus) {
+        if (!running || !focus) return;
+        auto set_index = symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi");
+        int now = symbol<int(*)(const void*)>(libraries[0], "_ZNK9Container15getCurrentIndexEv")(node.native.get());
+        int position = -1, size;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            auto at = std::find(node.order.begin(), node.order.end(), focus);
+            if (at != node.order.end()) position = static_cast<int>(at - node.order.begin());
+            size = static_cast<int>(node.order.size());
+        }
+        if (position >= 0) {
+            if (position != now) set_index(node.native.get(), position);
+        } else if (size) {
+            int index = std::max(0, std::min(now, size - 1));
+            if (index != now) set_index(node.native.get(), index);
+            if (visible(node))
+                symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(node.native.get(), true);
+        }
+    }
+    void insert_row_now(Container &node, size_t index, uint32_t id, const std::string &text) {
+        void *focus = focused_prompt(node);
+        append_action(node, id, text, true, index);
+        keep_focus(node, focus);
+    }
+    /* Container::removePrompt takes the Container's mutex. The prompt is kept for the grace
+     * period. */
+    void remove_row_now(Container &node, size_t index) {
+        void *p;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (index >= node.order.size()) throw std::runtime_error("invalid row");
+            p = node.order[index];
+        }
+        void *focus = focused_prompt(node);
+        symbol<void(*)(void*,void*)>(libraries[0], "_ZN9Container12removePromptEP6Prompt")(node.native.get(), p);
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            auto now = Clock::now();
+            auto take = [&](auto &rows) {
+                for (auto it = rows.begin(); it != rows.end(); ++it) if (it->prompt == p) {
+                    retired.emplace_back(std::move(it->ref), now); rows.erase(it); return;
+                }
+            };
+            take(node.actions); take(node.toggles); take(node.texts); take(node.choices);
+            node.order.erase(std::remove(node.order.begin(), node.order.end(), p), node.order.end());
+            if (last_focus == p) last_focus = nullptr;
+        }
+        keep_focus(node, focus);
     }
     void set_cursor_now(Container &node, size_t index) {
         if (index >= row_count(node)) throw std::runtime_error("invalid cursor row");
@@ -1306,6 +1439,8 @@ extern "C" BrtRuntime *brt_open(const char *directory, const char *name, int act
         self->action_table[3] = symbol<void*>(self->libraries[0], "_ZN6PromptD1Ev");
         self->action_table[4] = symbol<void*>(self->libraries[0], "_ZN6PromptD0Ev");
         self->action_table[self->profile->activate_slot] = reinterpret_cast<void*>(BrtRuntime::activate);
+        self->action_focus = reinterpret_cast<void(*)(void*)>(self->action_table[12]);
+        self->action_table[12] = reinterpret_cast<void*>(BrtRuntime::prompt_focus);
         self->current_container = symbol<void*(*)(void*)>(self->libraries[0], "_ZN7BaseApp19getCurrentContainerEv");
         self->translation_revision = symbol<const uint32_t*>(self->libraries[0], "_ZN9Container17lazyInvalidateInxE");
         self->combination_ctor = symbol<void(*)(void*,const void*)>(RTLD_DEFAULT,"_ZN19KeyCombinationEventC1ERKN4Keys5EventE");
@@ -1374,7 +1509,8 @@ extern "C" int brt_set_rows(BrtRuntime *self, uint32_t container, const BrtRow *
              * updates. */
             self->pending.erase(std::remove_if(self->pending.begin(), self->pending.end(),
                 [&](const BrtRuntime::Pending &op) { return op.widget && op.node == node.serial; }), self->pending.end());
-            node.rows = count; node.widgets.clear();
+            node.items.clear();
+            for (const auto &row : copy) node.items.push_back({Kind::Action, row.first, 0});
         });
         return self->enqueue_on(serial, [self, copy = std::move(copy)](const std::shared_ptr<Container> &node) {
             self->rebuild_rows(*node, copy);
@@ -1386,7 +1522,8 @@ extern "C" int brt_set_label(BrtRuntime *self, uint32_t container, size_t row, c
         error.clear(); if (!self || !text) throw std::runtime_error("invalid row label");
         self->check();
         uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
-            if (row >= node.rows) throw std::runtime_error("invalid row label");
+            if (row >= node.items.size()) throw std::runtime_error("invalid row label");
+            if (node.items[row].kind != Kind::Action) throw std::runtime_error("not an action row");
         });
         return self->enqueue_on(serial, [self, row, value = std::string(text)](const std::shared_ptr<Container> &node) {
             self->set_label_now(*node, row, value);
@@ -1426,10 +1563,36 @@ extern "C" int brt_set_cursor(BrtRuntime *self, uint32_t container, size_t index
         error.clear(); if (!self) throw std::runtime_error("invalid cursor row");
         self->check();
         uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
-            if (index >= node.rows + node.widgets.size()) throw std::runtime_error("invalid cursor row");
+            if (index >= node.items.size()) throw std::runtime_error("invalid cursor row");
         });
         return self->enqueue_on(serial, [self, index](const std::shared_ptr<Container> &node) {
             self->set_cursor_now(*node, index);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_insert_row(BrtRuntime *self, uint32_t container, size_t index, uint32_t id, const char *label) {
+    try {
+        error.clear(); if (!self || !label) throw std::runtime_error("invalid row");
+        self->check();
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
+            if (index > node.items.size() || node.items.size() >= 512) throw std::runtime_error("invalid row");
+            node.items.insert(node.items.begin() + static_cast<long>(index), {Kind::Action, id, 0});
+        });
+        return self->enqueue_on(serial, [self, index, id, text = std::string(label)](const std::shared_ptr<Container> &node) {
+            self->insert_row_now(*node, index, id, text);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_remove_row(BrtRuntime *self, uint32_t container, size_t index) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid row");
+        self->check();
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
+            if (index >= node.items.size()) throw std::runtime_error("invalid row");
+            node.items.erase(node.items.begin() + static_cast<long>(index));
+        });
+        return self->enqueue_on(serial, [self, index](const std::shared_ptr<Container> &node) {
+            self->remove_row_now(*node, index);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }

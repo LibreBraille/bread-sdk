@@ -101,7 +101,7 @@ int main() {
     assert(brt_add_choice(&runtime, 0, 31, "Speed", speeds, 0, 0) == -1);    // no options
     assert(brt_add_text(&runtime, 0, 22, "Name", "", 4) == -1);              // unknown flag
     assert(brt_add_text(&runtime, 0, 22, "Name", nullptr, 0) == -1);
-    runtime.projected_containers[0].widgets = {{BrtRuntime::Kind::Text, 20, 0}, {BrtRuntime::Kind::Choice, 30, 2}};
+    runtime.projected_containers[0].items = {{BrtRuntime::Kind::Text, 20, 0}, {BrtRuntime::Kind::Choice, 30, 2}};
     assert(brt_add_text(&runtime, 0, 30, "Dup", "", 0) == -1);               // ids are shared by all widgets
     assert(std::string(brt_error()) == "duplicate widget id");
     assert(brt_set_text(&runtime, 0, 30, "x") == -1);                        // a choice, not a text field

@@ -110,6 +110,7 @@ static void take(BreadApp *self,const BrtEvent *e){
  switch(e->kind){
   case BRT_EVENT_ACTIVATED:break;
   case BRT_EVENT_EXIT:out.kind=BREAD_EVENT_BACK;break;
+  case BRT_EVENT_FOCUSED:out.kind=BREAD_EVENT_FOCUSED;break;
   case BRT_EVENT_CLOSED:case BRT_EVENT_ANSWERED:
    out.kind=e->kind==BRT_EVENT_CLOSED?BREAD_EVENT_CLOSED:BREAD_EVENT_ANSWERED;
    if(i>0)unstack(self,(size_t)i);
@@ -240,6 +241,8 @@ int bread_app_event(BreadApp *self,BreadEvent *event){
 int bread_app_rows(BreadApp *self,uint32_t screen,const BrtRow *rows,size_t count){NATIVE(brt_set_rows(self->native,screen,rows,count));}
 int bread_app_label(BreadApp *self,uint32_t screen,size_t row,const char *text){NATIVE(brt_set_label(self->native,screen,row,text));}
 int bread_app_cursor(BreadApp *self,uint32_t screen,size_t row){NATIVE(brt_set_cursor(self->native,screen,row));}
+int bread_app_insert_row(BreadApp *self,uint32_t screen,size_t index,uint32_t id,const char *label){NATIVE(brt_insert_row(self->native,screen,index,id,label));}
+int bread_app_remove_row(BreadApp *self,uint32_t screen,size_t index){NATIVE(brt_remove_row(self->native,screen,index));}
 int bread_app_add_toggle(BreadApp *self,uint32_t screen,uint32_t id,const char *label,const char *on,const char *off,int initial){NATIVE(brt_add_toggle(self->native,screen,id,label,on,off,initial));}
 int bread_app_set_toggle(BreadApp *self,uint32_t screen,uint32_t id,int state){NATIVE(brt_set_toggle(self->native,screen,id,state));}
 int bread_app_toggle_state(BreadApp *self,uint32_t screen,uint32_t id){NATIVE(brt_toggle_state(self->native,screen,id));}

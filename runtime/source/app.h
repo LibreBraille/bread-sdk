@@ -54,8 +54,9 @@ uint32_t bread_app_top(BreadApp *);
  *   BACK       screen: Exit on the root or on a screen pushed with BREAD_SCREEN_MANUAL_BACK
  *   CLOSED     screen, value 0 by the user / 1 a message's timeout: popped
  *   ANSWERED   screen, row, value: a question's answer (1/0), or a choice's row id and index:
- *              popped */
-enum BreadEventKind{BREAD_EVENT_ACTIVATED=1,BREAD_EVENT_BACK,BREAD_EVENT_CLOSED,BREAD_EVENT_ANSWERED};
+ *              popped
+ *   FOCUSED    screen, row, value: the row (id) now focused on the display, and its index */
+enum BreadEventKind{BREAD_EVENT_ACTIVATED=1,BREAD_EVENT_BACK,BREAD_EVENT_CLOSED,BREAD_EVENT_ANSWERED,BREAD_EVENT_FOCUSED};
 typedef struct {enum BreadEventKind kind;uint32_t screen,row;int32_t value;} BreadEvent;
 /* 1 an event, 0 none. */
 int bread_app_event(BreadApp *,BreadEvent *);
@@ -63,6 +64,8 @@ int bread_app_event(BreadApp *,BreadEvent *);
  * matching brt_* calls in native_runtime.h. Live: they apply to a showing screen at once. */
 int bread_app_rows(BreadApp *,uint32_t screen,const BrtRow *rows,size_t count);
 int bread_app_label(BreadApp *,uint32_t screen,size_t row,const char *text);
+int bread_app_insert_row(BreadApp *,uint32_t screen,size_t index,uint32_t id,const char *label);
+int bread_app_remove_row(BreadApp *,uint32_t screen,size_t index);
 int bread_app_cursor(BreadApp *,uint32_t screen,size_t row);
 int bread_app_add_toggle(BreadApp *,uint32_t screen,uint32_t id,const char *label,const char *on,const char *off,int initial);
 int bread_app_set_toggle(BreadApp *,uint32_t screen,uint32_t id,int state);

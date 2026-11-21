@@ -88,18 +88,32 @@ int brt_destroy_container(BrtRuntime *, uint32_t container);
  *   EXIT       container: Exit in a container without a parent (the firmware leaves it unhandled)
  *   ANSWERED   container, row, value: an askChoice dialog's chosen row id and its index, or a
  *              question's answer (1 confirm, 0 cancel or Exit; row 0); it has closed to its parent
+ *   FOCUSED    container, row, value: the row (an action row's or widget's id) now focused on the
+ *              display, and its display index; reported when the focused row changes, whether by
+ *              the user (moving, first-letter navigation) or a container becoming current
+ *              (Prompt::onFocus). Rows the firmware makes itself (a choice row's list, a
+ *              question's rows) are not reported.
  * brt_poll returns only ACTIVATED rows and discards the other kinds; use one or the other. */
-enum BrtEventKind { BRT_EVENT_ACTIVATED = 1, BRT_EVENT_CLOSED, BRT_EVENT_EXIT, BRT_EVENT_ANSWERED };
+enum BrtEventKind { BRT_EVENT_ACTIVATED = 1, BRT_EVENT_CLOSED, BRT_EVENT_EXIT, BRT_EVENT_ANSWERED,
+    BRT_EVENT_FOCUSED };
 enum BrtCloseReason { BRT_CLOSED_BY_USER = 0, BRT_CLOSED_BY_TIMEOUT = 1 };
 typedef struct { enum BrtEventKind kind; uint32_t container; uint32_t row; int32_t value; } BrtEvent;
 int brt_poll_event(BrtRuntime *, int milliseconds, BrtEvent *);
-/* ROWS AND WIDGETS of a list container (the root, or one from brt_create_container). */
+/* ROWS AND WIDGETS of a list container (the root, or one from brt_create_container). Rows are
+ * addressed by display index: action rows and widgets together, in the order shown. */
 /* Replace every row; toggles, text fields and choices are removed too. The cursor keeps its
  * position, clamped. */
 int brt_set_rows(BrtRuntime *, uint32_t container, const BrtRow *, size_t);
+/* Relabel the action row at display index ROW. */
 int brt_set_label(BrtRuntime *, uint32_t container, size_t row, const char *);
-/* Append a native ToggleValuePrompt row after the brt_set_rows actions (a fresh brt_set_rows
- * clears it too); widget ids must be unique within the container. on_label/off_label are the
+/* Insert an action row at display INDEX (0 to the number of rows) or remove the row (an action
+ * row or a widget) at INDEX: Container::addPrompt(prompt, index) / removePrompt. The cursor stays
+ * on the row it was on (the firmware would leave its index unchanged, silently moving it to
+ * another row); removing the focused row shows the row the cursor lands on. */
+int brt_insert_row(BrtRuntime *, uint32_t container, size_t index, uint32_t id, const char *label);
+int brt_remove_row(BrtRuntime *, uint32_t container, size_t index);
+/* Append a native ToggleValuePrompt row after the existing rows (a fresh brt_set_rows clears it
+ * too); widget ids must be unique within the container. on_label/off_label are the
  * value text for the two states; initial != 0 starts in the first (on) state. Activating the
  * row (Enter) flips the state, refreshes the native display, and reports the row id like an
  * action row; read the new state with brt_toggle_state. Returns -1 and sets brt_error on a
