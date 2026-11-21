@@ -55,12 +55,12 @@ int main() {
 
     // Commit: value recorded as UTF-8, row reported, then the stock body runs with the same args.
     unsigned char field[288] = {0}, container = 0, stranger = 0;
-    runtime.texts.push_back({field, 20, "Bob", {}});
+    runtime.root_screen().texts.push_back({field, 20, "Bob", {}});
     std::wstring typed = L"hé €\U0001F600";
     BrtRuntime::root_validate(&container, field, &typed);
     const std::string committed = "h\xc3\xa9 \xe2\x82\xac\xf0\x9f\x98\x80";
-    assert(runtime.texts[0].value == committed);
-    assert(runtime.activated.size() == 1 && runtime.activated[0] == 20);
+    assert(runtime.root_screen().texts[0].value == committed);
+    assert(runtime.events.size() == 1 && runtime.events[0].row == 20 && runtime.events[0].kind == BRT_EVENT_ACTIVATED);
     assert(validated == 1 && seen_container == &container && seen_prompt == field && seen_value == &typed);
     char buffer[64];
     assert(brt_text_value(&runtime, 20, buffer, sizeof buffer) == 11 && committed == buffer);
@@ -71,26 +71,26 @@ int main() {
     // A field we do not own (another Container's validator path): stock body only.
     std::wstring other = L"x";
     BrtRuntime::root_validate(&container, &stranger, &other);
-    assert(validated == 2 && runtime.activated.size() == 1 && runtime.texts[0].value == committed);
+    assert(validated == 2 && runtime.events.size() == 1 && runtime.root_screen().texts[0].value == committed);
     // Closing: nothing recorded or reported.
     runtime.closing = true;
     BrtRuntime::root_validate(&container, field, &other);
-    assert(runtime.activated.size() == 1 && runtime.texts[0].value == committed);
+    assert(runtime.events.size() == 1 && runtime.root_screen().texts[0].value == committed);
     runtime.closing = false;
     // Cancel runs the stock body and is never reported (restoring the value needs the firmware).
     BrtRuntime::root_discard(&container, field);
-    assert(discarded == 1 && runtime.activated.size() == 1);
+    assert(discarded == 1 && runtime.events.size() == 1);
 
     // Choice: the std::any the firmware hands back is the option index given to addValue.
     unsigned char choice[224] = {0};
-    runtime.choices.push_back({choice, 30, 1, {}});
-    runtime.choice_changed(30, std::any(2));
+    runtime.root_screen().choices.push_back({choice, 30, 1, {}});
+    runtime.choice_changed(runtime.screens[0], 30, std::any(2));
     assert(brt_choice_value(&runtime, 30) == 2);
-    assert(runtime.activated.size() == 2 && runtime.activated[1] == 30);
-    runtime.choice_changed(30, std::any(std::string("2")));       // not ours: ignored
-    runtime.choice_changed(30, std::any(-1));
-    runtime.choice_changed(31, std::any(0));                      // unknown row
-    assert(brt_choice_value(&runtime, 30) == 2 && runtime.activated.size() == 2);
+    assert(runtime.events.size() == 2 && runtime.events[1].row == 30 && runtime.events[1].kind == BRT_EVENT_ACTIVATED);
+    runtime.choice_changed(runtime.screens[0], 30, std::any(std::string("2")));       // not ours: ignored
+    runtime.choice_changed(runtime.screens[0], 30, std::any(-1));
+    runtime.choice_changed(runtime.screens[0], 31, std::any(0));                      // unknown row
+    assert(brt_choice_value(&runtime, 30) == 2 && runtime.events.size() == 2);
     assert(brt_choice_value(&runtime, 31) == -1);
 
     // Requests are validated when made.
@@ -101,7 +101,7 @@ int main() {
     assert(brt_add_choice(&runtime, 31, "Speed", speeds, 0, 0) == -1);    // no options
     assert(brt_add_text(&runtime, 22, "Name", "", 4) == -1);              // unknown flag
     assert(brt_add_text(&runtime, 22, "Name", nullptr, 0) == -1);
-    runtime.projected_widgets = {{BrtRuntime::Kind::Text, 20, 0}, {BrtRuntime::Kind::Choice, 30, 2}};
+    runtime.projected_screens[0].widgets = {{BrtRuntime::Kind::Text, 20, 0}, {BrtRuntime::Kind::Choice, 30, 2}};
     assert(brt_add_text(&runtime, 30, "Dup", "", 0) == -1);               // ids are shared by all widgets
     assert(std::string(brt_error()) == "duplicate widget id");
     assert(brt_set_text(&runtime, 30, "x") == -1);                        // a choice, not a text field
@@ -127,7 +127,7 @@ int main() {
     assert(brt_add_choice(&runtime, 41, "Speed", speeds, 2, 0) == -1);
     assert(std::string(brt_error()) == "choice row unavailable for this firmware profile");
 
-    runtime.texts.clear(); runtime.choices.clear();
+    runtime.root_screen().texts.clear(); runtime.root_screen().choices.clear();
     BrtRuntime::instance = nullptr;
     puts("native widget tests passed");
 }

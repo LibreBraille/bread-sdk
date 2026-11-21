@@ -58,24 +58,24 @@ int main() {
     runtime.toggle_refresh = fake_refresh;
 
     std::vector<unsigned char> object(profile->toggle_bytes, 0); // state byte starts off
-    runtime.toggles.push_back({object.data(), 7});
+    runtime.root_screen().toggles.push_back({object.data(), 7});
 
     assert(BrtRuntime::toggle_activate(object.data()));          // off -> on
     assert(object[profile->toggle_value] == 1);
     assert(refreshed == 1 && rebuilt == 1 && timers == 1);
     assert(order == "ctr");                                      // native order: content, timer, display
-    assert(runtime.activated.size() == 1 && runtime.activated[0] == 7);
+    assert(runtime.events.size() == 1 && runtime.events[0].row == 7 && runtime.events[0].kind == BRT_EVENT_ACTIVATED);
     assert(brt_toggle_state(&runtime, 7) == 1);
 
     assert(BrtRuntime::toggle_activate(object.data()));          // on -> off
     assert(object[profile->toggle_value] == 0);
     assert(refreshed == 2);
     assert(brt_toggle_state(&runtime, 7) == 0);
-    assert(runtime.activated.size() == 2 && runtime.activated[1] == 7);
+    assert(runtime.events.size() == 2 && runtime.events[1].row == 7 && runtime.events[1].kind == BRT_EVENT_ACTIVATED);
 
     unsigned char stranger = 0;                                  // a prompt we do not own
     assert(!BrtRuntime::toggle_activate(&stranger));
-    assert(runtime.activated.size() == 2);
+    assert(runtime.events.size() == 2);
     assert(brt_toggle_state(&runtime, 99) == -1);                // unknown id
 
     runtime.closing = true;                                      // closing suppresses activation
@@ -83,11 +83,11 @@ int main() {
     runtime.closing = false;
 
     // Live updates: app-set state applies at once when no native callback is in flight.
-    runtime.projected_widgets = {{BrtRuntime::Kind::Toggle, 7, 0}};
+    runtime.projected_screens[0].widgets = {{BrtRuntime::Kind::Toggle, 7, 0}};
     rebuilt = 0;
     assert(brt_set_toggle(&runtime, 7, 1) == 0);
     assert(object[profile->toggle_value] == 1 && rebuilt == 1);
-    assert(runtime.activated.size() == 2);                       // not reported as an activation
+    assert(runtime.events.size() == 2);                       // not reported as an activation
     assert(brt_set_toggle(&runtime, 7, 1) == 0 && rebuilt == 1); // no-op when unchanged
 
     runtime.native_depth = 1;                                    // a key is being dispatched

@@ -38,6 +38,52 @@ int brt_claim_name(BrtRuntime *, const char *service_name);
  * or failed (brt_error; a failure of a queued update is reported by the poll that applied
  * it). A visible change redraws the focused row; rows it removes are freed after a grace
  * period, since a vendor thread may still be finishing work on one. */
+/* SCREENS. The app's UI is a stack of native screens. Screen 0 is the root list, which always
+ * exists and never closes. The app pushes more with ids of its choosing (unique among open
+ * screens); the top one is shown. Kinds:
+ *   list     rows and widgets, like the root (brt_push_screen)
+ *   message  one row of text; any key but panning dismisses it, or an optional timeout
+ *   menu     rows; choosing one answers the menu and closes it (like the firmware's askChoice)
+ *   question the firmware's QuestionDialog: the question, a confirm row and a cancel row
+ * Exit (Space+E) closes a pushed list or menu, unless a text field on it is being edited (Exit
+ * then cancels the edit). A list pushed with BRT_SCREEN_MANUAL_BACK reports BRT_EVENT_BACK
+ * instead and stays, for an SDK that decides what back means. User-initiated closes happen at
+ * once, on the firmware's key thread, as the firmware closes its own sub-lists; closing the top
+ * screen shows the one below. Pushes and brt_pop_screen are queued live updates like the others.
+ * A pushed screen is shown by the next brt_poll / brt_poll_event / brt_poll_input, so the rows
+ * and widgets added in the same turn are in place when it is first drawn and spoken.
+ *
+ * Widget calls (brt_set_rows ... brt_choice_value) act on the TARGET screen: the root, or the
+ * list screen most recently pushed or selected. Once the target closes they fail until another
+ * screen is selected. Row and widget ids only need to be unique within a screen. */
+enum BrtScreenFlags { BRT_SCREEN_MANUAL_BACK = 1 };
+int brt_push_screen(BrtRuntime *, uint32_t screen, const char *title, unsigned flags);
+/* TIMEOUT_MS 0 = until a key. FEEDBACK is a firmware FeedbackType sound played as it opens, as
+ * the firmware's own messages do: 0 none, 6 error beep, 8 invalid key, 19 completed, 22 default. */
+int brt_push_message(BrtRuntime *, uint32_t screen, const char *text, unsigned timeout_ms, int feedback);
+/* Enter on the confirm row answers 1; Enter on the cancel row or Exit answers 0. The labels are
+ * the app's (the firmware's own "Mess_Confirm"/"Mess_Cancel" keys are not translated for it). */
+int brt_push_question(BrtRuntime *, uint32_t screen, const char *question, const char *confirm,
+                      const char *cancel, int feedback);
+/* ROWS are the options (row id, label); the cursor starts on INITIAL < COUNT. */
+int brt_push_menu(BrtRuntime *, uint32_t screen, const char *title, const BrtRow *rows, size_t count,
+                  size_t initial);
+/* Close a screen from the app (any but the root, not only the top). Not reported. */
+int brt_pop_screen(BrtRuntime *, uint32_t screen);
+/* Make a list screen the target of widget calls. Immediate (0) or -1. */
+int brt_select_screen(BrtRuntime *, uint32_t screen);
+/* EVENTS (brt_poll_event):
+ *   ACTIVATED  screen, row: an action row, a toggle flip, a text-field commit, a choice change
+ *   BACK       screen: Exit on a list pushed with BRT_SCREEN_MANUAL_BACK
+ *   CLOSED     screen, value BRT_CLOSED_BY_USER / BRT_CLOSED_BY_TIMEOUT: the user closed a list,
+ *              menu or message, or a message timed out (closes by brt_pop_screen are not reported)
+ *   ANSWERED   screen, row, value: a menu's chosen row id and its index, or a question's answer
+ *              (1 confirm, 0 cancel or Exit; row 0); the screen has closed
+ * brt_poll returns only ACTIVATED rows and discards the other kinds; use one or the other. */
+enum BrtEventKind { BRT_EVENT_ACTIVATED = 1, BRT_EVENT_BACK, BRT_EVENT_CLOSED, BRT_EVENT_ANSWERED };
+enum BrtCloseReason { BRT_CLOSED_BY_USER = 0, BRT_CLOSED_BY_TIMEOUT = 1 };
+typedef struct { enum BrtEventKind kind; uint32_t screen; uint32_t row; int32_t value; } BrtEvent;
+int brt_poll_event(BrtRuntime *, int milliseconds, BrtEvent *);
 /* Replace every row; toggles, text fields and choices are removed too. The cursor keeps its position, clamped. */
 int brt_set_rows(BrtRuntime *, const BrtRow *, size_t);
 int brt_set_label(BrtRuntime *, size_t, const char *);
