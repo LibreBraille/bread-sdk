@@ -52,6 +52,15 @@ int bread_app_document(BreadApp *,uint32_t screen,const char *text);
  * BRT_WAIT_STEP. Pop it when the work is done; Exit closes it (BREAD_EVENT_CLOSED), which the
  * app may treat as cancelling the work. */
 int bread_app_wait(BreadApp *,uint32_t screen,const char *message,unsigned flags);
+/* The firmware's value dialog (see brt_create_value): one text field, then CONFIRM and CANCEL rows;
+ * answered 1 or 0, then popped. FLAGS as for text fields. An answered value dialog or form stays
+ * readable (bread_app_value_text, or its widgets' values) until the next bread_app_poll. */
+int bread_app_value(BreadApp *,uint32_t screen,const char *label,const char *initial,const char *confirm,
+ const char *cancel,unsigned flags);
+int bread_app_value_text(BreadApp *,uint32_t screen,char *buffer,size_t size);
+/* The firmware's form (see brt_create_form): add widgets to SCREEN (bread_app_add_text and the
+ * others), then it shows CONFIRM and CANCEL rows; answered 1 or 0, then popped. */
+int bread_app_form(BreadApp *,uint32_t screen,const char *title,const char *confirm,const char *cancel);
 int bread_app_set_wait(BreadApp *,uint32_t screen,const char *message);
 int bread_app_progress(BreadApp *,uint32_t screen,unsigned done,unsigned total);
 int bread_app_step(BreadApp *,uint32_t screen,const char *text);

@@ -11,6 +11,7 @@
 #include <cxxabi.h>
 #include <cstring>
 #include <dlfcn.h>
+#include <link.h>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -95,6 +96,11 @@ struct BrtRuntime {
     void (*action_focus)(void*) = nullptr;
     void (*toggle_focus)(void*) = nullptr;
     void (*edit_focus)(void*) = nullptr;
+    /* Text fields come from EditPromptBuilder, whose class depends on the device (EditPrompt,
+     * ForcedBrailleEditPrompt, ArrowInputEditPrompt, MultitapEditPrompt): a copy of each class's
+     * vtable, made when first seen, with its onFocus routed through prompt_focus. */
+    struct TextClass { void **original; std::vector<void*> table; size_t offset; void (*focus)(void*); };
+    std::vector<std::unique_ptr<TextClass>> text_classes;
     void (*choice_focus)(void*) = nullptr;
     std::array<void*,30> status_table{};    // >= profile->status_words (26 / 27)
     std::array<void*,30> diff_table{};      // >= profile->diff_words (3.1: 27)
@@ -104,6 +110,8 @@ struct BrtRuntime {
     bool (*original_document_key)(void*,const void*) = nullptr;
     void (*original_document_focus)(void*) = nullptr;
     std::array<void*,46> wait_table{};      // >= profile->wait_words (44)
+    std::array<void*,46> form_table{};      // FormDialog's (44 words) with root_table's hooks
+    void (*original_form_validate)(void*,void*,const std::wstring*) = nullptr;
     bool (*original_wait_key)(void*,const void*) = nullptr;
     void *last_focus = nullptr;             // the prompt last reported as focused
     std::array<void*,44> root_table{};
@@ -126,12 +134,14 @@ struct BrtRuntime {
      *   Question  the firmware's QuestionDialog (the question, a confirm row and a cancel row)
  *   Document  the firmware's DocumentReaderContainer: long read-only text to read through
      *   Wait      the firmware's PleaseWaitContainer: a message and progress while the app works
+     *   Value     the firmware's EnterValueContainer: one text field, a confirm row and a cancel row
+     *   Form      the firmware's FormDialog: the app's rows and widgets, then confirm and cancel rows
      * Closing returns to the parent, as Container::close() does: the firmware itself does that on
      * Exit for a Container with a parent; the runtime does it when a dialog is answered or
      * dismissed. Closing does not destroy; the app does (brt_destroy_container). Every kind but
      * questions is a plain Container sharing root_table, so keys, focus and text-field commits
      * reach the same hooks. serial names one instance (applications may reuse ids). */
-    enum class ContainerKind { List, Message, AskChoice, Question, Document, Wait };
+    enum class ContainerKind { List, Message, AskChoice, Question, Document, Wait, Value, Form };
     struct Container {
         uint64_t serial = 0; uint32_t id = 0; ContainerKind kind = ContainerKind::List;
         std::shared_ptr<Container> parent;
@@ -145,6 +155,8 @@ struct BrtRuntime {
         unsigned timeout_ms = 0;        // message: dismissed this long after it is shown (0: never)
         int feedback = 0;               // message/question: FeedbackType sound played when shown
         Clock::time_point deadline{};   // message timeout once shown; the epoch means none
+        std::string answer;             // value dialog: the text last confirmed
+        uint64_t closed_key = UINT64_MAX;   // the key during which the runtime closed it (key_serial)
     };
     std::vector<std::shared_ptr<Container>> nodes{std::make_shared<Container>()};
     BrtRuntime() { nodes.front()->serial = 1; }
@@ -172,7 +184,8 @@ struct BrtRuntime {
     ProjectedContainer &projected_list(uint32_t id) {
         auto node = find_projected_container(id);
         if (!node) throw std::runtime_error("unknown container id");
-        if (node->kind != ContainerKind::List) throw std::runtime_error("only list containers hold rows and widgets");
+        if (node->kind != ContainerKind::List && node->kind != ContainerKind::Form)
+            throw std::runtime_error("only list containers and forms hold rows and widgets");
         return *node;
     }
     bool projected(uint32_t container, Kind kind, uint32_t id) { return find_projected(container, kind, id) != nullptr; }
@@ -215,6 +228,7 @@ struct BrtRuntime {
     bool running = false, async = false, closing = false, focused = false, root_current = false;
     unsigned native_depth = 0, focus_transition = 0;
     uint64_t focus_epoch = 0;
+    uint64_t key_serial = 0;    // counts the keys the runtime's container hooks handle
     uint64_t focus_serial = 0;
     int display_fd = -1;
     uint64_t generation = 0;
@@ -362,6 +376,7 @@ struct BrtRuntime {
             if (self->closing) return false;
             ++self->native_depth; ++self->generation;
             use_surface = self->surface && container == self->root.get();
+            ++self->key_serial;
             node = self->node_of_native(container);
         }
         bool handled = false;
@@ -450,7 +465,7 @@ struct BrtRuntime {
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             if (closing) return false;
-            ++native_depth; ++generation;
+            ++native_depth; ++generation; ++key_serial;
             node = node_of_native(container);
         }
         bool handled = false;
@@ -464,8 +479,13 @@ struct BrtRuntime {
     void after_native_key(const std::shared_ptr<Container> &node, void *container, bool handled, const void *event) noexcept {
         try {
             void *now = current_container ? current_container(app) : nullptr;
+            {   /* closed by the runtime during this key (an answer): already reported */
+                std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+                if (node->closed_key == key_serial) return;
+            }
             if (handled && node->parent && now == node->parent->native.get() && now != container) {
-                report({BRT_EVENT_CLOSED, node->id, 0, BRT_CLOSED_BY_USER});
+                if (node->kind == ContainerKind::Form) form_cancelled(node);
+                else report({BRT_EVENT_CLOSED, node->id, 0, BRT_CLOSED_BY_USER});
             } else if (!handled && !node->parent && is_exit(event)) {
                 report({BRT_EVENT_EXIT, node->id, 0, 0});
             }
@@ -670,7 +690,16 @@ struct BrtRuntime {
      * signature, so it arrives as a pointer to the caller's copy, which the caller destroys. */
     static void root_validate(void *container, void *prompt, const std::wstring *value) noexcept {
         auto self = instance;
-        if (!self) return;
+        if (self) self->validate(container, prompt, value, self->original_validate);
+    }
+    /* FormDialog::onValidate: Container's, then on to the next field (or confirming the form). */
+    static void form_validate(void *container, void *prompt, const std::wstring *value) noexcept {
+        auto self = instance;
+        if (self) self->validate(container, prompt, value, self->original_form_validate);
+    }
+    void validate(void *container, void *prompt, const std::wstring *value,
+                  void (*original)(void*,void*,const std::wstring*)) noexcept {
+        auto self = this;
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             bool done = self->closing;
@@ -683,7 +712,7 @@ struct BrtRuntime {
                 }
             }
         }
-        try { self->original_validate(container, prompt, value); } catch (...) {}
+        try { original(container, prompt, value); } catch (...) {}
     }
     /* Exit while editing cancels: after the stock body leaves edit mode, put back the last
      * committed value, so the display and brt_text_value agree. Not reported. */
@@ -743,6 +772,7 @@ struct BrtRuntime {
             : vptr == self->choice_table.data() + 2 ? self->choice_focus
             : vptr == self->status_table.data() + 2 ? self->status_focus
             : vptr == self->diff_table.data() + 2 ? self->diff_focus : nullptr;
+        for (const auto &c : self->text_classes) if (vptr == c->table.data() + c->offset) original = c->focus;
         if (original) original(prompt);
         self->report_focus(prompt);
     }
@@ -835,6 +865,7 @@ struct BrtRuntime {
             node->deadline = Clock::time_point{};
             parent = node->parent;
             showing = current == node->native.get();
+            node->closed_key = key_serial;
             report(event);
         }
         if (parent && showing) set_current(*parent);
@@ -929,7 +960,10 @@ struct BrtRuntime {
     void add_prompt(Container &node, const Shared &prompt, const std::function<void()> &record,
                     bool show_first = true, size_t index = SIZE_MAX) {
         bool first = show_first && row_count(node) == 0;
-        if (index == SIZE_MAX)
+        if (node.kind == ContainerKind::Form)    /* before its confirm and cancel rows */
+            symbol<Shared(*)(void*,Shared)>(libraries[0], "_ZN10FormDialog9addPromptESt10shared_ptrI6PromptE")
+                (node.native.get(), prompt);
+        else if (index == SIZE_MAX)
             symbol<Shared(*)(void*,Shared)>(libraries[0], "_ZN9Container9addPromptESt10shared_ptrI6PromptE")
                 (node.native.get(), prompt);
         else    /* addPrompt(prompt, index) inserts at index (0 <= index <= size). */
@@ -1061,26 +1095,57 @@ struct BrtRuntime {
      * because the plain constructor makes the parent Container (a node, sharing root_table) the
      * validator. silent suppresses speech echo of the field (not the braille display); numbersOnly
      * makes the firmware reject a commit containing anything but 0-9 with its own message. */
+    /* The vtable copy for OBJECT's class (see TextClass), its slot for the object's vptr. The class
+     * is found from the vptr: the _ZTV symbol it points into, and that symbol's size. */
+    void **text_table(void *object) {
+        void **vptr = *static_cast<void***>(object);
+        for (const auto &c : text_classes) if (c->original == vptr) return c->table.data() + c->offset;
+        Dl_info info{}; void *entry = nullptr;
+        bool found = dladdr1(vptr, &info, &entry, RTLD_DL_SYMENT);
+        auto sym = static_cast<const ElfW(Sym)*>(entry);
+        if (!found || !sym || !info.dli_sname ||
+            std::strncmp(info.dli_sname, "_ZTV", 4) || sym->st_size % sizeof(void*))
+            throw std::runtime_error("text field vtable unavailable for this firmware profile");
+        auto start = static_cast<void**>(info.dli_saddr);
+        auto c = std::make_unique<TextClass>();
+        c->original = vptr; c->offset = static_cast<size_t>(vptr - start);
+        c->table.assign(start, start + sym->st_size / sizeof(void*));
+        if (c->offset + 10 >= c->table.size()) throw std::runtime_error("text field vtable unavailable for this firmware profile");
+        c->focus = reinterpret_cast<void(*)(void*)>(c->table[c->offset + 10]);   // Prompt::onFocus, word 12
+        c->table[c->offset + 10] = reinterpret_cast<void*>(prompt_focus);
+        text_classes.push_back(std::move(c));
+        return text_classes.back()->table.data() + text_classes.back()->offset;
+    }
+    /* std::optional<ForcedBrailleInfo> for FLAGS: { BrailleGrade, bool, engaged }; the grade is
+     * forced while the field is edited (0 computer braille, 1 uncontracted, 2 contracted). */
+    static void forced_braille(unsigned flags, unsigned char (&out)[12]) {
+        std::memset(out, 0, sizeof out);
+        int grade = (flags & BRT_TEXT_COMPUTER_BRAILLE) ? 0 : (flags & BRT_TEXT_UNCONTRACTED) ? 1
+                  : (flags & BRT_TEXT_CONTRACTED) ? 2 : -1;
+        if (grade < 0) return;
+        std::memcpy(out, &grade, sizeof grade); out[8] = 1;
+    }
+    /* EditPromptBuilder::createEditPrompt(container, label, value, forced braille, numeric, ?, silent,
+     * ?, int, string, ?, select on edit: EditPrompt byte +170), as EnterValueContainer builds its field: the device's
+     * own text input (the plain EditPrompt with a braille or QWERTY keyboard, arrow-key wheels or
+     * multitap without one), forcing a braille grade while editing if asked. Its plain EditPrompt
+     * is the one the runtime built before: EditPrompt(label, value, 0, length, container, silent,
+     * numeric, false). */
     void add_text_now(Container &node, uint32_t id, const std::string &label_text, const std::string &initial, unsigned flags) {
         if (!profile->edit_bytes) throw std::runtime_error("text field unavailable for this firmware profile");
-        copy_table(edit_table, "_ZTV10EditPrompt", profile->edit_words, edit_focus);
         bool silent = flags & BRT_TEXT_SILENT, numeric = flags & BRT_TEXT_NUMERIC;
-        void *p = ::operator new(profile->edit_bytes);
-        try {
-            if (profile->hwlabel) {
-                void *lbl = make_hwlabel(label_text.c_str());
-                symbol<void*(*)(void*,const void*,std::string,void*,bool,bool,bool)>(libraries[0],
-                    "_ZN10EditPromptC1E7HWLabelNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEP9Containerbbb")
-                    (p, lbl, initial, node.native.get(), silent, numeric, false);
-            } else {
-                symbol<void*(*)(void*,Shared,std::string,void*,bool,bool,bool)>(libraries[0],
-                    "_ZN10EditPromptC1ESt10shared_ptrI5LabelENSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEP9Containerbbb")
-                    (p, label(label_text.c_str()), initial, node.native.get(), silent, numeric, false);
-            }
-        }
-        catch (...) { ::operator delete(p); throw; }
-        *static_cast<void***>(p) = edit_table.data() + 2;   // the primary vptr; its secondary base's stays
-        Shared prompt(p, [](void *v){ dispose(v, 2); });
+        alignas(4) unsigned char forced[12];
+        forced_braille(flags, forced);
+        Shared prompt = profile->hwlabel
+            ? symbol<Shared(*)(void*,const void*,const std::string&,const void*,bool,bool,bool,bool,int,const std::string&,bool,bool)>(libraries[0],
+                "_ZN17EditPromptBuilder16createEditPromptEP9Container7HWLabelRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt8optionalI17ForcedBrailleInfoEbbbbiSA_bb")
+                (node.native.get(), make_hwlabel(label_text.c_str()), initial, forced, numeric, false, silent, false, 0, std::string(), false, true)
+            : symbol<Shared(*)(void*,Shared,const std::string&,const void*,bool,bool,bool,bool,int,const std::string&,bool,bool)>(libraries[0],
+                "_ZN17EditPromptBuilder16createEditPromptEP9ContainerSt10shared_ptrI5LabelERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt8optionalI17ForcedBrailleInfoEbbbbiSA_bb")
+                (node.native.get(), label(label_text.c_str()), initial, forced, numeric, false, silent, false, 0, std::string(), false, true);
+        if (!prompt) throw std::runtime_error("text field could not be built");
+        void *p = prompt.get();
+        *static_cast<void***>(p) = text_table(p);   // the primary vptr; its secondary base's stays
         add_prompt(node, prompt, [&] { node.texts.push_back({p, id, initial, prompt}); });
     }
     /* EditPrompt::setValue(const string&, bool followCursor) -> EditableContent::setValue: converts
@@ -1403,6 +1468,104 @@ struct BrtRuntime {
         for (const auto &row : rows) append_action(*node, row.first, row.second);
         symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi")(node->native.get(), static_cast<int>(initial));
         add_node(node);
+    }
+    /* EnterValueContainer(parent, app, label, initial, confirm, cancel, forced braille, the
+     * EditPromptBuilder's options...): a Container whose rows are the field (built by
+     * EditPromptBuilder, so the device's own text input), a confirm row and a cancel row. Confirming
+     * (the confirm row, or committing the field) calls its confirm std::function with the value;
+     * cancelling (the cancel row, Exit, Exit while editing) calls its cancel one. Neither closes
+     * the dialog by itself (Exit while editing only leaves edit mode): both functions answer and
+     * return to the parent, as for questions. It opens with the field in edit mode, its value
+     * selected. Its vtable is kept. */
+    void create_value_now(uint64_t serial, uint32_t id, uint32_t parent, const std::string &label_text,
+                          const std::string &initial, const std::string &confirm, const std::string &cancel, unsigned flags) {
+        if (!profile->value_bytes) throw std::runtime_error("value dialog unavailable for this firmware profile");
+        auto node = new_node(serial, id, ContainerKind::Value, parent);
+        bool numeric = flags & BRT_TEXT_NUMERIC, silent = flags & BRT_TEXT_SILENT;
+        alignas(4) unsigned char forced[12];
+        forced_braille(flags, forced);
+        void *p = ::operator new(profile->value_bytes);
+        try {
+            if (profile->hwlabel)
+                symbol<void*(*)(void*,void*,void*,const void*,const std::string&,const void*,const void*,const void*,
+                                bool,bool,bool,bool,int,std::string,bool,bool)>(libraries[0],
+                    "_ZN19EnterValueContainerC1EP9ContainerP7BaseApp7HWLabelRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES4_S4_St8optionalI17ForcedBrailleInfoEbbbbiSA_bb")
+                    (p, parent_native(*node), app, make_hwlabel(label_text.c_str()), initial, make_hwlabel(confirm.c_str()),
+                     make_hwlabel(cancel.c_str()), forced, numeric, false, silent, false, 0, std::string(), false, false);
+            else
+                symbol<void*(*)(void*,void*,void*,Shared,const std::string&,Shared,Shared,const void*,
+                                bool,bool,bool,bool,int,std::string,bool,bool)>(libraries[0],
+                    "_ZN19EnterValueContainerC1EP9ContainerP7BaseAppSt10shared_ptrI5LabelERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES6_S6_St8optionalI17ForcedBrailleInfoEbbbbiSC_bb")
+                    (p, parent_native(*node), app, label(label_text.c_str()), initial, label(confirm.c_str()),
+                     label(cancel.c_str()), forced, numeric, false, silent, false, 0, std::string(), false, false);
+        }
+        catch (...) { ::operator delete(p); throw; }
+        node->native = Shared(p, [](void *v){ dispose(v, 4); });
+        std::weak_ptr<Container> owner = node;
+        auto base = static_cast<char*>(p);
+        *reinterpret_cast<std::function<void(const std::string&)>*>(base + profile->value_confirm) =
+            [this, owner](const std::string &value) {
+                auto node = owner.lock();
+                if (!node) return;
+                { std::lock_guard<std::recursive_mutex> lock(ui_mutex); node->answer = value; }
+                answer(owner, 1);
+            };
+        *reinterpret_cast<std::function<void()>*>(base + profile->value_cancel) = [this, owner] {
+            /* The field keeps what was typed: put back the last confirmed value, as text fields do. */
+            if (auto node = owner.lock()) {
+                std::string value;
+                { std::lock_guard<std::recursive_mutex> lock(ui_mutex); value = node->answer; }
+                try {
+                    symbol<void(*)(const void*,const std::string&,bool)>(libraries[0],
+                        "_ZNK19EnterValueContainer8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb")
+                        (node->native.get(), value, true);
+                } catch (...) {}
+            }
+            answer(owner, 0);
+        };
+        node->answer = initial;
+        add_node(node);
+    }
+    /* FormDialog(title, parent, app, confirm, cancel): a Container for the app's rows and widgets,
+     * which FormDialog::addPrompt puts before its confirm and cancel rows. Confirming calls its
+     * confirm std::function (no setter; it answers and returns to the parent here, as for
+     * questions); cancelling (the cancel row, Exit) closes it to the parent. Its vtable is copied
+     * with root_table's hooks, text commits chaining to FormDialog::onValidate. */
+    void create_form_now(uint64_t serial, uint32_t id, uint32_t parent, const std::string &title,
+                         const std::string &confirm, const std::string &cancel) {
+        if (!profile->form_bytes) throw std::runtime_error("form unavailable for this firmware profile");
+        auto node = new_node(serial, id, ContainerKind::Form, parent);
+        if (!form_table[2]) {
+            auto source = symbol<void**>(libraries[0], "_ZTV10FormDialog");
+            std::copy(source, source + 44, form_table.begin());
+            original_form_validate = reinterpret_cast<void(*)(void*,void*,const std::wstring*)>(form_table[2]);
+            form_table[2] = reinterpret_cast<void*>(form_validate);
+            form_table[3] = root_table[3];      // root_discard (FormDialog keeps Container's)
+            form_table[30] = root_table[30];    // root_focus
+            form_table[33] = root_table[33];    // root_key
+        }
+        void *p = ::operator new(profile->form_bytes);
+        try {
+            if (profile->hwlabel)
+                symbol<void*(*)(void*,const void*,void*,void*,const void*,const void*)>(libraries[0],
+                    "_ZN10FormDialogC1ERK7HWLabelP9ContainerP7BaseAppS2_S2_")
+                    (p, make_hwlabel(title.c_str()), parent_native(*node), app, make_hwlabel(confirm.c_str()), make_hwlabel(cancel.c_str()));
+            else
+                symbol<void*(*)(void*,const std::string&,void*,void*,Shared,Shared)>(libraries[0],
+                    "_ZN10FormDialogC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEP9ContainerP7BaseAppSt10shared_ptrI5LabelESE_")
+                    (p, title, parent_native(*node), app, label(confirm.c_str()), label(cancel.c_str()));
+        }
+        catch (...) { ::operator delete(p); throw; }
+        *static_cast<void***>(p) = form_table.data() + 2;
+        node->native = Shared(p, [](void *v){ dispose(v, 4); });
+        std::weak_ptr<Container> owner = node;
+        *reinterpret_cast<std::function<void()>*>(static_cast<char*>(p) + profile->form_confirm) =
+            [this, owner] { answer(owner, 1); };
+        add_node(node);
+    }
+    /* A form cancelled by the user (key thread): answered 0. */
+    void form_cancelled(const std::shared_ptr<Container> &node) {
+        report({BRT_EVENT_ANSWERED, node->id, 0, 0});
     }
     /* DocumentReaderContainer(name, parent): the name is only a (silent) label; the BaseApp comes
      * from the parent. The whole text is loaded into its DocumentReaderPrompt, a read-only
@@ -1848,7 +2011,8 @@ using Kind = BrtRuntime::Kind;
 static std::shared_ptr<Container> applied_list(BrtRuntime *self, uint32_t id) {
     std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
     for (const auto &node : self->nodes) if (node->id == id) {
-        if (node->kind != ContainerKind::List) throw std::runtime_error("only list containers hold rows and widgets");
+        if (node->kind != ContainerKind::List && node->kind != ContainerKind::Form)
+            throw std::runtime_error("only list containers and forms hold rows and widgets");
         return node;
     }
     throw std::runtime_error("unknown container id");
@@ -1875,6 +2039,7 @@ extern "C" int brt_set_rows(BrtRuntime *self, uint32_t container, const BrtRow *
         auto copy = copy_rows(rows, count);
         self->check();
         uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
+            if (node.kind == ContainerKind::Form) throw std::runtime_error("a form holds widgets only, added in order");
             /* A new row set clears the container's widgets too, so it supersedes its queued widget
              * updates. */
             self->pending.erase(std::remove_if(self->pending.begin(), self->pending.end(),
@@ -1945,6 +2110,7 @@ extern "C" int brt_insert_row(BrtRuntime *self, uint32_t container, size_t index
         error.clear(); if (!self || !label) throw std::runtime_error("invalid row");
         self->check();
         uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
+            if (node.kind == ContainerKind::Form) throw std::runtime_error("a form holds widgets only, added in order");
             if (index > node.items.size() || node.items.size() >= 512) throw std::runtime_error("invalid row");
             node.items.insert(node.items.begin() + static_cast<long>(index), {Kind::Action, id, 0});
         });
@@ -1958,6 +2124,7 @@ extern "C" int brt_remove_row(BrtRuntime *self, uint32_t container, size_t index
         error.clear(); if (!self) throw std::runtime_error("invalid row");
         self->check();
         uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
+            if (node.kind == ContainerKind::Form) throw std::runtime_error("a form holds widgets only, added in order");
             if (index >= node.items.size()) throw std::runtime_error("invalid row");
             node.items.erase(node.items.begin() + static_cast<long>(index));
         });
@@ -1977,11 +2144,16 @@ extern "C" int brt_toggle_state(BrtRuntime *self, uint32_t container, uint32_t i
         throw std::runtime_error("unknown toggle id");
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
+/* Known text flags, with at most one forced braille grade. */
+static bool text_flags_valid(unsigned flags) {
+    unsigned grades = flags & (BRT_TEXT_COMPUTER_BRAILLE | BRT_TEXT_UNCONTRACTED | BRT_TEXT_CONTRACTED);
+    return !(flags & ~(BRT_TEXT_SILENT | BRT_TEXT_NUMERIC | grades)) && !(grades & (grades - 1));
+}
 extern "C" int brt_add_text(BrtRuntime *self, uint32_t container, uint32_t id, const char *label, const char *initial,
                             unsigned flags) {
     try {
         error.clear();
-        if (!self || !label || !initial || (flags & ~(BRT_TEXT_SILENT | BRT_TEXT_NUMERIC)))
+        if (!self || !label || !initial || !text_flags_valid(flags))
             throw std::runtime_error("invalid text field");
         self->check();
         if (!self->profile->edit_bytes) throw std::runtime_error("text field unavailable for this firmware profile");
@@ -2281,6 +2453,51 @@ extern "C" int brt_toast(BrtRuntime *self, const char *text, int feedback, unsig
         self->check();
         self->toast_now(text, feedback, (flags & BRT_TOAST_FLUSH) ? 1 : 0, (flags & BRT_TOAST_LOG) ? 1 : 0);
         return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_create_value(BrtRuntime *self, uint32_t id, uint32_t parent, const char *label, const char *initial,
+                                const char *confirm, const char *cancel, unsigned flags) {
+    try {
+        error.clear();
+        if (!self || !label || !initial || !confirm || !cancel || !*confirm || !*cancel ||
+            !text_flags_valid(flags)) throw std::runtime_error("invalid value dialog");
+        self->check();
+        if (!self->profile->value_bytes) throw std::runtime_error("value dialog unavailable for this firmware profile");
+        return create_container(self, id, ContainerKind::Value, parent,
+                                [self, id, parent, l = std::string(label), v = std::string(initial), y = std::string(confirm),
+                                 n = std::string(cancel), flags](uint64_t serial) {
+            self->create_value_now(serial, id, parent, l, v, y, n, flags);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_create_form(BrtRuntime *self, uint32_t id, uint32_t parent, const char *title,
+                               const char *confirm, const char *cancel) {
+    try {
+        error.clear();
+        if (!self || !title || !confirm || !cancel || !*confirm || !*cancel) throw std::runtime_error("invalid form");
+        self->check();
+        if (!self->profile->form_bytes) throw std::runtime_error("form unavailable for this firmware profile");
+        return create_container(self, id, ContainerKind::Form, parent,
+                                [self, id, parent, t = std::string(title), y = std::string(confirm), n = std::string(cancel)](uint64_t serial) {
+            self->create_form_now(serial, id, parent, t, y, n);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_value_text(BrtRuntime *self, uint32_t id, char *buffer, size_t size) {
+    try {
+        error.clear(); if (!self || (!buffer && size)) throw std::runtime_error("invalid value query");
+        self->check();
+        std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+        for (const auto &node : self->nodes) if (node->id == id) {
+            if (node->kind != ContainerKind::Value) throw std::runtime_error("not a value dialog");
+            if (node->answer.size() > INT32_MAX) throw std::runtime_error("value too long");
+            if (size) {
+                size_t n = std::min(node->answer.size(), size - 1);
+                std::memcpy(buffer, node->answer.data(), n); buffer[n] = 0;
+            }
+            return static_cast<int>(node->answer.size());
+        }
+        throw std::runtime_error("unknown container id");
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_show_container(BrtRuntime *self, uint32_t id) {

@@ -14,6 +14,8 @@ struct BreadApp {
  /* Screens: stack[0] is the root (container 0). Events: a ring filled by bread_app_poll. */
  int widgets;struct {uint32_t id;unsigned flags;} stack[32];size_t depth;
  BreadEvent events[64];size_t event_read,event_count;int event_overflow;
+ /* Value dialogs and forms answered by the last poll: kept until the next, to be read. */
+ uint32_t answered[32];size_t answered_count;
 };
 static char last_error[512];
 /* Only one native runtime can exist. A failed open still retains its allocation
@@ -101,8 +103,16 @@ static int stacked(BreadApp *self,uint32_t screen){
 }
 /* Destroy screens from the top down to index I (the firmware or bread_app_pop has already shown
  * the one below). */
+enum{KEEP_ANSWERED=1u<<31}; /* internal screen flag: destroyed at the next poll, not when popped */
 static void unstack(BreadApp *self,size_t i){
- while(self->depth>i){self->depth--;(void)brt_destroy_container(self->native,self->stack[self->depth].id);}
+ while(self->depth>i){
+  self->depth--;
+  if((self->stack[self->depth].flags&KEEP_ANSWERED)&&self->answered_count<32)self->answered[self->answered_count++]=self->stack[self->depth].id;
+  else (void)brt_destroy_container(self->native,self->stack[self->depth].id);
+ }
+}
+static void forget_answered(BreadApp *self){
+ while(self->answered_count)(void)brt_destroy_container(self->native,self->answered[--self->answered_count]);
 }
 static void take(BreadApp *self,const BrtEvent *e){
  int i=stacked(self,e->container);if(i<0)return; /* popped by the app meanwhile */
@@ -142,6 +152,7 @@ static int decode_text(BreadApp *self,BrtInput *input,const BrtState *state){
 }
 int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
  if(!self||!input)return -1;
+ forget_answered(self);
  /* Always dispatch native callbacks, including while local text or a saved key
   * waits for a modal to finish. Leave new SDK inputs queued until then. */
  int ready=0;
@@ -232,6 +243,15 @@ int bread_app_wait(BreadApp *self,uint32_t screen,const char *message,unsigned f
  if(!room(self))return -1;
  return over(self,screen,0,brt_create_wait(self->native,screen,top(self),message,flags));
 }
+int bread_app_value(BreadApp *self,uint32_t screen,const char *label,const char *initial,const char *confirm,
+ const char *cancel,unsigned flags){
+ if(!room(self))return -1;
+ return over(self,screen,KEEP_ANSWERED,brt_create_value(self->native,screen,top(self),label,initial,confirm,cancel,flags));
+}
+int bread_app_form(BreadApp *self,uint32_t screen,const char *title,const char *confirm,const char *cancel){
+ if(!room(self))return -1;
+ return over(self,screen,KEEP_ANSWERED,brt_create_form(self->native,screen,top(self),title,confirm,cancel));
+}
 int bread_app_pop(BreadApp *self,uint32_t screen){
  if(!self)return -1;
  int i=stacked(self,screen);
@@ -268,6 +288,7 @@ int bread_app_progress(BreadApp *self,uint32_t screen,unsigned done,unsigned tot
 int bread_app_step(BreadApp *self,uint32_t screen,const char *text){NATIVE(brt_set_step(self->native,screen,text));}
 int bread_app_toast(BreadApp *self,const char *text,int feedback,unsigned flags){NATIVE(brt_toast(self->native,text,feedback,flags));}
 int bread_app_translate(BreadApp *self,const char *id,int speech,char *buffer,size_t size){NATIVE(brt_translate(self->native,id,speech,buffer,size));}
+int bread_app_value_text(BreadApp *self,uint32_t screen,char *buffer,size_t size){NATIVE(brt_value_text(self->native,screen,buffer,size));}
 #undef NATIVE
 int bread_app_close(BreadApp *self){
  if(!self)return 0;

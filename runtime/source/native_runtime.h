@@ -49,6 +49,8 @@ int brt_claim_name(BrtRuntime *, const char *service_name);
  *   brt_create_ask_choice    askChoice's dialog: rows that each answer and close it
  *   brt_create_document      DocumentReaderContainer: long read-only text to read through
  *   brt_create_wait          PleaseWaitContainer: a message, and progress, while the app works
+ *   brt_create_value         EnterValueContainer: one text field to fill in, confirmed or cancelled
+ *   brt_create_form          FormDialog: the app's widgets, then confirm and cancel rows
  * The firmware's showMessage / ask / askChoice block until answered; these are the same dialogs
  * without blocking: the answer arrives as an event. Dialogs and documents need a parent.
  *
@@ -112,6 +114,25 @@ int brt_set_wait(BrtRuntime *, uint32_t container, const char *message);
 int brt_set_progress(BrtRuntime *, uint32_t container, unsigned done, unsigned total);
 /* The current step, shown with BRT_WAIT_STEP (LoadingPrompt::setCurrentStepLabel). */
 int brt_set_step(BrtRuntime *, uint32_t container, const char *text);
+/* The firmware's EnterValueContainer: a text field labelled LABEL holding INITIAL, then a CONFIRM
+ * row and a CANCEL row. It opens editing the field, with INITIAL selected (typing replaces it).
+ * Confirming (Enter in the field, or the confirm row) answers 1; the cancel row or Exit (also
+ * while editing) answers 0; either returns to its PARENT (required). FLAGS as for brt_add_text. Its field is the device's own text input
+ * (EditPromptBuilder), so it is also typed with arrow keys or multitap where the device has no
+ * braille keyboard. */
+int brt_create_value(BrtRuntime *, uint32_t container, uint32_t parent, const char *label, const char *initial,
+                     const char *confirm, const char *cancel, unsigned flags);
+/* The text a value dialog was last confirmed with (INITIAL until then), into BUFFER (SIZE bytes,
+ * NUL-terminated, truncated to fit); returns its full length, like snprintf. Cancelling puts the
+ * field back to it. */
+int brt_value_text(BrtRuntime *, uint32_t container, char *buffer, size_t size);
+/* The firmware's FormDialog: the widgets the app adds to it (brt_add_text, brt_add_toggle,
+ * brt_add_choice, brt_add_status with its id, in order; not action rows), then a CONFIRM row and a
+ * CANCEL row. Shown with a text field first, it opens editing it. Committing a field reports it and moves to
+ * the next, as in any list. The confirm row answers 1; the cancel row or Exit answers 0; either
+ * returns to its PARENT (required). Cancelling does not undo values already committed (each was
+ * reported as it was): the app keeps what it needs to restore. TITLE is only a silent name. */
+int brt_create_form(BrtRuntime *, uint32_t container, uint32_t parent, const char *title, const char *confirm, const char *cancel);
 int brt_show_container(BrtRuntime *, uint32_t container);
 /* Close a container with a parent, as Container::close() does: if it is showing, its parent
  * becomes current. Nothing is reported (the app closed it); it can be shown again or destroyed. */
@@ -126,7 +147,8 @@ int brt_destroy_container(BrtRuntime *, uint32_t container);
  *              by Exit, a dismissed message, or a message's timeout
  *   EXIT       container: Exit in a container without a parent (the firmware leaves it unhandled)
  *   ANSWERED   container, row, value: an askChoice dialog's chosen row id and its index, or a
- *              question's answer (1 confirm, 0 cancel or Exit; row 0); it has closed to its parent
+ *              question's, value dialog's or form's answer (1 confirm, 0 cancel or Exit; row 0);
+ *              it has closed to its parent
  *   FOCUSED    container, row, value: the row (an action row's or widget's id) now focused on the
  *              display, and its display index; reported when the focused row changes, whether by
  *              the user (moving, first-letter navigation) or a container becoming current
@@ -158,7 +180,8 @@ int brt_toast(BrtRuntime *, const char *text, int feedback, unsigned flags);
  * text's full length in bytes, like snprintf. Text that is not a message id on this firmware
  * comes back unchanged, so an unchanged result means the id is not available. */
 int brt_translate(BrtRuntime *, const char *id, int speech, char *buffer, size_t size);
-/* ROWS AND WIDGETS of a list container (the root, or one from brt_create_container). Rows are
+/* ROWS AND WIDGETS of a list container (the root, or one from brt_create_container) or, widgets
+ * only, appended, of a form (brt_create_form). Rows are
  * addressed by display index: action rows and widgets together, in the order shown. */
 /* Replace every row; toggles, text fields and choices are removed too. The cursor keeps its
  * position, clamped. */
@@ -184,10 +207,15 @@ int brt_set_toggle(BrtRuntime *, uint32_t container, uint32_t id, int state);
 /* Text field: a native EditPrompt row, "label: value", appended like a toggle. Enter starts
  * editing (typing goes straight to the firmware's editor); Enter again commits, leaves edit
  * mode, reports the row id and moves to the next row (the firmware's form behavior); Exit while
- * editing cancels and restores the last committed value. */
+ * editing cancels and restores the last committed value. It is built by the firmware's
+ * EditPromptBuilder, so it is the device's own text input: typed on a braille or QWERTY
+ * keyboard, or entered with arrow-key character wheels or multitap on a device without one. */
 enum BrtTextFlags {
     BRT_TEXT_SILENT = 1,  /* no speech echo of typing or the value (braille still shows it) */
-    BRT_TEXT_NUMERIC = 2  /* the firmware refuses to commit anything but digits 0-9 */
+    BRT_TEXT_NUMERIC = 2, /* the firmware refuses to commit anything but digits 0-9 */
+    /* At most one: while the field is edited the firmware forces this braille grade, and says so
+     * (ForcedBrailleEditPrompt), e.g. computer braille for a password or an address. */
+    BRT_TEXT_COMPUTER_BRAILLE = 4, BRT_TEXT_UNCONTRACTED = 8, BRT_TEXT_CONTRACTED = 16
 };
 int brt_add_text(BrtRuntime *, uint32_t container, uint32_t id, const char *label, const char *initial,
                  unsigned flags);

@@ -86,7 +86,7 @@ int main() {
     assert(brt_create_question(&rt, 20, 5, "Delete?", "Delete", "Keep", 0) == 1);
     BrtRow rows[] = {{51, "Alpha"}};
     assert(brt_set_rows(&rt, 9, rows, 1) == -1);                              // not a list
-    assert(std::string(brt_error()) == "only list containers hold rows and widgets");
+    assert(std::string(brt_error()) == "only list containers and forms hold rows and widgets");
     assert(brt_set_rows(&rt, 42, rows, 1) == -1);
     assert(brt_set_rows(&rt, 5, rows, 1) == 1 && brt_set_label(&rt, 5, 0, "A") == 1);
     assert(brt_set_label(&rt, 0, 0, "x") == -1);                              // the root has no rows yet
@@ -158,15 +158,15 @@ int main() {
     rt.combination_ctor = no_combo; rt.combination_destroy = no_destroy; rt.command = exit_command;
     uint32_t chord[5] = {2, 255, 0, 0xF811, 1};
     fake_current = list->native.get();
-    rt.after_native_key(ask, ask->native.get(), true, chord);
+    ++rt.key_serial; rt.after_native_key(ask, ask->native.get(), true, chord);
     assert(rt.events.size() == 1 && rt.events[0].kind == BRT_EVENT_CLOSED && rt.events[0].container == 9);
     rt.events.clear();
-    rt.after_native_key(list, list->native.get(), false, chord);
+    ++rt.key_serial; rt.after_native_key(list, list->native.get(), false, chord);
     assert(rt.events.size() == 1 && rt.events[0].kind == BRT_EVENT_EXIT && rt.events[0].container == 5);
     rt.events.clear();
     fake_current = &fake_current_storage;
-    rt.after_native_key(ask, ask->native.get(), true, chord);                  // handled, still showing
-    rt.after_native_key(ask, ask->native.get(), false, chord);                 // has a parent: no EXIT
+    ++rt.key_serial; rt.after_native_key(ask, ask->native.get(), true, chord);                  // handled, still showing
+    ++rt.key_serial; rt.after_native_key(ask, ask->native.get(), false, chord);                 // has a parent: no EXIT
     assert(rt.events.empty());
 
     // Row focus: reported with the row's id and display index, once per change of focused row;
@@ -232,11 +232,29 @@ int main() {
     assert(brt_close_container(&rt, 61) == 1);
     assert(brt_close_container(&rt, 0) == -1);                              // nothing to return to
     assert(brt_toast(&rt, "x", 0, 4) == -1 && brt_toast(&rt, "x", -1, 0) == -1);
+    // Value dialogs, forms, text flags: validation (the native work needs the firmware).
     char text[8];
+    assert(nls31->value_bytes == 304 && nls31->value_confirm == 256 && nls31->value_cancel == 288 &&
+           nls31->form_bytes == 272 && nls31->form_confirm == 244);
+    assert(brt_create_value(&rt, 62, BRT_NO_PARENT, "Name", "Bob", "OK", "Cancel", 0) == -1);   // needs a parent
+    assert(brt_create_value(&rt, 62, 0, "Name", "Bob", "OK", "", 0) == -1);                     // a cancel label
+    assert(brt_create_value(&rt, 62, 0, "Name", "Bob", "OK", "Cancel",
+                            BRT_TEXT_COMPUTER_BRAILLE | BRT_TEXT_CONTRACTED) == -1);             // one grade
+    assert(brt_create_value(&rt, 62, 0, "Name", "Bob", "OK", "Cancel", BRT_TEXT_COMPUTER_BRAILLE | BRT_TEXT_NUMERIC) == 1);
+    assert(brt_value_text(&rt, 5, text, sizeof text) == -1);
+    assert(brt_add_text(&rt, 5, 85, "URL", "x", 32) == -1 && brt_add_text(&rt, 5, 85, "URL", "x", BRT_TEXT_UNCONTRACTED) == 1);
+    assert(brt_create_form(&rt, 63, BRT_NO_PARENT, "Settings", "Save", "Cancel") == -1);
+    assert(brt_create_form(&rt, 63, 0, "Settings", "Save", "Cancel") == 1);
+    assert(brt_add_toggle(&rt, 63, 1, "Wifi", "On", "Off", 0) == -1 || rt.profile->toggle_bytes);   // widgets: yes
+    BrtRow form_row{1, "Row"};
+    assert(brt_set_rows(&rt, 63, &form_row, 1) == -1 && std::string(brt_error()) == "a form holds widgets only, added in order");
+    assert(brt_insert_row(&rt, 63, 0, 2, "Row") == -1 && brt_remove_row(&rt, 63, 0) == -1);
     assert(brt_translate(&rt, nullptr, 0, text, sizeof text) == -1);
     assert(brt_translate(&rt, "Mess_Confirm", 0, nullptr, 8) == -1);         // no buffer for 8 bytes
     rt.profile = classic;
     assert(classic->wait_bytes == 288 && classic->wait_progress == 236 && classic->wait_words == 44);
+    assert(classic->value_bytes == 296 && classic->value_confirm == 248 && classic->value_cancel == 280 &&
+           classic->form_bytes == 272 && classic->form_confirm == 236);
     assert(brt_add_status(&rt, 5, 83, "1 of 9", BRT_STATUS_DIFF) == -1);    // 3.1 only
     assert(std::string(brt_error()) == "diff status rows unavailable for this firmware profile");
     rt.profile = nls31;
@@ -249,8 +267,11 @@ int main() {
     rt.profile = unknown;
     assert(brt_create_question(&rt, 21, 0, "Q?", "Yes", "No", 0) == -1);
     assert(std::string(brt_error()) == "question dialog unavailable for this firmware profile");
-    assert(brt_create_wait(&rt, 62, 0, "Copying", 0) == -1);
+    assert(brt_create_wait(&rt, 64, 0, "Copying", 0) == -1);
     assert(std::string(brt_error()) == "wait screen unavailable for this firmware profile");
+    assert(brt_create_value(&rt, 64, 0, "Name", "", "OK", "Cancel", 0) == -1);
+    assert(std::string(brt_error()) == "value dialog unavailable for this firmware profile");
+    assert(brt_create_form(&rt, 64, 0, "Form", "OK", "Cancel") == -1);
 
     rt.retired.clear(); rt.root_node().actions.clear();
     while (rt.nodes.size() > 1) rt.nodes.pop_back();
