@@ -674,15 +674,16 @@ struct BrtRuntime {
     void refresh(void *prompt) {
         symbol<void(*)(void*)>(libraries[0], "_ZN6Prompt14refreshDisplayEv")(prompt);
     }
-    /* addPrompt; a screen that is showing with no rows yet shows its new first row. */
-    void add_prompt(Screen &screen, const Shared &prompt) {
-        bool first = row_count(screen) == 0;
+    /* addPrompt; a screen that is showing with no rows yet shows its new first row, unless the
+     * caller draws the screen itself afterwards (a row rebuild), which would say it twice. */
+    void add_prompt(Screen &screen, const Shared &prompt, bool show_first = true) {
+        bool first = show_first && row_count(screen) == 0;
         symbol<Shared(*)(void*,Shared)>(libraries[0], "_ZN9Container9addPromptESt10shared_ptrI6PromptE")
             (screen.container.get(), prompt);
         if (first && visible(screen))
             symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(screen.container.get(), true);
     }
-    void append_action(Screen &screen, uint32_t id, const std::string &text) {
+    void append_action(Screen &screen, uint32_t id, const std::string &text, bool show_first = true) {
         void *p = ::operator new(profile->prompt_bytes);
         try {
             if (profile->hwlabel) {
@@ -697,7 +698,7 @@ struct BrtRuntime {
         catch (...) { ::operator delete(p); throw; }
         *static_cast<void***>(p) = action_table.data() + 2;
         Shared prompt(p, [](void *v){ dispose(v, 2); });
-        add_prompt(screen, prompt);
+        add_prompt(screen, prompt, show_first);
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
         screen.actions.push_back({p, id, text, prompt});
     }
@@ -711,7 +712,7 @@ struct BrtRuntime {
             retire_widgets(screen);
         }
         symbol<void(*)(void*)>(libraries[0], "_ZN9Container5clearEv")(screen.container.get());
-        for (const auto &row : rows) append_action(screen, row.first, row.second);
+        for (const auto &row : rows) append_action(screen, row.first, row.second, false);
         if (running && !rows.empty()) {
             index = std::max(0, std::min(index, static_cast<int>(rows.size()) - 1));
             symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi")(screen.container.get(), index);
@@ -1743,6 +1744,18 @@ extern "C" int brt_speak(BrtRuntime *self, uint64_t lease, const char *text) {
         }
         std::string phrase(text), language;
         auto instance=symbol<void*(*)()>(RTLD_DEFAULT,"_ZN9Displayer11getInstanceEv")();
+        /* 2.6 speaks a phrase with speakPhrase; 3.1 has no speakPhrase and speaks labels with
+         * playAudioLabel(const HWLabel&, bool), as Prompt::refreshDisplay does. Either way the
+         * firmware stays silent on a model without text-to-speech (the NLS eReader). */
+        if (self->profile->hwlabel) {
+            auto play=symbol<void(*)(void*,const void*,bool)>(RTLD_DEFAULT,"_ZN9Displayer14playAudioLabelERK7HWLabelb");
+            void *label=self->make_hwlabel(phrase.c_str());
+            {
+                std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+                if (!self->lease_current(lease)) return 0;
+            }
+            play(instance,label,true); return 1;
+        }
         auto speak=symbol<void(*)(void*,const std::string&,bool,bool,const std::string&,unsigned)>(RTLD_DEFAULT,
             "_ZN9Displayer11speakPhraseERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbbS7_j");
         {
