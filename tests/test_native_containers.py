@@ -249,12 +249,17 @@ int main() {
     BrtRow form_row{1, "Row"};
     assert(brt_set_rows(&rt, 63, &form_row, 1) == -1 && std::string(brt_error()) == "a form holds widgets only, added in order");
     assert(brt_insert_row(&rt, 63, 0, 2, "Row") == -1 && brt_remove_row(&rt, 63, 0) == -1);
+    assert(nls31->multiline_bytes == 376);
+    assert(brt_create_editor(&rt, 65, BRT_NO_PARENT, "Notes", "hi") == -1);   // needs a parent
+    assert(brt_create_editor(&rt, 65, 0, "Notes", "hi") == 1);
+    assert(brt_editor_text(&rt, 5, text, sizeof text) == -1 && std::string(brt_error()) == "not an editor");
     assert(brt_translate(&rt, nullptr, 0, text, sizeof text) == -1);
     assert(brt_translate(&rt, "Mess_Confirm", 0, nullptr, 8) == -1);         // no buffer for 8 bytes
     rt.profile = classic;
     assert(classic->wait_bytes == 288 && classic->wait_progress == 236 && classic->wait_words == 44);
     assert(classic->value_bytes == 296 && classic->value_confirm == 248 && classic->value_cancel == 280 &&
            classic->form_bytes == 272 && classic->form_confirm == 236);
+    assert(classic->multiline_bytes == 368);
     assert(brt_add_status(&rt, 5, 83, "1 of 9", BRT_STATUS_DIFF) == -1);    // 3.1 only
     assert(std::string(brt_error()) == "diff status rows unavailable for this firmware profile");
     rt.profile = nls31;
@@ -272,6 +277,8 @@ int main() {
     assert(brt_create_value(&rt, 64, 0, "Name", "", "OK", "Cancel", 0) == -1);
     assert(std::string(brt_error()) == "value dialog unavailable for this firmware profile");
     assert(brt_create_form(&rt, 64, 0, "Form", "OK", "Cancel") == -1);
+    assert(brt_create_editor(&rt, 64, 0, "Notes", "hi") == -1);
+    assert(std::string(brt_error()) == "editor unavailable for this firmware profile");
 
     rt.retired.clear(); rt.root_node().actions.clear();
     while (rt.nodes.size() > 1) rt.nodes.pop_back();

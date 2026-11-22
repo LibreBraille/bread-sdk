@@ -112,6 +112,8 @@ struct BrtRuntime {
     std::array<void*,46> wait_table{};      // >= profile->wait_words (44)
     std::array<void*,46> form_table{};      // FormDialog's (44 words) with root_table's hooks
     void (*original_form_validate)(void*,void*,const std::wstring*) = nullptr;
+    std::array<void*,112> editor_table{};   // MultilineEditPrompt's vtable with the editor key hook
+    bool (*original_editor_key)(void*,const void*) = nullptr;
     bool (*original_wait_key)(void*,const void*) = nullptr;
     void *last_focus = nullptr;             // the prompt last reported as focused
     std::array<void*,44> root_table{};
@@ -135,13 +137,14 @@ struct BrtRuntime {
  *   Document  the firmware's DocumentReaderContainer: long read-only text to read through
      *   Wait      the firmware's PleaseWaitContainer: a message and progress while the app works
      *   Value     the firmware's EnterValueContainer: one text field, a confirm row and a cancel row
+     *   Editor    the firmware's MultilineEditPrompt full-screen: free multi-line text editing
      *   Form      the firmware's FormDialog: the app's rows and widgets, then confirm and cancel rows
      * Closing returns to the parent, as Container::close() does: the firmware itself does that on
      * Exit for a Container with a parent; the runtime does it when a dialog is answered or
      * dismissed. Closing does not destroy; the app does (brt_destroy_container). Every kind but
      * questions is a plain Container sharing root_table, so keys, focus and text-field commits
      * reach the same hooks. serial names one instance (applications may reuse ids). */
-    enum class ContainerKind { List, Message, AskChoice, Question, Document, Wait, Value, Form };
+    enum class ContainerKind { List, Message, AskChoice, Question, Document, Wait, Value, Form, Editor };
     struct Container {
         uint64_t serial = 0; uint32_t id = 0; ContainerKind kind = ContainerKind::List;
         std::shared_ptr<Container> parent;
@@ -155,7 +158,9 @@ struct BrtRuntime {
         unsigned timeout_ms = 0;        // message: dismissed this long after it is shown (0: never)
         int feedback = 0;               // message/question: FeedbackType sound played when shown
         Clock::time_point deadline{};   // message timeout once shown; the epoch means none
-        std::string answer;             // value dialog: the text last confirmed
+        std::string answer;             // value dialog, editor: the text last confirmed
+        void *editor = nullptr;         // editor: its MultilineEditPrompt (kept alive by editor_ref)
+        Shared editor_ref;
         uint64_t closed_key = UINT64_MAX;   // the key during which the runtime closed it (key_serial)
     };
     std::vector<std::shared_ptr<Container>> nodes{std::make_shared<Container>()};
@@ -476,6 +481,38 @@ struct BrtRuntime {
         catch (...) { finish_native(); throw; }
         finish_native(); return handled;
     }
+    /* The editor's MultilineEditPrompt::handleKeyCombination (vtable word 17), which receives the
+     * key as a KeyCombinationEvent (what getCommand resolves). The editor is a full-screen text
+     * editor that swallows every key, with no key of its own that leaves; so Exit (Space+E), which
+     * the firmware editor ignores, is taken here to finish: the text is read and the container is
+     * closed to its parent (CLOSED), as a document reader's Exit does. Other keys go to the firmware
+     * editor. On the key thread. */
+    static bool editor_key(void *prompt, const void *combo) {
+        auto self = instance; if (!self) return false;
+        std::shared_ptr<Container> node;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            if (self->closing) return self->original_editor_key(prompt, combo);
+            for (const auto &candidate : self->nodes)
+                if (candidate->kind == ContainerKind::Editor && candidate->editor == prompt) { node = candidate; break; }
+        }
+        if (node) {
+            char name[96]{};
+            if (self->command && self->command(self->app, combo, "Container", name, sizeof name) >= 0 && !std::strcmp(name, "Exit")) {
+                try {
+                    std::string value = self->editor_value(prompt);
+                    { std::lock_guard<std::recursive_mutex> lock(self->ui_mutex); node->answer = value; node->closed_key = self->key_serial; }
+                    self->close_to_parent(node, {BRT_EVENT_CLOSED, node->id, 0, BRT_CLOSED_BY_USER});
+                } catch (...) {}
+                return true;
+            }
+        }
+        return self->original_editor_key(prompt, combo);
+    }
+    /* MultilineEditPrompt inherits EditPrompt::getValue (its primary base). */
+    std::string editor_value(void *prompt) {
+        return symbol<std::string(*)(void*)>(libraries[0], "_ZN10EditPrompt8getValueB5cxx11Ev")(prompt);
+    }
     void after_native_key(const std::shared_ptr<Container> &node, void *container, bool handled, const void *event) noexcept {
         try {
             void *now = current_container ? current_container(app) : nullptr;
@@ -534,9 +571,24 @@ struct BrtRuntime {
             self->inputs.clear(); ++self->surface_epoch;
         }
         self->restore_uncommitted(container);
-        try {self->original_root_focus(container);}
+        try {self->original_root_focus(container); self->enable_editor(container);}
         catch (...) {self->finish_native();throw;}
         self->finish_native();
+    }
+    /* An editor container, when it gets focus, puts its MultilineEditPrompt into edit mode (the
+     * firmware's own editor does this on open), so it is ready to type into; it stays editing
+     * until closed. Idempotent: skipped when already editing. */
+    void enable_editor(void *container) {
+        void *prompt = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (closing) return;
+            auto node = node_of_native(container);
+            if (!node || node->kind != ContainerKind::Editor || !node->editor) return;
+            if (static_cast<unsigned char*>(node->editor)[profile->edit_mode]) return;   // already editing
+            prompt = node->editor;
+        }
+        symbol<void(*)(void*)>(libraries[0], "_ZN10EditPrompt14enableEditModeEv")(prompt);
     }
     /* 3.1's EditPrompt::onContainerFocusLost leaves edit mode without committing (e.g. when a
      * firmware message or another app takes the node mid-edit), leaving typed text displayed
@@ -1477,6 +1529,39 @@ struct BrtRuntime {
      * the dialog by itself (Exit while editing only leaves edit mode): both functions answer and
      * return to the parent, as for questions. It opens with the field in edit mode, its value
      * selected. Its vtable is kept. */
+    /* A full-screen multi-line text editor: a Container (sharing root_table, so its keys and focus
+     * reach the runtime's hooks) holding one MultilineEditPrompt, which is put into edit mode when
+     * the container is focused. The prompt's key handler is replaced with editor_key so that Exit
+     * finishes. LABEL is the editor's heading; INITIAL is the text it opens with. Exit reads the
+     * text (brt_editor_text) and closes to the parent. */
+    void create_editor_now(uint64_t serial, uint32_t id, uint32_t parent, const std::string &label_text, const std::string &initial) {
+        if (!profile->multiline_bytes) throw std::runtime_error("editor unavailable for this firmware profile");
+        auto node = new_node(serial, id, ContainerKind::Editor, parent);
+        node->native = make_container(label_text, parent_native(*node));
+        if (!editor_table[2]) {
+            auto source = symbol<void**>(libraries[0], "_ZTV19MultilineEditPrompt");
+            std::copy(source, source + editor_table.size(), editor_table.begin());
+            original_editor_key = reinterpret_cast<bool(*)(void*,const void*)>(editor_table[17]);
+            editor_table[17] = reinterpret_cast<void*>(editor_key);
+        }
+        void *p = ::operator new(profile->multiline_bytes);
+        try {
+            if (profile->hwlabel)
+                symbol<void*(*)(void*,const void*,const std::string&,void*)>(libraries[0],
+                    "_ZN19MultilineEditPromptC1E7HWLabelRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEP9Container")
+                    (p, make_hwlabel(label_text.c_str()), initial, node->native.get());
+            else
+                symbol<void*(*)(void*,Shared,const std::string&,void*)>(libraries[0],
+                    "_ZN19MultilineEditPromptC1ERKSt10shared_ptrI5LabelERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEP9Container")
+                    (p, label(label_text.c_str()), initial, node->native.get());
+        }
+        catch (...) { ::operator delete(p); throw; }
+        *static_cast<void***>(p) = editor_table.data() + 2;
+        node->editor_ref = Shared(p, [](void *v){ dispose(v, 2); });
+        node->editor = p; node->answer = initial;
+        add_prompt(*node, node->editor_ref, []{});   // the sole row; nothing else recorded
+        add_node(node);
+    }
     void create_value_now(uint64_t serial, uint32_t id, uint32_t parent, const std::string &label_text,
                           const std::string &initial, const std::string &confirm, const std::string &cancel, unsigned flags) {
         if (!profile->value_bytes) throw std::runtime_error("value dialog unavailable for this firmware profile");
@@ -2453,6 +2538,33 @@ extern "C" int brt_toast(BrtRuntime *self, const char *text, int feedback, unsig
         self->check();
         self->toast_now(text, feedback, (flags & BRT_TOAST_FLUSH) ? 1 : 0, (flags & BRT_TOAST_LOG) ? 1 : 0);
         return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_create_editor(BrtRuntime *self, uint32_t id, uint32_t parent, const char *label, const char *initial) {
+    try {
+        error.clear();
+        if (!self || !label || !initial) throw std::runtime_error("invalid editor");
+        self->check();
+        if (!self->profile->multiline_bytes) throw std::runtime_error("editor unavailable for this firmware profile");
+        return create_container(self, id, ContainerKind::Editor, parent,
+                                [self, id, parent, l = std::string(label), v = std::string(initial)](uint64_t serial) {
+            self->create_editor_now(serial, id, parent, l, v);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+/* The editor's text as of when it was last left (INITIAL before that), into BUFFER like snprintf. */
+extern "C" int brt_editor_text(BrtRuntime *self, uint32_t id, char *buffer, size_t size) {
+    try {
+        error.clear(); if (!self || (!buffer && size)) throw std::runtime_error("invalid editor query");
+        self->check();
+        std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+        for (const auto &node : self->nodes) if (node->id == id) {
+            if (node->kind != ContainerKind::Editor) throw std::runtime_error("not an editor");
+            if (node->answer.size() > INT32_MAX) throw std::runtime_error("editor text too long");
+            if (size) { size_t n = std::min(node->answer.size(), size - 1); std::memcpy(buffer, node->answer.data(), n); buffer[n] = 0; }
+            return static_cast<int>(node->answer.size());
+        }
+        throw std::runtime_error("unknown container id");
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_create_value(BrtRuntime *self, uint32_t id, uint32_t parent, const char *label, const char *initial,

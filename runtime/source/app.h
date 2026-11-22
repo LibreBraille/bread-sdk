@@ -61,6 +61,11 @@ int bread_app_value_text(BreadApp *,uint32_t screen,char *buffer,size_t size);
 /* The firmware's form (see brt_create_form): add widgets to SCREEN (bread_app_add_text and the
  * others), then it shows CONFIRM and CANCEL rows; answered 1 or 0, then popped. */
 int bread_app_form(BreadApp *,uint32_t screen,const char *title,const char *confirm,const char *cancel);
+/* The firmware's full-screen text editor (see brt_create_editor): opens editing INITIAL; Exit
+ * finishes and pops it. Read the text (as of when it was left) with bread_app_editor_text; it
+ * stays readable until the next bread_app_poll, like a value dialog's. */
+int bread_app_editor(BreadApp *,uint32_t screen,const char *label,const char *initial);
+int bread_app_editor_text(BreadApp *,uint32_t screen,char *buffer,size_t size);
 int bread_app_set_wait(BreadApp *,uint32_t screen,const char *message);
 int bread_app_progress(BreadApp *,uint32_t screen,unsigned done,unsigned total);
 int bread_app_step(BreadApp *,uint32_t screen,const char *text);

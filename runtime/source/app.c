@@ -252,6 +252,10 @@ int bread_app_form(BreadApp *self,uint32_t screen,const char *title,const char *
  if(!room(self))return -1;
  return over(self,screen,KEEP_ANSWERED,brt_create_form(self->native,screen,top(self),title,confirm,cancel));
 }
+int bread_app_editor(BreadApp *self,uint32_t screen,const char *label,const char *initial){
+ if(!room(self))return -1;
+ return over(self,screen,KEEP_ANSWERED,brt_create_editor(self->native,screen,top(self),label,initial));
+}
 int bread_app_pop(BreadApp *self,uint32_t screen){
  if(!self)return -1;
  int i=stacked(self,screen);
@@ -289,6 +293,7 @@ int bread_app_step(BreadApp *self,uint32_t screen,const char *text){NATIVE(brt_s
 int bread_app_toast(BreadApp *self,const char *text,int feedback,unsigned flags){NATIVE(brt_toast(self->native,text,feedback,flags));}
 int bread_app_translate(BreadApp *self,const char *id,int speech,char *buffer,size_t size){NATIVE(brt_translate(self->native,id,speech,buffer,size));}
 int bread_app_value_text(BreadApp *self,uint32_t screen,char *buffer,size_t size){NATIVE(brt_value_text(self->native,screen,buffer,size));}
+int bread_app_editor_text(BreadApp *self,uint32_t screen,char *buffer,size_t size){NATIVE(brt_editor_text(self->native,screen,buffer,size));}
 #undef NATIVE
 int bread_app_close(BreadApp *self){
  if(!self)return 0;

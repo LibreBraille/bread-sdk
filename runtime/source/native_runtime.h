@@ -51,6 +51,7 @@ int brt_claim_name(BrtRuntime *, const char *service_name);
  *   brt_create_wait          PleaseWaitContainer: a message, and progress, while the app works
  *   brt_create_value         EnterValueContainer: one text field to fill in, confirmed or cancelled
  *   brt_create_form          FormDialog: the app's widgets, then confirm and cancel rows
+ *   brt_create_editor        MultilineEditPrompt full-screen: free multi-line text editing
  * The firmware's showMessage / ask / askChoice block until answered; these are the same dialogs
  * without blocking: the answer arrives as an event. Dialogs and documents need a parent.
  *
@@ -126,6 +127,15 @@ int brt_create_value(BrtRuntime *, uint32_t container, uint32_t parent, const ch
  * NUL-terminated, truncated to fit); returns its full length, like snprintf. Cancelling puts the
  * field back to it. */
 int brt_value_text(BrtRuntime *, uint32_t container, char *buffer, size_t size);
+/* The firmware's full-screen text editor (MultilineEditPrompt): it opens editing INITIAL, with
+ * LABEL as its heading, and the user types freely over several lines (Enter inserts a line break;
+ * the editing keys move, select, find and replace within the text). It needs a PARENT: Exit
+ * (Space+E) finishes, reading the text and closing to the parent, reported as CLOSED. The text is
+ * the device's own input (braille, arrow keys or multitap), as for a text field. */
+int brt_create_editor(BrtRuntime *, uint32_t container, uint32_t parent, const char *label, const char *initial);
+/* The editor's text as of when it was last left (INITIAL before that), into BUFFER (SIZE bytes,
+ * NUL-terminated, truncated to fit); returns its full length, like snprintf. */
+int brt_editor_text(BrtRuntime *, uint32_t container, char *buffer, size_t size);
 /* The firmware's FormDialog: the widgets the app adds to it (brt_add_text, brt_add_toggle,
  * brt_add_choice, brt_add_status with its id, in order; not action rows), then a CONFIRM row and a
  * CANCEL row. Shown with a text field first, it opens editing it. Committing a field reports it and moves to
@@ -219,6 +229,9 @@ enum BrtTextFlags {
 };
 int brt_add_text(BrtRuntime *, uint32_t container, uint32_t id, const char *label, const char *initial,
                  unsigned flags);
+/* A multi-line text field (the firmware's MultilineEditPrompt), for notes and longer text: like
+ * brt_add_text, but while editing Enter inserts a line break, so the value may span lines. */
+int brt_add_multiline(BrtRuntime *, uint32_t container, uint32_t id, const char *label, const char *initial);
 /* Replace the value. Fails (through the poll if queued) while the user is editing the field. */
 int brt_set_text(BrtRuntime *, uint32_t container, uint32_t id, const char *value);
 /* The last committed value (UTF-8): copies up to SIZE-1 bytes and a NUL into BUFFER (which may
