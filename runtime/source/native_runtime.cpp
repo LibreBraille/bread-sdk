@@ -145,7 +145,7 @@ struct BrtRuntime {
      * dismissed. Closing does not destroy; the app does (brt_destroy_container). Every kind but
      * questions is a plain Container sharing root_table, so keys, focus and text-field commits
      * reach the same hooks. serial names one instance (applications may reuse ids). */
-    enum class ContainerKind { List, Message, AskChoice, Question, Document, Wait, Value, Form, Editor };
+    enum class ContainerKind { List, Message, AskChoice, Question, Document, Wait, Value, Form, Editor, Surface };
     struct Container {
         uint64_t serial = 0; uint32_t id = 0; ContainerKind kind = ContainerKind::List;
         std::shared_ptr<Container> parent;
@@ -165,7 +165,9 @@ struct BrtRuntime {
         Shared editor_ref;
         uint64_t closed_key = UINT64_MAX;   // the key during which the runtime closed it (key_serial)
         bool can_back = false;          // a parentless (root) list that handles Exit itself (reports
-    };                                  // BACK and stays open) instead of letting the app close
+                                        // BACK and stays open) instead of letting the app close
+        unsigned surface_flags = 0;     // a Surface: its BrtSurfaceFlags (it draws and keys like the
+    };                                  // root in surface mode while it is current)
     /* shared_ptr(new ...) not make_shared: the fused make_shared control block pulls in
      * std::_Sp_make_shared_tag::_S_eq@GLIBCXX_3.4.26, a symbol the device's libstdc++ 6.0.24 lacks
      * (check-target-abi caps GLIBCXX at 3.4.21). A separate control block keeps the ABI in range. */
@@ -237,6 +239,7 @@ struct BrtRuntime {
     std::recursive_mutex ui_mutex;
     pthread_t creator_thread = pthread_self();
     bool running = false, async = false, closing = false, focused = false, root_current = false;
+    bool surface_current = false;   // the current container is a surface (the root in surface mode, or a Surface)
     unsigned native_depth = 0, focus_transition = 0;
     uint64_t focus_epoch = 0;
     uint64_t key_serial = 0;    // counts the keys the runtime's container hooks handle
@@ -260,7 +263,21 @@ struct BrtRuntime {
     static BrtRuntime *instance;
     void check() { if (!pthread_equal(creator_thread, pthread_self())) throw std::runtime_error("runtime called from another thread"); }
     bool lease_current(uint64_t lease) const {
-        return !closing && focused && root_current && !native_depth && !focus_transition && generation==lease;
+        /* The root (as before surfaces could be pushed), or a pushed surface, is current. */
+        return !closing && focused && (root_current || surface_current) && !native_depth && !focus_transition && generation==lease;
+    }
+    /* Whether CONTAINER is one of the app's surfaces (the root in surface mode, or a Surface
+     * container) and, if so, its flags. Caller holds ui_mutex. */
+    bool surface_native(void *container, unsigned *flags = nullptr) {
+        if (!container) return false;
+        if (container == root.get()) { if (flags) *flags = surface_flags; return surface; }
+        auto node = node_of_native(container);
+        if (!node || node->kind != ContainerKind::Surface) return false;
+        if (flags) *flags = node->surface_flags;
+        return true;
+    }
+    void note_current(void *now) {   // caller holds ui_mutex
+        current = now; root_current = now && now == root.get(); surface_current = surface_native(now); ++generation;
     }
     void finish_native(bool focus_call = false) {
         /* This trivial native getter still stays outside the SDK lock. */
@@ -268,15 +285,15 @@ struct BrtRuntime {
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
         --native_depth;
         if (focus_call) --focus_transition;
-        current = now; root_current = now && now == root.get(); ++generation;
+        note_current(now);
     }
-    bool surface_key(const void *event) {
+    bool surface_key(const void *event, unsigned flags) {
         if (!event) return false;
-        unsigned flags; uint64_t epoch;
+        uint64_t epoch;
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-            if (!surface || closing || !focused || focus_transition) return false;
-            flags = surface_flags; epoch = surface_epoch;
+            if (closing || !focused || focus_transition) return false;
+            epoch = surface_epoch;
         }
         std::array<uint32_t,5> raw{}; std::memcpy(raw.data(), event, 20);
         /* Type0 is duplicate evdev input. Keys::State ordinary press is 1 or
@@ -376,24 +393,33 @@ struct BrtRuntime {
         self->finish_native();
     }
     /* Every runtime Container's key handler (the root and created containers share root_table).
-     * Surface mode covers the root only. Otherwise keys go to the firmware, which closes a
-     * Container with a parent on Exit (Container::close): that is reported as CLOSED. Exit left
-     * unhandled, in a Container without a parent, is reported as EXIT for the app to decide. */
+     * A surface (the root in surface mode, or a Surface container) takes its keys as inputs.
+     * Otherwise keys go to the firmware, which closes a Container with a parent on Exit
+     * (Container::close): that is reported as CLOSED. Exit left unhandled, in a Container without
+     * a parent, is reported as EXIT for the app to decide. */
     static bool root_key(void *container, const void *event) {
         auto self = instance; if (!self) return false;
-        bool use_surface; std::shared_ptr<Container> node;
+        bool use_surface; unsigned flags = 0; std::shared_ptr<Container> node;
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             if (self->closing) return false;
             ++self->native_depth; ++self->generation;
-            use_surface = self->surface && container == self->root.get();
+            use_surface = self->surface_native(container, &flags);
             ++self->key_serial;
             node = self->node_of_native(container);
         }
         bool handled = false;
         try {
-            if (use_surface) handled = self->surface_key(event);
-            else {
+            if (use_surface) {
+                handled = self->surface_key(event, flags);
+                /* A pushed surface leaves what it does not take (Exit without BRT_CAN_BACK, system
+                 * keys) to the firmware, which closes it to its parent on Exit (reported CLOSED).
+                 * The root surface keeps those keys from its native list, as it always has. */
+                if (!handled && node && node->parent) {
+                    handled = self->original_root_key(container, event);
+                    self->after_native_key(node, container, handled, event);
+                }
+            } else {
                 try { handled = node && self->message_key(node, event); } catch (...) { handled = false; }
                 if (!handled) {
                     handled = self->original_root_key(container, event);
@@ -928,7 +954,7 @@ struct BrtRuntime {
             (app, node.native.get(), show, true);
         void *now = current_container ? current_container(app) : nullptr;
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
-        current = now; root_current = now == root.get(); ++generation;
+        note_current(now);
     }
     /* What Container::close() does: make the parent current (the container stays, for the app to
      * show again or destroy), and report EVENT. The firmware does this itself on Exit in a
@@ -1478,6 +1504,13 @@ struct BrtRuntime {
     void create_list_now(uint64_t serial, uint32_t id, uint32_t parent, const std::string &name) {
         auto node = new_node(serial, id, ContainerKind::List, parent);
         node->native = make_container(name, parent_native(*node));
+        add_node(node);
+    }
+    /* A Surface: an empty Container whose keys and display the app takes while it is current. */
+    void create_surface_now(uint64_t serial, uint32_t id, uint32_t parent, unsigned flags) {
+        auto node = new_node(serial, id, ContainerKind::Surface, parent);
+        node->surface_flags = flags;
+        node->native = make_container("", parent_native(*node));
         add_node(node);
     }
     /* The firmware's feedback sound (error beep, ...), as showMessage and ask play it:
@@ -2430,6 +2463,15 @@ extern "C" int brt_create_container(BrtRuntime *self, uint32_t id, uint32_t pare
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
+extern "C" int brt_create_surface(BrtRuntime *self, uint32_t id, uint32_t parent, unsigned flags) {
+    try {
+        error.clear(); if (!self || (flags & ~15u)) throw std::runtime_error("invalid surface");
+        self->check();
+        return create_container(self, id, ContainerKind::Surface, parent, [self, id, parent, flags](uint64_t serial) {
+            self->create_surface_now(serial, id, parent, flags);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
 extern "C" int brt_create_message(BrtRuntime *self, uint32_t id, uint32_t parent, const char *text,
                                   unsigned timeout_ms, int feedback) {
     try {
@@ -2758,8 +2800,10 @@ extern "C" int brt_state(BrtRuntime *self, BrtState *state) {
     try {
         error.clear(); if (!self || !state) throw std::runtime_error("invalid state request");
         self->check(); std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+        auto current = self->node_of_native(self->current);
         *state = {self->generation, self->focused ? 1 : 0, self->root_current ? 1 : 0,
-            self->native_depth, self->focus_transition, self->focus_epoch};
+            self->native_depth, self->focus_transition, self->focus_epoch,
+            self->surface_current ? 1 : 0, current ? current->id : BRT_NO_PARENT};
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
@@ -2796,8 +2840,8 @@ extern "C" int brt_start(BrtRuntime *self) {
             (proxy, self->activity, self->service_name, event_type);
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            self->current = top; self->root_current = top == self->root.get();
-            self->running = true; ++self->generation;
+            self->note_current(top);
+            self->running = true;
         }
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
@@ -2851,6 +2895,7 @@ extern "C" int brt_set_surface(BrtRuntime *self, const BrtSurfaceOptions *option
         error.clear(); if (!self || !options || (options->flags & ~15u)) throw std::runtime_error("invalid surface options");
         self->check(); std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
         self->surface=true; self->surface_flags=options->flags;
+        self->surface_current=self->surface_native(self->current);
         self->inputs.clear(); ++self->surface_epoch; ++self->generation;
         return 0;
     } catch (const std::exception &e) { error=e.what(); return -1; }
@@ -2890,13 +2935,15 @@ extern "C" int brt_surface_write(BrtRuntime *self, uint64_t lease, const uint8_t
         return written==static_cast<ssize_t>(width) ? 1 : 0;
     } catch (const std::exception &e) { error=e.what(); return -1; }
 }
-extern "C" int brt_speak(BrtRuntime *self, uint64_t lease, const char *text) {
+/* Speak TEXT with the firmware's own speech, interrupting what it is saying, if GATE (checked under
+ * ui_mutex, and again right before speaking) holds: 1 spoken, 0 not. On the opening thread. */
+static int speak_if(BrtRuntime *self, const char *text, const std::function<bool()> &gate) {
     try {
         error.clear(); if (!self || !text) throw std::runtime_error("invalid native speech");
         self->check();
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            if (!self->lease_current(lease)) return 0;
+            if (!gate()) return 0;
         }
         std::string phrase(text), language;
         auto instance=symbol<void*(*)()>(RTLD_DEFAULT,"_ZN9Displayer11getInstanceEv")();
@@ -2908,7 +2955,7 @@ extern "C" int brt_speak(BrtRuntime *self, uint64_t lease, const char *text) {
             void *label=self->make_hwlabel(phrase.c_str());
             {
                 std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-                if (!self->lease_current(lease)) return 0;
+                if (!gate()) return 0;
             }
             play(instance,label,true); return 1;
         }
@@ -2916,10 +2963,20 @@ extern "C" int brt_speak(BrtRuntime *self, uint64_t lease, const char *text) {
             "_ZN9Displayer11speakPhraseERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbbS7_j");
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            if (!self->lease_current(lease)) return 0;
+            if (!gate()) return 0;
         }
         speak(instance,phrase,true,true,language,0); return 1;
     } catch (const std::exception &e) { error=e.what(); return -1; }
+}
+extern "C" int brt_speak(BrtRuntime *self, uint64_t lease, const char *text) {
+    return speak_if(self, text, [self, lease] { return self->lease_current(lease); });
+}
+/* Not tied to a surface frame: while any of the app's containers is current in the foreground. */
+extern "C" int brt_say(BrtRuntime *self, const char *text) {
+    return speak_if(self, text, [self] {
+        return self->running && !self->closing && self->focused && !self->native_depth &&
+               !self->focus_transition && self->current_is_ours();
+    });
 }
 static int request_focus(BrtRuntime *self, int activity) {
     try {

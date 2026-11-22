@@ -9,14 +9,17 @@ struct BreadApp {
  BrtRuntime *native;BreadTranslation *translation;BreadView *view;size_t width;
  uint64_t lease,epoch,view_id,frame_epoch,seen_epoch,pending_epoch,queued_epoch;
  uint32_t translation_revision;int has_translation_revision;
- unsigned flags;int has_view,started,has_frame,seen_focused,seen_root,cursor_visible,home_requested;size_t cursor;
- uint8_t frame[40];BrtInput pending[32],queued;size_t pending_read,pending_count;int has_queued;
- /* Screens: stack[0] is the root (container 0). Events: a ring filled by bread_app_poll. */
+ unsigned flags;int has_view,started,has_frame,seen_focused,seen_root,seen_surface,cursor_visible,home_requested,has_dots;
+ size_t cursor;uint32_t seen_current;
+ uint8_t frame[40],dots[40];BrtInput pending[32],queued;size_t pending_read,pending_count;int has_queued;
+ /* Screens: stack[0] is the root (container 0); SURFACE_SCREEN marks the ones the app draws (the
+  * root of a surface app, pushed surfaces). Events: a ring filled by bread_app_poll. */
  int widgets;struct {uint32_t id;unsigned flags;} stack[32];size_t depth;
  BreadEvent events[64];size_t event_read,event_count;int event_overflow;
  /* Value dialogs and forms answered by the last poll: kept until the next, to be read. */
  uint32_t answered[32];size_t answered_count;
 };
+enum{SURFACE_SCREEN=1u<<30}; /* internal screen flag: the app draws it (bread_app_present) */
 static char last_error[512];
 /* Only one native runtime can exist. A failed open still retains its allocation
  * until the documented deferred-close contract has completed. Retrying an open
@@ -43,8 +46,8 @@ int bread_app_probe(void){
 static int current(void *user,unsigned long epoch){
  BreadApp *self=user;BrtState s;uint32_t revision;
  return !brt_translation_revision(self->native,&revision)&&revision==self->translation_revision&&
-  !brt_state(self->native,&s)&&s.focused&&s.root_current&&!s.native_depth&&!s.focus_transition&&
-  s.generation==self->lease&&(unsigned long)s.focus_epoch==epoch;
+  !brt_state(self->native,&s)&&s.focused&&s.surface_current&&s.current==self->stack[self->depth-1].id&&
+  !s.native_depth&&!s.focus_transition&&s.generation==self->lease&&(unsigned long)s.focus_epoch==epoch;
 }
 static int translated(void *user,const char *text,int computer,unsigned char **cells,size_t *count){
  BreadApp *self=user;return bread_translation_forward(self->translation,text,computer,cells,count);
@@ -52,6 +55,7 @@ static int translated(void *user,const char *text,int computer,unsigned char **c
 static int commit(void *user,const uint8_t *cells,size_t width,unsigned long epoch){
  BreadApp *self=user;if(!current(user,epoch))return 0;
  uint8_t output[40];memcpy(output,cells,width);
+ if(self->has_dots)for(size_t i=0;i<width;i++)output[i]|=self->dots[i];
  if(self->cursor_visible&&self->cursor<width)output[self->cursor]|=0xc0;
  if(self->has_frame&&self->frame_epoch==epoch&&!memcmp(self->frame,output,width))return 1;
  if(brt_surface_write(self->native,self->lease,output,width)!=1)return 0;
@@ -67,6 +71,7 @@ BreadApp *bread_app_open(const BreadAppOptions *options){
  if(width!=20&&width!=40){error("unsupported braille width");return NULL;}
  BreadApp *self=calloc(1,sizeof *self);if(!self)return NULL;self->width=width;
  self->widgets=(options->flags&BREAD_APP_WIDGETS)!=0;self->depth=1;
+ if(!self->widgets)self->stack[0].flags=SURFACE_SCREEN;
  self->native=brt_open("/usr/lib",options->name,options->activity);
  if(!self->native){error(brt_error());free(self);return NULL;}
  fprintf(stderr,"shared app: claim stable service\n");
@@ -81,7 +86,8 @@ BreadApp *bread_app_open(const BreadAppOptions *options){
  if((!self->widgets&&brt_set_surface(self->native,&surface))||brt_start(self->native)){error(brt_error());close_failed_open(self);return NULL;}
  self->started=1;BrtState initial;
  fprintf(stderr,"shared app: ready\n");
- if(!brt_state(self->native,&initial)){self->seen_epoch=initial.focus_epoch;self->seen_focused=initial.focused;self->seen_root=initial.root_current;}
+ if(!brt_state(self->native,&initial)){self->seen_epoch=initial.focus_epoch;self->seen_focused=initial.focused;self->seen_root=initial.root_current;
+  self->seen_surface=initial.surface_current;self->seen_current=initial.current;}
  return self;
 }
 int bread_app_surface(BreadApp *self,uint64_t id,unsigned flags){
@@ -140,7 +146,7 @@ static int decode_text(BreadApp *self,BrtInput *input,const BrtState *state){
  if(!dots){input->value=' ';return 1;}
  if(dots==0x80||dots==0x40){input->kind=BRT_INPUT_COMMAND;input->command=dots==0x80?BRT_COMMAND_SELECT:BRT_COMMAND_BACKSPACE;return 1;}
  uint32_t chars[32];int count=bread_translation_backward(self->translation,dots,chars,32);if(count<=0)return 0;
- BrtState after;if(brt_state(self->native,&after)||!after.focused||!after.root_current||after.focus_epoch!=state->focus_epoch)return 0;
+ BrtState after;if(brt_state(self->native,&after)||!after.focused||!after.surface_current||after.focus_epoch!=state->focus_epoch)return 0;
  input->generation=after.generation;
  self->pending_read=0;self->pending_count=(size_t)count;self->pending_epoch=state->focus_epoch;
  for(int i=0;i<count;i++){self->pending[i]=*input;self->pending[i].value=chars[i];}
@@ -161,14 +167,16 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
  BrtState state;
  if(brt_state(self->native,&state))return -1;
  if(ready&&input->focus_epoch!=state.focus_epoch)ready=0;
- if(self->has_queued&&(!state.focused||!state.root_current||state.focus_epoch!=self->queued_epoch))self->has_queued=0;
- if(!state.focused||!state.root_current||state.focus_epoch!=self->pending_epoch)self->pending_read=self->pending_count=0;
- if(state.focus_epoch!=self->seen_epoch||state.focused!=self->seen_focused||state.root_current!=self->seen_root){
+ if(self->has_queued&&(!state.focused||!state.surface_current||state.focus_epoch!=self->queued_epoch))self->has_queued=0;
+ if(!state.focused||!state.surface_current||state.focus_epoch!=self->pending_epoch)self->pending_read=self->pending_count=0;
+ if(state.focus_epoch!=self->seen_epoch||state.focused!=self->seen_focused||state.root_current!=self->seen_root||
+    state.surface_current!=self->seen_surface||state.current!=self->seen_current){
   self->seen_epoch=state.focus_epoch;self->seen_focused=state.focused;self->seen_root=state.root_current;
-  if(ready&&state.focused&&state.root_current){self->queued=*input;self->queued_epoch=state.focus_epoch;self->has_queued=1;}
+  self->seen_surface=state.surface_current;self->seen_current=state.current;
+  if(ready&&state.focused&&state.surface_current){self->queued=*input;self->queued_epoch=state.focus_epoch;self->has_queued=1;}
   *input=(BrtInput){.kind=BRT_INPUT_STATE,.generation=state.generation,.focus_epoch=state.focus_epoch};return 1;
  }
- if(!state.focused||!state.root_current)return 0;
+ if(!state.focused||!state.surface_current)return 0;
  if(state.native_depth||state.focus_transition){
   if(ready){self->queued=*input;self->queued_epoch=input->focus_epoch;self->has_queued=1;}
   return 0;
@@ -183,18 +191,24 @@ int bread_app_state(BreadApp *self,BrtState *state){return self?brt_state(self->
 int bread_app_present(BreadApp *self,const BreadAppFrame *row,size_t *extent,size_t *occupied){
  if(extent)*extent=0;
  if(occupied)*occupied=0;
- if(!self||!row||!extent||!occupied||self->widgets)return 0;
- BrtState state;if(brt_state(self->native,&state)||!state.focused||!state.root_current||state.native_depth||state.focus_transition)return 0;
+ if(!self||!row||!extent||!occupied||!(self->stack[self->depth-1].flags&SURFACE_SCREEN))return 0;
+ BrtState state;if(brt_state(self->native,&state)||!state.focused||!state.surface_current||
+  state.current!=self->stack[self->depth-1].id||state.native_depth||state.focus_transition)return 0;
  uint32_t revision;if(brt_translation_revision(self->native,&revision))return 0;
  if(!self->has_translation_revision||self->translation_revision!=revision){
   bread_view_invalidate(self->view);self->has_frame=0;self->translation_revision=revision;self->has_translation_revision=1;
  }
  self->lease=state.generation;self->epoch=state.focus_epoch;uint8_t frame[40];
  self->cursor_visible=row->cursor_visible;self->cursor=row->cursor;
+ self->has_dots=row->dots!=NULL;if(row->dots)memcpy(self->dots,row->dots,self->width);
  return bread_view_present(self->view,row->text,row->speech_text,row->computer,row->pan,row->context,
   (unsigned long)self->epoch,frame,extent,occupied);
 }
 int bread_app_backtranslate(BreadApp *self,unsigned dots,uint32_t *text,size_t cap){return self?bread_translation_backward(self->translation,dots,text,cap):-1;}
+int bread_app_speak(BreadApp *self,const char *text){
+ if(!self||!text){error("invalid speech");return -1;}
+ int result=brt_say(self->native,text);if(result<0)error(brt_error());return result;
+}
 int bread_app_home(BreadApp *self){return self?brt_home(self->native):-1;}
 int bread_app_focus(BreadApp *self,int activity){return self?brt_focus(self->native,activity):-1;}
 static int failed(int result){if(result<0)error(brt_error());return result;}
@@ -217,6 +231,11 @@ int bread_app_push(BreadApp *self,uint32_t screen,unsigned flags){
  /* With a parent, the firmware itself closes the screen to it on Exit. */
  uint32_t parent=flags&BREAD_SCREEN_MANUAL_BACK?BRT_NO_PARENT:top(self);
  return over(self,screen,flags,brt_create_container(self->native,screen,parent,"bread screen"));
+}
+int bread_app_push_surface(BreadApp *self,uint32_t screen,unsigned flags){
+ if(!room(self))return -1;
+ if(flags&~15u){error("invalid surface flags");return -1;}
+ return over(self,screen,SURFACE_SCREEN,brt_create_surface(self->native,screen,top(self),flags));
 }
 int bread_app_message(BreadApp *self,uint32_t screen,const char *text,unsigned timeout_ms,int feedback){
  if(!room(self))return -1;

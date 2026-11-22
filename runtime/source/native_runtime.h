@@ -7,8 +7,11 @@ extern "C" {
 #endif
 typedef struct BrtRuntime BrtRuntime;
 typedef struct { uint32_t id; const char *label; } BrtRow;
+/* surface_current: the current container is a surface (the root in surface mode, or one made by
+ * brt_create_surface); current: its id, or BRT_NO_PARENT when it is not one of the app's. */
 typedef struct { uint64_t generation; int focused; int root_current;
-    unsigned native_depth, focus_transition; uint64_t focus_epoch; } BrtState;
+    unsigned native_depth, focus_transition; uint64_t focus_epoch;
+    int surface_current; uint32_t current; } BrtState;
 enum BrtSurfaceFlags { BRT_CAN_BACK=1, BRT_DISMISS_ANY=2, BRT_RAW_TERMINAL=4, BRT_EDITING=8 };
 typedef struct { unsigned flags; } BrtSurfaceOptions;
 enum BrtInputKind { BRT_INPUT_COMMAND=1, BRT_INPUT_TEXT=2, BRT_INPUT_RAW=3, BRT_INPUT_STATE=4,
@@ -281,6 +284,15 @@ int brt_poll_input(BrtRuntime *, int milliseconds, BrtInput *);
 /* 1 applied, 0 deferred/stale, -1 invalid/error. No native RPC holds a state lock. */
 int brt_surface_write(BrtRuntime *, uint64_t lease, const uint8_t *cells, size_t width);
 int brt_speak(BrtRuntime *, uint64_t lease, const char *text);
+/* Speak TEXT now, interrupting the firmware's speech, while any of the app's containers is current
+ * in the foreground (not only a surface): 1 spoken, 0 not now (in the background, during a
+ * transition or a native callback), -1 error. Silent on a model without text-to-speech. */
+int brt_say(BrtRuntime *, const char *text);
+/* A surface pushed over PARENT (see brt_set_surface): an empty Container whose keys arrive from
+ * brt_poll_input and whose display brt_surface_write draws while it is current, as for the root in
+ * surface mode. FLAGS are BrtSurfaceFlags. Exit closes it to PARENT (reported CLOSED) unless
+ * BRT_CAN_BACK makes Exit a BRT_COMMAND_BACK input; it holds no rows or widgets. */
+int brt_create_surface(BrtRuntime *, uint32_t id, uint32_t parent, unsigned flags);
 int brt_home(BrtRuntime *);
 int brt_focus(BrtRuntime *, int activity);
 int brt_poll(BrtRuntime *, int milliseconds, uint32_t *activated_row);

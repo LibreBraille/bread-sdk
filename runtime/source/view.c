@@ -85,6 +85,7 @@ static int translate(BreadView *view,const char *text,int computer,
     uint32_t *scalars=NULL;size_t n=0;
     if(bread_text_decode(text,&scalars,&n)<0)return 0;
     free(scalars);
+    if(!n)return 1; /* empty text: no cells (a frame drawn by its dot overlay alone) */
     int good=view->backend.translate(view->backend.user,text,computer,cells,count);
     int current=is_current(view,generation);
     if(!good||!current||*count>BREAD_CELL_LIMIT||(*count&&!*cells)||(!*count&&n)) {

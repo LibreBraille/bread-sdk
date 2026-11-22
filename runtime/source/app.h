@@ -8,21 +8,34 @@ typedef struct BreadApp BreadApp;
 #define BREAD_APP_ABI_VERSION 2
 unsigned bread_app_abi_version(void);
 /* BREAD_APP_WIDGETS: the root screen (0) is a list of native rows and widgets instead of the
- * braille surface; bread_app_surface/present do not apply to it. */
+ * braille surface; bread_app_surface does not apply to it. Either kind of app can push surface
+ * screens (bread_app_push_surface). */
 enum {BREAD_APP_WIDGETS=1};
 typedef struct {const char *name,*service_name;int activity;size_t width;unsigned flags;} BreadAppOptions;
-/* One line of the braille surface, for apps that draw their own text (a terminal). Progress and
- * status belong in widgets (a wait screen, progress or status rows), not in the surface. */
+/* One line of a surface, for screens the app draws itself (a terminal, a game, a custom control).
+ * TEXT is translated with the user's braille settings (COMPUTER: computer braille) and panned by
+ * PAN cells; SPEECH_TEXT (NULL: TEXT, "": silent) is spoken when it changes or CONTEXT does.
+ * Progress and status belong in widgets (a wait screen, progress or status rows). */
 typedef struct {const char *text,*speech_text;int computer;size_t pan;unsigned long context;
  /* Cursor is a cell offset on the display; cursor_visible marks it with dots 7 and 8. */
- size_t cursor;int cursor_visible;} BreadAppFrame;
+ size_t cursor;int cursor_visible;
+ /* NULL, or one byte per display cell (the full width, bread_app_cells): dots added to that cell
+  * after translation and panning (bit 0 dot 1 ... bit 7 dot 8), to mark a selection or draw raw
+  * cells. With TEXT "" the frame is these cells alone. */
+ const uint8_t *dots;} BreadAppFrame;
 int bread_app_cells(void);
 int bread_app_probe(void);
 BreadApp *bread_app_open(const BreadAppOptions *);
 int bread_app_surface(BreadApp *,uint64_t view_id,unsigned flags);
 int bread_app_poll(BreadApp *,int milliseconds,BrtInput *);
 int bread_app_state(BreadApp *,BrtState *);
+/* Draw the top screen when it is a surface (the root of a surface app, or a pushed surface) and
+ * the app is in the foreground: 1 shown, 0 not now (draw again after the next state change). */
 int bread_app_present(BreadApp *,const BreadAppFrame *,size_t *extent,size_t *occupied);
+/* Speak TEXT now, interrupting other speech, from any screen while the app is in the foreground:
+ * 1 spoken, 0 not now, -1 error. For what a screen's own text does not say ("selected"); a
+ * surface's frame speech and the native widgets' speech are automatic. */
+int bread_app_speak(BreadApp *,const char *text);
 int bread_app_backtranslate(BreadApp *,unsigned dots,uint32_t *,size_t);
 int bread_app_home(BreadApp *);
 /* Move focus to another menu activity, such as a packaged application. */
@@ -39,6 +52,12 @@ int bread_app_focus(BreadApp *,int activity);
  * when it is uncovered, as for any focus change. */
 enum {BREAD_SCREEN_MANUAL_BACK=1};
 int bread_app_push(BreadApp *,uint32_t screen,unsigned flags);
+/* A surface screen: the app draws it with bread_app_present and gets its keys from bread_app_poll,
+ * as on a surface root, while it is the top screen; it has no rows or widgets. FLAGS are
+ * BrtSurfaceFlags (BRT_CAN_BACK, BRT_DISMISS_ANY, BRT_RAW_TERMINAL, BRT_EDITING). Exit closes it
+ * (BREAD_EVENT_CLOSED) unless BRT_CAN_BACK makes Exit a BRT_COMMAND_BACK input for the app. A
+ * state change (BRT_INPUT_STATE) from bread_app_poll means draw the top screen again. */
+int bread_app_push_surface(BreadApp *,uint32_t screen,unsigned flags);
 /* A message: one row of text, dismissed by any key but panning, or after TIMEOUT_MS (0: never).
  * FEEDBACK is a firmware sound played as it shows (0 none, 6 error beep, 19 completed...). */
 int bread_app_message(BreadApp *,uint32_t screen,const char *text,unsigned timeout_ms,int feedback);
