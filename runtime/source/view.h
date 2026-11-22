@@ -25,26 +25,20 @@ typedef struct {
 BreadView *bread_view_new(const BreadViewBackend *backend,size_t width);
 /* 1 = committed while current, 0 = deferred/failed. frame has width bytes.
  * extent counts translated cells; occupied counts only visible text cells,
- * excluding padding and progress. pan is a translated-cell offset.
- * speech_text NULL uses text; "" suppresses speech; a field label can be
- * supplied independently of its visible value to suppress editing echoes.
- * Speech deduplicates by committed speech text/context/generation. Panning,
- * spinner, percentage and editing values with an unchanged field label stay
- * quiet; changed speech text can announce an updated stage in the same context.
- * busy reserves two cells: a blank after visible translated text, then an
- * 8 Hz spinner. An empty viewport puts the spinner in its first cell.
- * percent < 0 hides percentage; 0..100 shows a
- * pinned computer-braille "  0%" through "100%"; larger values clamp to 100.
- * Percentage has a preceding blank separate from the inline spinner.
+ * excluding padding. pan is a translated-cell offset.
+ * speech_text NULL uses text; "" suppresses speech; it can differ from the
+ * visible text, for example to keep a changing value quiet.
+ * Speech deduplicates by committed speech text/context/generation: panning and
+ * an unchanged speech text stay quiet; changed speech text is announced again
+ * in the same context.
  * All methods run on the host's UI thread. Translation/display/speech stop
  * when current() reports a stale generation or loss of focus. */
 int bread_view_present(BreadView *view,const char *text,const char *speech_text,
                        int computer,size_t pan,unsigned long context,
-                       unsigned long generation,int busy,int percent,
+                       unsigned long generation,
                        uint8_t *frame,size_t *extent,size_t *occupied);
-size_t bread_view_content_width(const BreadView *view,int busy,int percent);
 /* Visible translated text cells in the frame being committed. Available to
- * backend commit callbacks; excludes padding/progress and is zero on failure. */
+ * backend commit callbacks; excludes padding and is zero on failure. */
 size_t bread_view_occupied(const BreadView *view);
 void bread_view_invalidate(BreadView *view);
 void bread_view_free(BreadView *view);

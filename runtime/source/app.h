@@ -11,9 +11,10 @@ unsigned bread_app_abi_version(void);
  * braille surface; bread_app_surface/present do not apply to it. */
 enum {BREAD_APP_WIDGETS=1};
 typedef struct {const char *name,*service_name;int activity;size_t width;unsigned flags;} BreadAppOptions;
-typedef struct {const char *text,*speech_text;int computer;size_t pan;unsigned long context;int busy,percent;
- /* Cursor is a visible cell offset. Idle frames allow the content viewport;
-  * busy frames restrict it to actual translated text, excluding indicators. */
+/* One line of the braille surface, for apps that draw their own text (a terminal). Progress and
+ * status belong in widgets (a wait screen, progress or status rows), not in the surface. */
+typedef struct {const char *text,*speech_text;int computer;size_t pan;unsigned long context;
+ /* Cursor is a cell offset on the display; cursor_visible marks it with dots 7 and 8. */
  size_t cursor;int cursor_visible;} BreadAppFrame;
 int bread_app_cells(void);
 int bread_app_probe(void);
@@ -22,7 +23,6 @@ int bread_app_surface(BreadApp *,uint64_t view_id,unsigned flags);
 int bread_app_poll(BreadApp *,int milliseconds,BrtInput *);
 int bread_app_state(BreadApp *,BrtState *);
 int bread_app_present(BreadApp *,const BreadAppFrame *,size_t *extent,size_t *occupied);
-size_t bread_app_content_width(BreadApp *,int busy,int percent);
 int bread_app_backtranslate(BreadApp *,unsigned dots,uint32_t *,size_t);
 int bread_app_home(BreadApp *);
 /* Move focus to another menu activity, such as a packaged application. */

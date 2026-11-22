@@ -9,7 +9,7 @@ struct BreadApp {
  BrtRuntime *native;BreadTranslation *translation;BreadView *view;size_t width;
  uint64_t lease,epoch,view_id,frame_epoch,seen_epoch,pending_epoch,queued_epoch;
  uint32_t translation_revision;int has_translation_revision;
- unsigned flags;int has_view,started,has_frame,seen_focused,seen_root,cursor_visible,home_requested,busy;size_t cursor,cursor_limit;
+ unsigned flags;int has_view,started,has_frame,seen_focused,seen_root,cursor_visible,home_requested;size_t cursor;
  uint8_t frame[40];BrtInput pending[32],queued;size_t pending_read,pending_count;int has_queued;
  /* Screens: stack[0] is the root (container 0). Events: a ring filled by bread_app_poll. */
  int widgets;struct {uint32_t id;unsigned flags;} stack[32];size_t depth;
@@ -37,8 +37,7 @@ int bread_app_probe(void){
  if(!brt_probe("/usr/lib")){error(brt_error());return 0;}
  BreadTranslation *t=bread_translation_open();if(!t){error("translator connection failed");return 0;}
  unsigned char *cells=NULL;size_t count=0;
- int good=bread_translation_forward(t,"Package manager",0,&cells,&count)&&count>0;free(cells);cells=NULL;
- if(good)good=bread_translation_forward(t,"100%",1,&cells,&count)&&count==4;
+ int good=bread_translation_forward(t,"Package manager",0,&cells,&count)&&count>0;
  free(cells);bread_translation_close(t);return good;
 }
 static int current(void *user,unsigned long epoch){
@@ -53,9 +52,7 @@ static int translated(void *user,const char *text,int computer,unsigned char **c
 static int commit(void *user,const uint8_t *cells,size_t width,unsigned long epoch){
  BreadApp *self=user;if(!current(user,epoch))return 0;
  uint8_t output[40];memcpy(output,cells,width);
- size_t cursor_limit=self->cursor_limit;
- if(self->busy){size_t occupied=bread_view_occupied(self->view);if(occupied<cursor_limit)cursor_limit=occupied;}
- if(self->cursor_visible&&self->cursor<cursor_limit)output[self->cursor]|=0xc0;
+ if(self->cursor_visible&&self->cursor<width)output[self->cursor]|=0xc0;
  if(self->has_frame&&self->frame_epoch==epoch&&!memcmp(self->frame,output,width))return 1;
  if(brt_surface_write(self->native,self->lease,output,width)!=1)return 0;
  memcpy(self->frame,output,width);self->frame_epoch=epoch;self->has_frame=1;return 1;
@@ -183,7 +180,6 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
  return decode_text(self,input,&state);
 }
 int bread_app_state(BreadApp *self,BrtState *state){return self?brt_state(self->native,state):-1;}
-size_t bread_app_content_width(BreadApp *self,int busy,int percent){return self?bread_view_content_width(self->view,busy,percent):0;}
 int bread_app_present(BreadApp *self,const BreadAppFrame *row,size_t *extent,size_t *occupied){
  if(extent)*extent=0;
  if(occupied)*occupied=0;
@@ -194,10 +190,9 @@ int bread_app_present(BreadApp *self,const BreadAppFrame *row,size_t *extent,siz
   bread_view_invalidate(self->view);self->has_frame=0;self->translation_revision=revision;self->has_translation_revision=1;
  }
  self->lease=state.generation;self->epoch=state.focus_epoch;uint8_t frame[40];
- self->cursor_visible=row->cursor_visible;self->cursor=row->cursor;self->busy=row->busy!=0;
- self->cursor_limit=bread_view_content_width(self->view,row->busy,row->percent);
+ self->cursor_visible=row->cursor_visible;self->cursor=row->cursor;
  return bread_view_present(self->view,row->text,row->speech_text,row->computer,row->pan,row->context,
-  (unsigned long)self->epoch,row->busy,row->percent,frame,extent,occupied);
+  (unsigned long)self->epoch,frame,extent,occupied);
 }
 int bread_app_backtranslate(BreadApp *self,unsigned dots,uint32_t *text,size_t cap){return self?bread_translation_backward(self->translation,dots,text,cap):-1;}
 int bread_app_home(BreadApp *self){return self?brt_home(self->native):-1;}
