@@ -252,6 +252,11 @@ int brt_choice_value(BrtRuntime *, uint32_t container, uint32_t id);
  * from the first changed word on ("46%" after "Downloading 45%"); focusing the row again speaks
  * it whole. It starts doing so once the row's speech has finished playing after it was shown. */
 enum BrtStatusFlags { BRT_STATUS_DIFF = 1 };
+/* A progress row (the firmware's LoadingPrompt) in a list, for a background task: LABEL with, by
+ * FLAGS (BRT_WAIT_PERCENT, BRT_WAIT_STEP as for brt_create_wait), a percentage and current step.
+ * Update it with brt_update_progress; it does not take Enter. */
+int brt_add_progress(BrtRuntime *, uint32_t container, uint32_t id, const char *label, unsigned flags);
+int brt_update_progress(BrtRuntime *, uint32_t container, uint32_t id, unsigned done, unsigned total, const char *step);
 int brt_add_status(BrtRuntime *, uint32_t container, uint32_t id, const char *text, unsigned flags);
 /* ANNOUNCE != 0: if the row is focused it redraws and speaks the new text now (every time: the
  * firmware's 5 s limit on re-speaking a row is reset first). 0: a focused row redraws silently. */

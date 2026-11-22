@@ -106,6 +106,10 @@ int bread_app_set_choice(BreadApp *,uint32_t screen,uint32_t id,size_t index);
 int bread_app_choice_value(BreadApp *,uint32_t screen,uint32_t id);
 /* Status rows (see brt_add_status): FLAGS BRT_STATUS_DIFF; ANNOUNCE speaks a focused row's update. */
 int bread_app_add_status(BreadApp *,uint32_t screen,uint32_t id,const char *text,unsigned flags);
+/* A progress row (see brt_add_progress): FLAGS BRT_WAIT_PERCENT, BRT_WAIT_STEP; update it with
+ * bread_app_update_progress (STEP may be NULL to leave the step unchanged). */
+int bread_app_add_progress(BreadApp *,uint32_t screen,uint32_t id,const char *label,unsigned flags);
+int bread_app_update_progress(BreadApp *,uint32_t screen,uint32_t id,unsigned done,unsigned total,const char *step);
 int bread_app_set_status(BreadApp *,uint32_t screen,uint32_t id,const char *text,int announce);
 /* A toast from the firmware's notification centre, shown over whatever is current, also while
  * the app is in the background (see brt_toast): FLAGS BRT_TOAST_FLUSH, BRT_TOAST_LOG. */

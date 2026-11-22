@@ -287,6 +287,8 @@ int bread_app_set_choice(BreadApp *self,uint32_t screen,uint32_t id,size_t index
 int bread_app_choice_value(BreadApp *self,uint32_t screen,uint32_t id){NATIVE(brt_choice_value(self->native,screen,id));}
 int bread_app_add_status(BreadApp *self,uint32_t screen,uint32_t id,const char *text,unsigned flags){NATIVE(brt_add_status(self->native,screen,id,text,flags));}
 int bread_app_set_status(BreadApp *self,uint32_t screen,uint32_t id,const char *text,int announce){NATIVE(brt_set_status(self->native,screen,id,text,announce));}
+int bread_app_add_progress(BreadApp *self,uint32_t screen,uint32_t id,const char *label,unsigned flags){NATIVE(brt_add_progress(self->native,screen,id,label,flags));}
+int bread_app_update_progress(BreadApp *self,uint32_t screen,uint32_t id,unsigned done,unsigned total,const char *step){NATIVE(brt_update_progress(self->native,screen,id,done,total,step));}
 int bread_app_set_wait(BreadApp *self,uint32_t screen,const char *message){NATIVE(brt_set_wait(self->native,screen,message));}
 int bread_app_progress(BreadApp *self,uint32_t screen,unsigned done,unsigned total){NATIVE(brt_set_progress(self->native,screen,done,total));}
 int bread_app_step(BreadApp *self,uint32_t screen,const char *text){NATIVE(brt_set_step(self->native,screen,text));}

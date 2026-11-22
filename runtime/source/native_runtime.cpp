@@ -123,6 +123,7 @@ struct BrtRuntime {
     /* value is the last committed text (Enter in edit mode, or brt_set_text), not keystrokes. */
     struct Text { void *prompt; uint32_t id; std::string value; Shared ref; };
     struct Choice { void *prompt; uint32_t id; size_t index; Shared ref; };
+    struct Progress { void *prompt; uint32_t id; Shared ref; };
     /* A status row: a plain Prompt (or DiffPrompt), shown and spoken, never activated. */
     struct Status { void *prompt; uint32_t id; bool diff; Shared ref; };
     using Clock = std::chrono::steady_clock;
@@ -154,6 +155,7 @@ struct BrtRuntime {
         std::vector<Text> texts;
         std::vector<Choice> choices;
         std::vector<Status> statuses;
+        std::vector<Progress> progresses;   // standalone LoadingPrompt rows
         std::vector<void*> order;       // every row's prompt (actions and widgets), as displayed
         unsigned timeout_ms = 0;        // message: dismissed this long after it is shown (0: never)
         int feedback = 0;               // message/question: FeedbackType sound played when shown
@@ -176,7 +178,7 @@ struct BrtRuntime {
     /* What the queue will produce, so requests can be validated when they are made: each list
      * container's rows (action rows and widgets) in display order. Widget ids are unique within
      * a container. */
-    enum class Kind { Action, Toggle, Text, Choice, Status };
+    enum class Kind { Action, Toggle, Text, Choice, Status, Progress };
     struct Projected { Kind kind; uint32_t id; size_t count; };
     struct ProjectedContainer { uint64_t serial; uint32_t id; ContainerKind kind; uint32_t parent;
                                 std::vector<Projected> items; };
@@ -806,7 +808,9 @@ struct BrtRuntime {
         for (auto &text : node.texts) retired.emplace_back(std::move(text.ref), now);
         for (auto &choice : node.choices) retired.emplace_back(std::move(choice.ref), now);
         for (auto &status : node.statuses) retired.emplace_back(std::move(status.ref), now);
+        for (auto &pr : node.progresses) retired.emplace_back(std::move(pr.ref), now);
         node.actions.clear(); node.toggles.clear(); node.texts.clear(); node.choices.clear(); node.statuses.clear();
+        node.progresses.clear();
         for (void *prompt : node.order) if (prompt == last_focus) last_focus = nullptr;
         node.order.clear();
     }
@@ -835,6 +839,7 @@ struct BrtRuntime {
         for (const auto &t : node.texts) if (t.prompt == prompt) { id = t.id; return true; }
         for (const auto &c : node.choices) if (c.prompt == prompt) { id = c.id; return true; }
         for (const auto &t : node.statuses) if (t.prompt == prompt) { id = t.id; return true; }
+        for (const auto &pr : node.progresses) if (pr.prompt == prompt) { id = pr.id; return true; }
         return false;
     }
     /* The device's context-menu key, which neither the list nor its row handled, on the key thread.
@@ -1397,6 +1402,7 @@ struct BrtRuntime {
                 }
             };
             take(node.actions); take(node.toggles); take(node.texts); take(node.choices); take(node.statuses);
+            take(node.progresses);
             node.order.erase(std::remove(node.order.begin(), node.order.end(), p), node.order.end());
             if (last_focus == p) last_focus = nullptr;
         }
@@ -1758,20 +1764,44 @@ struct BrtRuntime {
     }
     /* Its LoadingPrompt's work to do and work done (setTotalWorkToDo / setTotalWorkDone), as
      * SystemSettings reports a download's progress. */
-    void set_progress_now(Container &node, int done, int total) {
-        void *prompt = progress_row(node);
+    void set_progress_now(Container &node, int done, int total) { loading_progress(progress_row(node), done, total); }
+    void loading_progress(void *prompt, int done, int total) {
         symbol<void(*)(void*,int)>(libraries[0], "_ZN13LoadingPrompt16setTotalWorkToDoEi")(prompt, total);
         symbol<void(*)(void*,int)>(libraries[0], "_ZN13LoadingPrompt16setTotalWorkDoneEi")(prompt, done);
     }
-    /* Its LoadingPrompt's current step (setCurrentStepLabel). */
-    void set_step_now(Container &node, const std::string &text) {
-        void *prompt = progress_row(node);
+    /* A LoadingPrompt's current step (setCurrentStepLabel). */
+    void set_step_now(Container &node, const std::string &text) { loading_step(progress_row(node), text); }
+    void loading_step(void *prompt, const std::string &text) {
         if (profile->hwlabel)
             symbol<void(*)(void*,const void*)>(libraries[0], "_ZN13LoadingPrompt19setCurrentStepLabelERK7HWLabel")(prompt, make_hwlabel(text.c_str()));
         else    /* 2.6 joins the step to the message as is; 3.1 joins label segments with a space */
             symbol<void(*)(void*,const std::string&)>(libraries[0],
                 "_ZN13LoadingPrompt19setCurrentStepLabelERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")
                 (prompt, text.empty() || text.back() == ' ' ? text : text + ' ');
+    }
+    /* A standalone LoadingPrompt row in a list (not the wait screen's), for a background task's
+     * progress. Built like the wait screen's, added like a status row; updated by its id. */
+    void add_progress_now(Container &node, uint32_t id, const std::string &label_text, unsigned flags) {
+        if (!profile->loading_bytes) throw std::runtime_error("progress row unavailable for this firmware profile");
+        bool percent = flags & BRT_WAIT_PERCENT, steps = flags & BRT_WAIT_STEP;
+        void *p = ::operator new(profile->loading_bytes);
+        try {
+            if (profile->hwlabel)
+                symbol<void*(*)(void*,void*,const void*,int,bool,bool)>(libraries[0], "_ZN13LoadingPromptC1EP9ContainerRK7HWLabelibb")
+                    (p, node.native.get(), make_hwlabel(label_text.c_str()), 0, percent, steps);
+            else
+                symbol<void*(*)(void*,void*,Shared,int,bool,bool)>(libraries[0], "_ZN13LoadingPromptC1EP9ContainerSt10shared_ptrI5LabelEibb")
+                    (p, node.native.get(), label(label_text.c_str()), 0, percent, steps);
+        }
+        catch (...) { ::operator delete(p); throw; }
+        *static_cast<void***>(p) = text_table(p);   // onFocus hook, like any field; its deleting dtor is word 4
+        Shared prompt(p, [](void *v){ dispose(v, 2); });
+        if (flags & BRT_WAIT_PERCENT) loading_progress(p, 0, 1);   // none done = 1%, as the wait screen
+        add_prompt(node, prompt, [&] { node.progresses.push_back({p, id, prompt}); });
+    }
+    void *progress_prompt(Container &node, uint32_t id) {
+        for (const auto &pr : node.progresses) if (pr.id == id) return pr.prompt;
+        throw std::runtime_error("unknown progress row id");
     }
     void *progress_row(Container &node) {
         void *prompt = *reinterpret_cast<void**>(static_cast<char*>(node.native.get()) + profile->wait_progress);
@@ -1976,6 +2006,7 @@ struct BrtRuntime {
         for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
             auto &node = **it;
             node.actions.clear(); node.toggles.clear(); node.texts.clear(); node.choices.clear(); node.statuses.clear();
+            node.progresses.clear();
         }
         retired.clear();
         while (nodes.size() > 1) nodes.pop_back();   // created Containers, newest first
@@ -2391,6 +2422,36 @@ extern "C" int brt_create_ask_choice(BrtRuntime *self, uint32_t id, uint32_t par
         return create_container(self, id, ContainerKind::AskChoice, parent,
                                 [self, id, parent, text = std::string(name), copy = std::move(copy), initial](uint64_t serial) {
             self->create_ask_choice_now(serial, id, parent, text, copy, initial);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_add_progress(BrtRuntime *self, uint32_t container, uint32_t id, const char *label, unsigned flags) {
+    try {
+        error.clear();
+        if (!self || !label || (flags & ~unsigned(BRT_WAIT_PERCENT | BRT_WAIT_STEP))) throw std::runtime_error("invalid progress row");
+        self->check();
+        if (!self->profile->loading_bytes) throw std::runtime_error("progress row unavailable for this firmware profile");
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &) { self->project(container, Kind::Progress, id); });
+        return self->enqueue_on(serial, [self, id, text = std::string(label), flags](const std::shared_ptr<Container> &node) {
+            self->add_progress_now(*node, id, text, flags);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+/* Update a progress row's work (DONE of TOTAL, shown as a percentage) and, when STEP is not null,
+ * its current step. */
+extern "C" int brt_update_progress(BrtRuntime *self, uint32_t container, uint32_t id, unsigned done, unsigned total, const char *step) {
+    try {
+        error.clear();
+        if (!self || !total || done > total || total > INT32_MAX) throw std::runtime_error("invalid progress");
+        self->check();
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &) {
+            if (!self->projected(container, Kind::Progress, id)) throw std::runtime_error("unknown progress row id");
+        });
+        return self->enqueue_on(serial, [self, id, done, total, step = step ? std::string(step) : std::string(), set = step != nullptr]
+                                (const std::shared_ptr<Container> &node) {
+            void *p = self->progress_prompt(*node, id);
+            self->loading_progress(p, static_cast<int>(done), static_cast<int>(total));
+            if (set) self->loading_step(p, step);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
