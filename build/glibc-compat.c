@@ -19,12 +19,14 @@ extern void *old_dlsym(void *, const char *);
 extern int old_dlclose(void *);
 extern char *old_dlerror(void);
 extern int old_dladdr(const void *, Dl_info *);
+extern int old_dladdr1(const void *, Dl_info *, void **, int);
 __asm__(".symver old_start,__libc_start_main@GLIBC_2.4");
 __asm__(".symver old_dlopen,dlopen@GLIBC_2.4");
 __asm__(".symver old_dlsym,dlsym@GLIBC_2.4");
 __asm__(".symver old_dlclose,dlclose@GLIBC_2.4");
 __asm__(".symver old_dlerror,dlerror@GLIBC_2.4");
 __asm__(".symver old_dladdr,dladdr@GLIBC_2.4");
+__asm__(".symver old_dladdr1,dladdr1@GLIBC_2.4");
 
 #ifndef BREAD_RUNTIME_SHARED
 extern void _init(void);
@@ -49,3 +51,4 @@ COMPAT_VIS void *__wrap_dlsym(void *handle, const char *name) { return old_dlsym
 COMPAT_VIS int __wrap_dlclose(void *handle) { return old_dlclose(handle); }
 COMPAT_VIS char *__wrap_dlerror(void) { return old_dlerror(); }
 COMPAT_VIS int __wrap_dladdr(const void *address, Dl_info *info) { return old_dladdr(address, info); }
+COMPAT_VIS int __wrap_dladdr1(const void *address, Dl_info *info, void **extra, int flags) { return old_dladdr1(address, info, extra, flags); }

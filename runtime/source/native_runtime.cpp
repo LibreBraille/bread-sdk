@@ -165,7 +165,10 @@ struct BrtRuntime {
         Shared editor_ref;
         uint64_t closed_key = UINT64_MAX;   // the key during which the runtime closed it (key_serial)
     };
-    std::vector<std::shared_ptr<Container>> nodes{std::make_shared<Container>()};
+    /* shared_ptr(new ...) not make_shared: the fused make_shared control block pulls in
+     * std::_Sp_make_shared_tag::_S_eq@GLIBCXX_3.4.26, a symbol the device's libstdc++ 6.0.24 lacks
+     * (check-target-abi caps GLIBCXX at 3.4.21). A separate control block keeps the ABI in range. */
+    std::vector<std::shared_ptr<Container>> nodes{std::shared_ptr<Container>(new Container())};
     BrtRuntime() { nodes.front()->serial = 1; }
     /* Live updates. Mutations are queued and applied on the opening thread whenever no native
      * callback is in flight (flush). Prompts and containers removed stay alive here for a grace
@@ -1451,7 +1454,7 @@ struct BrtRuntime {
         return container;
     }
     std::shared_ptr<Container> new_node(uint64_t serial, uint32_t id, ContainerKind kind, uint32_t parent_id) {
-        auto node = std::make_shared<Container>();
+        auto node = std::shared_ptr<Container>(new Container());   /* not make_shared: see nodes{} init */
         node->serial = serial; node->id = id; node->kind = kind;
         if (parent_id != BRT_NO_PARENT) {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
