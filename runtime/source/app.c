@@ -169,8 +169,16 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
  if(ready&&input->focus_epoch!=state.focus_epoch)ready=0;
  if(self->has_queued&&(!state.focused||!state.surface_current||state.focus_epoch!=self->queued_epoch))self->has_queued=0;
  if(!state.focused||!state.surface_current||state.focus_epoch!=self->pending_epoch)self->pending_read=self->pending_count=0;
- if(state.focus_epoch!=self->seen_epoch||state.focused!=self->seen_focused||state.root_current!=self->seen_root||
-    state.surface_current!=self->seen_surface||state.current!=self->seen_current){
+ int changed=state.focus_epoch!=self->seen_epoch||state.focused!=self->seen_focused||state.root_current!=self->seen_root||
+    state.surface_current!=self->seen_surface||state.current!=self->seen_current;
+ /* Report a state change only once the firmware has settled (no native callback in flight, no focus
+  * transition), when the app can draw: reported earlier, an app that draws on STATE would be refused
+  * by bread_app_present and never told again. Until then keep the change, and any key, for later. */
+ if(changed&&(state.native_depth||state.focus_transition)){
+  if(ready){self->queued=*input;self->queued_epoch=input->focus_epoch;self->has_queued=1;}
+  return 0;
+ }
+ if(changed){
   self->seen_epoch=state.focus_epoch;self->seen_focused=state.focused;self->seen_root=state.root_current;
   self->seen_surface=state.surface_current;self->seen_current=state.current;
   if(ready&&state.focused&&state.surface_current){self->queued=*input;self->queued_epoch=state.focus_epoch;self->has_queued=1;}
