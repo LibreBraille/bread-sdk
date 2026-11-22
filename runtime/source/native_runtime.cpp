@@ -164,7 +164,8 @@ struct BrtRuntime {
         void *editor = nullptr;         // editor: its MultilineEditPrompt (kept alive by editor_ref)
         Shared editor_ref;
         uint64_t closed_key = UINT64_MAX;   // the key during which the runtime closed it (key_serial)
-    };
+        bool can_back = false;          // a parentless (root) list that handles Exit itself (reports
+    };                                  // BACK and stays open) instead of letting the app close
     /* shared_ptr(new ...) not make_shared: the fused make_shared control block pulls in
      * std::_Sp_make_shared_tag::_S_eq@GLIBCXX_3.4.26, a symbol the device's libstdc++ 6.0.24 lacks
      * (check-target-abi caps GLIBCXX at 3.4.21). A separate control block keeps the ABI in range. */
@@ -398,6 +399,10 @@ struct BrtRuntime {
                     handled = self->original_root_key(container, event);
                     if (node) self->after_native_key(node, container, handled, event);
                     if (!handled && node) handled = self->menu_key(node, event);
+                    /* A can_back root keeps its own Exit (reported as BACK by after_native_key): mark
+                     * it handled so the firmware does not close the app to the device menu. */
+                    if (!handled && node && !node->parent && node->can_back && self->is_exit(event))
+                        handled = true;
                 }
             }
         }
@@ -529,6 +534,8 @@ struct BrtRuntime {
                 if (node->kind == ContainerKind::Form) form_cancelled(node);
                 else report({BRT_EVENT_CLOSED, node->id, 0, BRT_CLOSED_BY_USER});
             } else if (!handled && !node->parent && is_exit(event)) {
+                /* Always the app's to handle (SDK maps EXIT -> BREAD_EVENT_BACK). A can_back root
+                 * then keeps the app open (root_key marks it handled); otherwise the app closes. */
                 report({BRT_EVENT_EXIT, node->id, 0, 0});
             }
         } catch (...) {}
@@ -2224,6 +2231,20 @@ extern "C" int brt_set_toggle(BrtRuntime *self, uint32_t container, uint32_t id,
         });
         return self->enqueue_on(serial, [self, id, on = state != 0](const std::shared_ptr<Container> &node) {
             self->set_toggle_now(*node, id, on);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+/* Whether this list, when it is the root (parentless), handles Exit itself -- reported as
+ * BRT_EVENT_EXIT (-> BREAD_EVENT_BACK) while the app stays open, instead of the firmware closing the
+ * app to the device menu. An app that renders its own pages on the root list sets this on the pages
+ * it can go back from, and clears it on its top page (where Exit should leave the app). */
+extern "C" int brt_set_can_back(BrtRuntime *self, uint32_t container, int can_back) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid container");
+        self->check();
+        uint64_t serial = on_list(self, container, [](BrtRuntime::ProjectedContainer &) {});
+        return self->enqueue_on(serial, [self, on = can_back != 0](const std::shared_ptr<Container> &node) {
+            node->can_back = on;
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }

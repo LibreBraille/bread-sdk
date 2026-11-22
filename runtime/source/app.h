@@ -95,6 +95,9 @@ int bread_app_label(BreadApp *,uint32_t screen,size_t row,const char *text);
 int bread_app_insert_row(BreadApp *,uint32_t screen,size_t index,uint32_t id,const char *label);
 int bread_app_remove_row(BreadApp *,uint32_t screen,size_t index);
 int bread_app_cursor(BreadApp *,uint32_t screen,size_t row);
+/* Whether Exit on the ROOT list goes back (app handles it, stays open) or leaves the app (default
+ * on the top page). An app rendering its own pages on the root list sets this per page. */
+int bread_app_can_back(BreadApp *,uint32_t screen,int can_back);
 int bread_app_add_toggle(BreadApp *,uint32_t screen,uint32_t id,const char *label,const char *on,const char *off,int initial);
 int bread_app_set_toggle(BreadApp *,uint32_t screen,uint32_t id,int state);
 int bread_app_toggle_state(BreadApp *,uint32_t screen,uint32_t id);

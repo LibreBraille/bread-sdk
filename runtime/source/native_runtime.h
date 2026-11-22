@@ -264,6 +264,8 @@ int brt_set_status(BrtRuntime *, uint32_t container, uint32_t id, const char *te
 /* Put the cursor on row INDEX (0-based in display order: the action rows, then appended
  * widgets in the order added). When the container is showing, the row is shown and announced. */
 int brt_set_cursor(BrtRuntime *, uint32_t container, size_t index);
+/* A root (parentless) list that handles Exit itself (BRT_EVENT_EXIT, app stays) vs lets the app close. */
+int brt_set_can_back(BrtRuntime *, uint32_t container, int can_back);
 /* Current state of a toggle row by id: 1 = first/on, 0 = second/off, -1 unknown/error.
  * Reflects applied updates only. */
 int brt_toggle_state(BrtRuntime *, uint32_t container, uint32_t id);

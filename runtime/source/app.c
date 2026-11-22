@@ -274,6 +274,7 @@ int bread_app_event(BreadApp *self,BreadEvent *event){
 int bread_app_rows(BreadApp *self,uint32_t screen,const BrtRow *rows,size_t count){NATIVE(brt_set_rows(self->native,screen,rows,count));}
 int bread_app_label(BreadApp *self,uint32_t screen,size_t row,const char *text){NATIVE(brt_set_label(self->native,screen,row,text));}
 int bread_app_cursor(BreadApp *self,uint32_t screen,size_t row){NATIVE(brt_set_cursor(self->native,screen,row));}
+int bread_app_can_back(BreadApp *self,uint32_t screen,int can_back){NATIVE(brt_set_can_back(self->native,screen,can_back));}
 int bread_app_insert_row(BreadApp *self,uint32_t screen,size_t index,uint32_t id,const char *label){NATIVE(brt_insert_row(self->native,screen,index,id,label));}
 int bread_app_remove_row(BreadApp *self,uint32_t screen,size_t index){NATIVE(brt_remove_row(self->native,screen,index));}
 int bread_app_add_toggle(BreadApp *self,uint32_t screen,uint32_t id,const char *label,const char *on,const char *off,int initial){NATIVE(brt_add_toggle(self->native,screen,id,label,on,off,initial));}
