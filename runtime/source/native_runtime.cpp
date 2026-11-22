@@ -801,6 +801,16 @@ struct BrtRuntime {
             return;
         }
     }
+    /* A standalone progress row's LoadingPrompt animates on a std::thread it starts when focused
+     * (LoadingPrompt::onFocus). It has no destructor that joins the thread -- the wait screen's
+     * PleaseWaitContainer stops it in its own destructor instead -- so the runtime must call
+     * stopAnimation (which joins the thread) before the prompt or its Container is destroyed, or
+     * the still-joinable std::thread calls std::terminate at teardown. It must run while the
+     * Container is still alive, because the animation reaches the display through it. stopAnimation
+     * guards on the prompt's own "animating" flag, so it is safe on a row that never got focus. */
+    void stop_progress(void *loading) {
+        symbol<void(*)(void*)>(libraries[0], "_ZN13LoadingPrompt13stopAnimationEv")(loading);
+    }
     void retire_widgets(Container &node) {   // caller holds ui_mutex
         auto now = Clock::now();
         for (auto &action : node.actions) retired.emplace_back(std::move(action.ref), now);
@@ -808,7 +818,7 @@ struct BrtRuntime {
         for (auto &text : node.texts) retired.emplace_back(std::move(text.ref), now);
         for (auto &choice : node.choices) retired.emplace_back(std::move(choice.ref), now);
         for (auto &status : node.statuses) retired.emplace_back(std::move(status.ref), now);
-        for (auto &pr : node.progresses) retired.emplace_back(std::move(pr.ref), now);
+        for (auto &pr : node.progresses) { stop_progress(pr.prompt); retired.emplace_back(std::move(pr.ref), now); }
         node.actions.clear(); node.toggles.clear(); node.texts.clear(); node.choices.clear(); node.statuses.clear();
         node.progresses.clear();
         for (void *prompt : node.order) if (prompt == last_focus) last_focus = nullptr;
@@ -1390,6 +1400,10 @@ struct BrtRuntime {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             if (index >= node.order.size()) throw std::runtime_error("invalid row");
             p = node.order[index];
+        }
+        {   /* stop a progress row's animation thread while its Container is still alive */
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            for (auto &pr : node.progresses) if (pr.prompt == p) { stop_progress(p); break; }
         }
         void *focus = focused_prompt(node);
         symbol<void(*)(void*,void*)>(libraries[0], "_ZN9Container12removePromptEP6Prompt")(node.native.get(), p);
@@ -2006,6 +2020,7 @@ struct BrtRuntime {
         for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
             auto &node = **it;
             node.actions.clear(); node.toggles.clear(); node.texts.clear(); node.choices.clear(); node.statuses.clear();
+            for (auto &pr : node.progresses) stop_progress(pr.prompt);
             node.progresses.clear();
         }
         retired.clear();
