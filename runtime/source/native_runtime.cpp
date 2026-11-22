@@ -2165,8 +2165,13 @@ template <typename F> static uint64_t on_list(BrtRuntime *self, uint32_t contain
     check(node);
     return node.serial;
 }
+/* A safety ceiling against a corrupt request, not a firmware limit: the Container is a dynamic list
+ * (the firmware's own file manager and menus hold large lists) and first-letter navigation is an
+ * O(1) cursor move over the existing rows, so a full package list (a few thousand) navigates fine.
+ * Only building the list pays a per-row cost, once on entry. Kept well above any real repo set. */
+static constexpr size_t MAX_ROWS = 16384;
 static std::vector<std::pair<uint32_t,std::string>> copy_rows(const BrtRow *rows, size_t count) {
-    if ((!rows && count) || count > 512) throw std::runtime_error("invalid rows");
+    if ((!rows && count) || count > MAX_ROWS) throw std::runtime_error("invalid rows");
     std::vector<std::pair<uint32_t,std::string>> copy; copy.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         if (!rows[i].label) throw std::runtime_error("missing row label");
@@ -2266,7 +2271,7 @@ extern "C" int brt_insert_row(BrtRuntime *self, uint32_t container, size_t index
         self->check();
         uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
             if (node.kind == ContainerKind::Form) throw std::runtime_error("a form holds widgets only, added in order");
-            if (index > node.items.size() || node.items.size() >= 512) throw std::runtime_error("invalid row");
+            if (index > node.items.size() || node.items.size() >= MAX_ROWS) throw std::runtime_error("invalid row");
             node.items.insert(node.items.begin() + static_cast<long>(index), {Kind::Action, id, 0});
         });
         return self->enqueue_on(serial, [self, index, id, text = std::string(label)](const std::shared_ptr<Container> &node) {
