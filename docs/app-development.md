@@ -4,8 +4,8 @@ Native applications run on the reader alongside the stock ones. They show text
 on the braille display, take keys from the reader's keyboard, appear in the main
 menu, and can open files from the file manager. [Package
 Manager](../packages/package-manager/) is a complete example built from the
-reader's own widgets, and [Braille Shell](../packages/braille-shell/) one that
-draws its own display.
+reader's own widgets. [Braille Shell](../packages/braille-shell/) is a complete
+example that draws its own display.
 
 An application needs:
 
@@ -25,9 +25,9 @@ Include [`app.h`](../runtime/bread-app-runtime/source/app.h) and link with
 `/opt/lib/bread-app-runtime`. Every call must come from the thread that opened
 the application.
 
-The smallest application draws its own line of text on the display, a
-*surface*. That suits a terminal or a game. Most applications are better built
-from the reader's widgets instead; see [Widgets and screens](#widgets-and-screens).
+The smallest application draws its own line of text on the display (a
+*surface*), which suits a terminal or a game. Most applications are better built
+from the reader's widgets; see [Widgets and screens](#widgets-and-screens).
 
 ```c
 #include "app.h"
@@ -61,7 +61,7 @@ int main(void) {
 | Call | Purpose |
 | --- | --- |
 | `bread_app_open` | Registers the application under its activity number and D-Bus service name. Both must match its registry file. |
-| `bread_app_surface` | Declares the current view and its input flags: `BRT_CAN_BACK`, `BRT_DISMISS_ANY`, `BRT_RAW_TERMINAL`, `BRT_EDITING`. |
+| `bread_app_surface` | Declares the current view of a surface root and its input flags: `BRT_CAN_BACK`, `BRT_DISMISS_ANY`, `BRT_RAW_TERMINAL`, `BRT_EDITING`. |
 | `bread_app_poll` | Waits up to the given milliseconds for one input. Returns 1 with an input, 0 on timeout, -1 on error. |
 | `bread_app_state` | Reports whether the application is focused (`focused`) and showing its own screen rather than a native dialog (`root_current`). |
 | `bread_app_present` | Shows a frame: text, optional speech text, cursor, and dots added to cells. Present only while focused and `root_current`. |
@@ -83,11 +83,11 @@ applications take `--daemon` to detach and write their errors to a log file.
 
 ## Widgets and screens
 
-SDK ABI 2 wraps the firmware's own widgets: lists, toggles, text fields,
-dialogs, the document reader and the wait screen. An application built from
-them looks, sounds and navigates like the stock applications. The firmware
-moves the cursor, pans, jumps to a row by its first letter and handles Exit;
-the application hears about what happened through events.
+SDK ABI 2 wraps the firmware's own lists, toggles, text fields, dialogs,
+document reader and wait screen. An application built from them looks, sounds
+and navigates like the stock applications. The firmware moves the cursor, pans,
+jumps to a row by its first letter and handles Exit. The application learns what
+happened through events.
 
 Open with `BREAD_APP_WIDGETS` in `BreadAppOptions.flags`. Screen 0, the root,
 is then a list of native rows instead of a surface, and `bread_app_surface`
@@ -131,44 +131,47 @@ names its screen and, where it applies, a row id and a value. The queue holds
 | `BREAD_EVENT_KEY` | A key the screen takes with `bread_app_keys`. |
 | `BREAD_EVENT_SYSTEM` | The answer to a system question from `bread_app_system`. |
 
-A list screen's rows are set with `bread_app_rows` and changed in place with
-`bread_app_insert_row`, `bread_app_remove_row`, `bread_app_label` and
-`bread_app_cursor`. Widgets are added to it with `bread_app_add_toggle`,
-`bread_app_add_text`, `bread_app_add_choice`, `bread_app_add_status` and
-`bread_app_add_progress`, and changed with the matching `bread_app_set_*` call
-(`bread_app_update_progress` for a progress row). Toggles, text fields and
-choices are read back with `bread_app_toggle_state`, `bread_app_text_value` and
-`bread_app_choice_value`. Changes apply to a showing screen at once, and
-inserting or removing rows keeps the reader on their row.
+These calls work on a list screen, the root or one pushed over it.
 
-The application's screens form a stack. It pushes screens over the root with
-ids of its choosing, unique among the open screens, and the top one shows from
-the next `bread_app_poll`. Exit closes the top screen, unless it was pushed to
-handle Exit itself.
-
-| Call | Shows |
+| Task | Calls |
 | --- | --- |
-| `bread_app_push` | Another list screen. Exit closes it to the one below. With `BREAD_SCREEN_MANUAL_BACK`, Exit arrives as `BREAD_EVENT_BACK` instead and the application pops it. |
+| Set the rows | `bread_app_rows` |
+| Change rows in place | `bread_app_insert_row`, `bread_app_remove_row`, `bread_app_label`, `bread_app_cursor` |
+| Add widgets | `bread_app_add_toggle`, `bread_app_add_text`, `bread_app_add_choice`, `bread_app_add_status`, `bread_app_add_progress` |
+| Change widgets | The matching `bread_app_set_*` call, or `bread_app_update_progress` for a progress row |
+| Read widgets back | `bread_app_toggle_state`, `bread_app_text_value`, `bread_app_choice_value` |
+
+Changes apply to a showing screen at once. Inserting or removing rows keeps the
+reader on the row they were on.
+
+The application's screens form a stack. The application pushes screens over the
+root with ids of its choosing, unique among the open screens, and the top one
+shows from the next `bread_app_poll`. Exit closes the top screen, unless it was
+pushed to handle Exit itself.
+
+| Call | Purpose |
+| --- | --- |
+| `bread_app_push` | Pushes another list screen. Exit closes it to the one below. With `BREAD_SCREEN_MANUAL_BACK`, Exit arrives as `BREAD_EVENT_BACK` instead and the application pops it. |
 | `bread_app_pop` | Closes a screen and every screen above it, without an event. |
 | `bread_app_can_back` | Makes Exit on the root list arrive as `BREAD_EVENT_BACK` while the application stays open. By default Exit on the root leaves the application. Use it for an application that shows its own pages on the root list, as Package Manager does. |
-| `bread_app_message` | One row of text, dismissed by a key or after a timeout. |
-| `bread_app_ask` | The firmware's question dialog with a confirm and a cancel row. |
-| `bread_app_ask_choice` | A list of choices. Choosing one answers with its row. |
-| `bread_app_value` | A dialog with one text field. Read it with `bread_app_value_text` until the next poll. |
-| `bread_app_form` | A dialog holding the widgets the application adds to it. |
-| `bread_app_editor` | The firmware's full-screen text editor. Read it with `bread_app_editor_text`. |
-| `bread_app_document` | Long read-only text, in the firmware's document reader. |
-| `bread_app_wait` | The firmware's wait screen while the application works, optionally with a percentage (`BRT_WAIT_PERCENT`) and a step (`BRT_WAIT_STEP`), changed with `bread_app_set_wait`, `bread_app_progress` and `bread_app_step`. Pop it when the work is done. Exit closes it, which the application may treat as cancelling. |
-| `bread_app_push_surface` | A screen the application draws itself with `bread_app_present` and takes keys for, from a widget application or a surface one. Its flags are those of `bread_app_surface`. |
+| `bread_app_message` | Shows one row of text, dismissed by a key or after a timeout. |
+| `bread_app_ask` | Shows the firmware's question dialog with a confirm and a cancel row. |
+| `bread_app_ask_choice` | Shows a list of choices. Choosing one answers with its row. |
+| `bread_app_value` | Shows a dialog with one text field. Read it with `bread_app_value_text` before the next poll. |
+| `bread_app_form` | Shows a dialog holding the widgets the application adds to it. |
+| `bread_app_editor` | Shows the firmware's full-screen text editor. Read its text with `bread_app_editor_text`. |
+| `bread_app_document` | Shows long read-only text in the firmware's document reader. |
+| `bread_app_wait` | Shows the firmware's wait screen while the application works. `BRT_WAIT_PERCENT` adds a percentage and `BRT_WAIT_STEP` a step. Update the message with `bread_app_set_wait`, the percentage with `bread_app_progress` and the step with `bread_app_step`. Pop it when the work is done. Exit closes it, which the application may treat as cancelling. |
+| `bread_app_push_surface` | Pushes a screen that the application draws with `bread_app_present` and takes keys for. Widget and surface applications can both push one. Its flags are those of `bread_app_surface`. |
 
-`bread_app_toast` shows a notification over whatever is current, also while the
-application is in the background, and `bread_app_speak` speaks from any screen
-while it is in the foreground.
+`bread_app_toast` shows a notification over whatever is current, even while the
+application is in the background. `bread_app_speak` speaks from any screen while
+the application is in the foreground.
 
 The firmware translates any label that is one of its message ids into the
 reader's language. `app.h` names the general-purpose ones as `BREAD_TEXT_*`,
 such as `BREAD_TEXT_OK`, `BREAD_TEXT_CANCEL`, `BREAD_TEXT_PLEASE_WAIT` and
-`BREAD_TEXT_COMPLETED`; `bread_app_translate` returns their text.
+`BREAD_TEXT_COMPLETED`. `bread_app_translate` returns their text.
 
 ## Building
 
@@ -268,10 +271,10 @@ if (ready && event.kind == BRT_INPUT_STATE) {
 
 `bread_app_argument` returns 1 when it copied the value, 0 when this focus
 change has no such key, and -1 on error. The path arrives whichever of the
-application's screens is on top. If the application is already
-running, opening another file produces a new focus change with the new path.
-Returning to the application from the menu or a native dialog carries no
-argument. With SDK ABI 2, `bread_app_argument` needs `bread-app-runtime (>= 0.3-2)`.
+application's screens is on top. If the application is already running,
+opening another file produces a new focus change with the new path. Returning
+to the application from the menu or a native dialog carries no argument.
+`bread_app_argument` needs `bread-app-runtime (>= 0.3-2)`.
 
 ## Packaging
 
@@ -280,10 +283,12 @@ Package the program and its registry file as an Entware ipk for `armv7-3.2`.
 `packages/braille-shell/package_app.py` build theirs with the shared
 `archive()` helper.
 
-- `Depends: bread-app-runtime (>= 0.3-1), bread-menuext (>= 0.2-1)`: SDK ABI 2
-  starts at 0.3-1. Use `bread-app-runtime (>= 0.3-2)` if the application reads
-  launch arguments with `bread_app_argument`. Use
-  `bread-menuext (>= 0.2-2)` for a registry file with `service` and no `menu`.
+- `Depends: bread-app-runtime (>= 0.3-1), bread-menuext (>= 0.2-1)`. SDK ABI 2
+  starts at 0.3-1.
+- Use `bread-app-runtime (>= 0.3-2)` if the application reads launch arguments
+  with `bread_app_argument`.
+- Use `bread-menuext (>= 0.2-2)` for a registry file with `service` and no
+  `menu`.
 - Ship the registry file in `opt/etc/bread-menu/apps.d/`, mode 644. opkg takes
   over a registry file that is already on disk.
 - `postinst`: run `/bin/sh /opt/lib/bread-menuext/bread-menu sync --require <service>`.
