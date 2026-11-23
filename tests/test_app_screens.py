@@ -154,6 +154,34 @@ int main(void) {
     assert(bread_app_poll(app, 0, &input) == 0 && find(11) < 0 && find(10) >= 0);
     while (bread_app_event(app, &e) == 1) {}
 
+    /* Two value dialogs, one over the other, both answered in the same poll: the next poll
+       releases the inner one first, so neither leaks and both ids can be pushed again. */
+    {
+        BreadApp *nested = fresh();
+        assert(bread_app_value(nested, 20, "Name", "", "OK", "Cancel", 0) == 0);
+        assert(bread_app_value(nested, 21, "Again", "", "OK", "Cancel", 0) == 0);
+        assert(live[find(21)].parent == 20);
+        native(BRT_EVENT_ANSWERED, 21, 0);
+        native(BRT_EVENT_ANSWERED, 20, 0);
+        assert(bread_app_poll(nested, 0, &input) == 0 && nested->answered_count == 2);
+        while (bread_app_event(nested, &e) == 1) {}
+        assert(bread_app_poll(nested, 0, &input) == 0);
+        assert(live_count == 0 && destroy_failures == 0 && nested->answered_count == 0);
+        /* ...and popping the screen both were answered over, before the next poll, releases them
+           deepest first too. */
+        assert(bread_app_push(nested, 10, 0) == 0);
+        assert(bread_app_value(nested, 20, "Name", "", "OK", "Cancel", 0) == 0);
+        assert(bread_app_value(nested, 21, "Again", "", "OK", "Cancel", 0) == 0);
+        native(BRT_EVENT_ANSWERED, 21, 0);
+        native(BRT_EVENT_ANSWERED, 20, 0);
+        assert(bread_app_poll(nested, 0, &input) == 0 && nested->answered_count == 2);
+        while (bread_app_event(nested, &e) == 1) {}
+        assert(bread_app_pop(nested, 10) == 0);
+        assert(live_count == 0 && destroy_failures == 0 && nested->answered_count == 0);
+    }
+    app = fresh();
+    assert(bread_app_push(app, 10, 0) == 0);
+
     /* A screen the native runtime will not destroy is reported, not ignored. */
     assert(bread_app_message(app, 12, "Saved", 0, 0) == 0);
     live[find(12)].parent = 0;                     /* a stand-in for a container that cannot go */

@@ -106,14 +106,18 @@ static int stacked(BreadApp *self,uint32_t screen){
  for(size_t i=0;i<self->depth;i++)if(self->stack[i].id==screen)return (int)i;
  return -1;
 }
-/* Destroy screen ID after releasing any answered dialog still kept over it. The native runtime
- * refuses to destroy a container with children, and a screen left behind keeps its id taken. */
+/* Destroy screen ID after the answered dialogs still kept over it, and theirs, deepest first. The
+ * native runtime refuses to destroy a container with children, and a screen left behind keeps its
+ * id taken. */
 static int destroy(BreadApp *self,uint32_t id){
  int result=0;
- for(size_t k=self->answered_count;k-->0;)if(self->answered[k].parent==id){
+ for(;;){
+  size_t k=0;
+  while(k<self->answered_count&&self->answered[k].parent!=id)k++;
+  if(k==self->answered_count)break;
   uint32_t child=self->answered[k].id;
   self->answered[k]=self->answered[--self->answered_count];
-  if(brt_destroy_container(self->native,child)<0){error(brt_error());result=-1;}
+  if(destroy(self,child)<0)result=-1;
  }
  if(brt_destroy_container(self->native,id)<0){error(brt_error());result=-1;}
  return result;
@@ -134,10 +138,18 @@ static int unstack(BreadApp *self,size_t i,int answered){
  }
  return result;
 }
+/* Destroy every kept answered dialog, each after those answered over it. */
 static void forget_answered(BreadApp *self){
  while(self->answered_count){
-  uint32_t id=self->answered[--self->answered_count].id;
-  if(brt_destroy_container(self->native,id)<0)fprintf(stderr,"bread app: screen %u: %s\n",(unsigned)id,brt_error());
+  size_t k=0;   /* one whose parent is not itself kept: the rest hang below it, or below another */
+  for(;k+1<self->answered_count;k++){
+   size_t j=0;
+   while(j<self->answered_count&&self->answered[j].id!=self->answered[k].parent)j++;
+   if(j==self->answered_count)break;
+  }
+  uint32_t id=self->answered[k].id;
+  self->answered[k]=self->answered[--self->answered_count];
+  if(destroy(self,id)<0)fprintf(stderr,"bread app: screen %u: %s\n",(unsigned)id,last_error);
  }
 }
 /* The K-th queued event, oldest first. */
