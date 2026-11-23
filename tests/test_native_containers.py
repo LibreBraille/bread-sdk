@@ -261,6 +261,22 @@ int main() {
     system = {"Q?", nullptr, nullptr, nullptr, nullptr, 0, 1, 8};
     assert(brt_system_dialog(&rt, BRT_SYSTEM_QUESTION, &system, &system_id) == -1);    // unknown flag
     assert(brt_system_dialog(&rt, 3, &system, &system_id) == -1 && brt_system_close(&rt, 7) == -1);   // no such kind
+    // Priority: 0 and 1 are the app's; 2 is the centre's fatal level (it never gives focus back)
+    // and is refused, as is anything below 0. 0 and 1 pass validation (sending them needs the
+    // system bus, which the host does not have, so only the validation error is checked).
+    for (int priority : {2, -1, 3}) {
+        system = {"Saved", nullptr, nullptr, nullptr, nullptr, 0, priority, 0};
+        assert(brt_system_dialog(&rt, BRT_SYSTEM_MESSAGE, &system, &system_id) == -1);
+        assert(std::string(brt_error()) == "invalid system dialog");
+    }
+    for (int priority : {0, 1}) {
+        system = {"Saved", nullptr, nullptr, nullptr, nullptr, 0, priority, 0};
+        int sent = brt_system_dialog(&rt, BRT_SYSTEM_MESSAGE, &system, &system_id);
+        assert(sent == 1 || std::string(brt_error()) != "invalid system dialog");
+        system = {"Q?", nullptr, nullptr, nullptr, nullptr, 0, priority, 0};
+        sent = brt_system_dialog(&rt, BRT_SYSTEM_QUESTION, &system, &system_id);
+        assert(sent == 1 || std::string(brt_error()) != "invalid system dialog");
+    }
     char key_name[8];
     assert(brt_key_command(&rt, 0xf817, "", key_name, sizeof key_name) == -1);
     // Value dialogs, forms, text flags: validation (the native work needs the firmware).
