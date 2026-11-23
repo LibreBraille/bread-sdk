@@ -42,6 +42,9 @@ int bread_app_speak_after(BreadApp *,const char *text);
 /* A firmware sound now (6 error, 8 invalid key, 21 boundary...; see bread_app_message), while the
  * app is in the foreground: 1 played, 0 not now, -1 error. */
 int bread_app_feedback(BreadApp *,int feedback);
+/* A braille cell (bit 0 dot 1 ... bit 7 dot 8) as text, in the computer braille table of the
+ * device's language whatever grade the user reads (the z cell is "z", never "as"): the number of
+ * code points written, or -1. */
 int bread_app_backtranslate(BreadApp *,unsigned dots,uint32_t *,size_t);
 int bread_app_home(BreadApp *);
 /* Move focus to another menu activity, such as a packaged application. */
