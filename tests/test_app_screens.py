@@ -59,6 +59,7 @@ static BreadApp *fresh(void) {
     static BreadApp app;
     memset(&app, 0, sizeof app);
     app.native = (BrtRuntime *)1; app.widgets = 1; app.depth = 1;
+    app.seen_focused = app.seen_root = 1;          /* matches brt_state: polls report no change */
     live_count = 0; destroy_failures = 0; queued_count = 0;
     return &app;
 }
@@ -93,6 +94,43 @@ int main(void) {
     assert(bread_app_top(app) == 11);
     assert(bread_app_pop(app, 11) == 0 && find(11) < 0 && bread_app_top(app) == 10);
     assert(bread_app_pop(app, 10) == 0 && live_count == 0 && destroy_failures == 0);
+
+    /* Popping a screen with a value dialog over it releases the dialog before the screen (the
+       native runtime refuses to destroy a container with children): nothing leaks and the id can
+       be pushed again (it used to fail with "duplicate container id"). */
+    app = fresh();
+    assert(bread_app_push(app, 10, 0) == 0);
+    assert(bread_app_value(app, 11, "Name", "", "OK", "Cancel", 0) == 0);
+    assert(bread_app_pop(app, 10) == 0);
+    assert(live_count == 0 && destroy_failures == 0 && app->answered_count == 0);
+    assert(bread_app_push(app, 10, 0) == 0);
+    assert(bread_app_pop(app, 10) == 0 && live_count == 0);
+
+    /* An answered value dialog stays readable until the next poll... */
+    assert(bread_app_push(app, 10, 0) == 0);
+    assert(bread_app_value(app, 11, "Name", "", "OK", "Cancel", 0) == 0);
+    queued_events[queued_count++] = (BrtEvent){ BRT_EVENT_ANSWERED, 11, 0, 1 };
+    BrtInput input;
+    assert(bread_app_poll(app, 0, &input) == 0);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_ANSWERED && e.screen == 11);
+    assert(bread_app_top(app) == 10 && find(11) >= 0 && app->answered_count == 1);
+    /* ...but popping its parent before then releases it first, rather than leaking the parent. */
+    assert(bread_app_pop(app, 10) == 0);
+    assert(live_count == 0 && destroy_failures == 0 && app->answered_count == 0);
+    assert(bread_app_push(app, 10, 0) == 0);
+    /* Answered and left alone, it goes at the next poll. */
+    assert(bread_app_value(app, 11, "Name", "", "OK", "Cancel", 0) == 0);
+    queued_events[queued_count++] = (BrtEvent){ BRT_EVENT_ANSWERED, 11, 0, 1 };
+    assert(bread_app_poll(app, 0, &input) == 0 && find(11) >= 0);
+    assert(bread_app_poll(app, 0, &input) == 0 && find(11) < 0 && find(10) >= 0);
+    while (bread_app_event(app, &e) == 1) {}
+
+    /* A screen the native runtime will not destroy is reported, not ignored. */
+    assert(bread_app_message(app, 12, "Saved", 0, 0) == 0);
+    live[find(12)].parent = 0;                     /* a stand-in for a container that cannot go */
+    create(13, 12);
+    assert(bread_app_pop(app, 12) == -1 && !strcmp(bread_app_error(), "a container with children cannot be destroyed"));
+    assert(bread_app_top(app) == 10);
 
     puts("app screen tests passed");
     return 0;

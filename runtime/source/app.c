@@ -16,8 +16,9 @@ struct BreadApp {
   * root of a surface app, pushed surfaces). Events: a ring filled by bread_app_poll. */
  int widgets;struct {uint32_t id;unsigned flags;} stack[32];size_t depth;
  BreadEvent events[64];size_t event_read,event_count,events_dropped;
- /* Value dialogs and forms answered by the last poll: kept until the next, to be read. */
- uint32_t answered[32];size_t answered_count;
+ /* Value dialogs and forms answered by the last poll: kept until the next, to be read, with the
+  * screen they returned to (a child keeps the native runtime from destroying its parent). */
+ struct {uint32_t id,parent;} answered[32];size_t answered_count;
 };
 enum{SURFACE_SCREEN=1u<<30}; /* internal screen flag: the app draws it (bread_app_present) */
 static char last_error[512];
@@ -104,18 +105,38 @@ static int stacked(BreadApp *self,uint32_t screen){
  for(size_t i=0;i<self->depth;i++)if(self->stack[i].id==screen)return (int)i;
  return -1;
 }
+/* Destroy screen ID, first releasing any answered dialog still kept over it: the native runtime
+ * refuses to destroy a container with children, and a screen left behind keeps its id taken. */
+static int destroy(BreadApp *self,uint32_t id){
+ int result=0;
+ for(size_t k=self->answered_count;k-->0;)if(self->answered[k].parent==id){
+  uint32_t child=self->answered[k].id;
+  self->answered[k]=self->answered[--self->answered_count];
+  if(brt_destroy_container(self->native,child)<0){error(brt_error());result=-1;}
+ }
+ if(brt_destroy_container(self->native,id)<0){error(brt_error());result=-1;}
+ return result;
+}
 /* Destroy screens from the top down to index I (the firmware or bread_app_pop has already shown
- * the one below). */
-enum{KEEP_ANSWERED=1u<<31}; /* internal screen flag: destroyed at the next poll, not when popped */
-static void unstack(BreadApp *self,size_t i){
+ * the one below). ANSWERED: screen I was answered (not popped), and a value dialog, form or editor
+ * there is kept until the next poll for the app to read; anything popped goes at once. */
+enum{KEEP_ANSWERED=1u<<31}; /* internal screen flag: kept to the next poll once answered */
+static int unstack(BreadApp *self,size_t i,int answered){
+ int result=0;
  while(self->depth>i){
   self->depth--;
-  if((self->stack[self->depth].flags&KEEP_ANSWERED)&&self->answered_count<32)self->answered[self->answered_count++]=self->stack[self->depth].id;
-  else (void)brt_destroy_container(self->native,self->stack[self->depth].id);
+  uint32_t id=self->stack[self->depth].id;
+  if(answered&&self->depth==i&&(self->stack[i].flags&KEEP_ANSWERED)&&self->answered_count<32){
+   self->answered[self->answered_count].id=id;self->answered[self->answered_count++].parent=self->stack[i-1].id;
+  }else if(destroy(self,id)<0)result=-1;
  }
+ return result;
 }
 static void forget_answered(BreadApp *self){
- while(self->answered_count)(void)brt_destroy_container(self->native,self->answered[--self->answered_count]);
+ while(self->answered_count){
+  uint32_t id=self->answered[--self->answered_count].id;
+  if(brt_destroy_container(self->native,id)<0)fprintf(stderr,"bread app: screen %u: %s\n",(unsigned)id,brt_error());
+ }
 }
 static void take(BreadApp *self,const BrtEvent *e){
  int i=e->kind==BRT_EVENT_SYSTEM?0:stacked(self,e->container);if(i<0)return; /* popped by the app meanwhile */
@@ -129,7 +150,7 @@ static void take(BreadApp *self,const BrtEvent *e){
   case BRT_EVENT_KEY:out.kind=BREAD_EVENT_KEY;break;
   case BRT_EVENT_CLOSED:case BRT_EVENT_ANSWERED:
    out.kind=e->kind==BRT_EVENT_CLOSED?BREAD_EVENT_CLOSED:BREAD_EVENT_ANSWERED;
-   if(i>0)unstack(self,(size_t)i);
+   if(i>0&&unstack(self,(size_t)i,1)<0)fprintf(stderr,"bread app: %s\n",last_error);
    break;
   default:return;
  }
@@ -308,7 +329,7 @@ int bread_app_pop(BreadApp *self,uint32_t screen){
  int i=stacked(self,screen);
  if(i<=0){error(i?"unknown screen":"the root screen cannot be popped");return -1;}
  if(failed(brt_show_container(self->native,self->stack[i-1].id))<0)return -1;
- unstack(self,(size_t)i);return 0;
+ return unstack(self,(size_t)i,0);
 }
 uint32_t bread_app_top(BreadApp *self){return self?top(self):0;}
 int bread_app_event(BreadApp *self,BreadEvent *event){
