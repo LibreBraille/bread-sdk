@@ -54,7 +54,7 @@ int bread_app_focus(BreadApp *,int activity);
  * dialogs over it with ids of its choosing (unique among open screens). The top one shows from
  * the next bread_app_poll, with whatever was added to it in the same turn.
  * Exit (Space+E) closes the top screen, unless it was pushed with BREAD_SCREEN_MANUAL_BACK:
- * then the app gets BREAD_EVENT_BACK and decides (bread_app_pop). Exit while a text field is
+ * then the app gets BREAD_EVENT_BACK and decides (bread_app_pop), and the app stays in front. Exit while a text field is
  * being edited cancels the edit instead. A closed, answered or dismissed screen is popped and
  * reported; bread_app_pop closes a screen, and every screen above it, without a report.
  * While a widget screen shows, a surface root is covered: bread_app_poll reports a state change
