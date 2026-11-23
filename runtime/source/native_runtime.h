@@ -81,7 +81,8 @@ int brt_claim_name(BrtRuntime *, const char *service_name);
  * shows and speaks rows, never a container title. */
 int brt_create_container(BrtRuntime *, uint32_t container, uint32_t parent, const char *name);
 /* TIMEOUT_MS 0 = until a key. FEEDBACK is a firmware FeedbackType sound played when it is shown,
- * as the firmware's own messages do: 0 none, 6 error beep, 8 invalid key, 19 completed, 22 default. */
+ * as the firmware's own messages do: 0 none, 6 error beep, 8 invalid key, 21 boundary, 22 default,
+ * 23 chapter. The NLS eReader's firmware plays none. */
 int brt_create_message(BrtRuntime *, uint32_t container, uint32_t parent, const char *text,
                        unsigned timeout_ms, int feedback);
 /* Enter on the confirm row answers 1; Enter on the cancel row or Exit answers 0. The firmware's
@@ -288,6 +289,14 @@ int brt_speak(BrtRuntime *, uint64_t lease, const char *text);
  * in the foreground (not only a surface): 1 spoken, 0 not now (in the background, during a
  * transition or a native callback), -1 error. Silent on a model without text-to-speech. */
 int brt_say(BrtRuntime *, const char *text);
+/* As brt_say, but after what the firmware is saying rather than interrupting it (the audio
+ * server's queue), as the firmware speaks a row's hint after its label. Speech that interrupts
+ * (a row the user moves to, brt_say) still cuts it off. */
+int brt_say_after(BrtRuntime *, const char *text);
+/* A firmware FeedbackType sound now (6 error, 8 invalid key, 21 boundary; see brt_create_message),
+ * as dialogs play them, while any of the app's containers is current in the foreground: 1 played,
+ * 0 not now, -1 error. 0 plays nothing. */
+int brt_feedback(BrtRuntime *, int feedback);
 /* A surface pushed over PARENT (see brt_set_surface): an empty Container whose keys arrive from
  * brt_poll_input and whose display brt_surface_write draws while it is current, as for the root in
  * surface mode. FLAGS are BrtSurfaceFlags. Exit closes it to PARENT (reported CLOSED) unless

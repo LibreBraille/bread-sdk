@@ -217,6 +217,14 @@ int bread_app_speak(BreadApp *self,const char *text){
  if(!self||!text){error("invalid speech");return -1;}
  int result=brt_say(self->native,text);if(result<0)error(brt_error());return result;
 }
+int bread_app_speak_after(BreadApp *self,const char *text){
+ if(!self||!text){error("invalid speech");return -1;}
+ int result=brt_say_after(self->native,text);if(result<0)error(brt_error());return result;
+}
+int bread_app_feedback(BreadApp *self,int feedback){
+ if(!self){error("invalid feedback");return -1;}
+ int result=brt_feedback(self->native,feedback);if(result<0)error(brt_error());return result;
+}
 int bread_app_home(BreadApp *self){return self?brt_home(self->native):-1;}
 int bread_app_focus(BreadApp *self,int activity){return self?brt_focus(self->native,activity):-1;}
 static int failed(int result){if(result<0)error(brt_error());return result;}

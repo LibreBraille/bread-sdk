@@ -2935,9 +2935,10 @@ extern "C" int brt_surface_write(BrtRuntime *self, uint64_t lease, const uint8_t
         return written==static_cast<ssize_t>(width) ? 1 : 0;
     } catch (const std::exception &e) { error=e.what(); return -1; }
 }
-/* Speak TEXT with the firmware's own speech, interrupting what it is saying, if GATE (checked under
- * ui_mutex, and again right before speaking) holds: 1 spoken, 0 not. On the opening thread. */
-static int speak_if(BrtRuntime *self, const char *text, const std::function<bool()> &gate) {
+/* Speak TEXT with the firmware's own speech, interrupting what it is saying (INTERRUPT) or after it,
+ * if GATE (checked under ui_mutex, and again right before speaking) holds: 1 spoken, 0 not. On the
+ * opening thread. */
+static int speak_if(BrtRuntime *self, const char *text, const std::function<bool()> &gate, bool interrupt = true) {
     try {
         error.clear(); if (!self || !text) throw std::runtime_error("invalid native speech");
         self->check();
@@ -2949,7 +2950,10 @@ static int speak_if(BrtRuntime *self, const char *text, const std::function<bool
         auto instance=symbol<void*(*)()>(RTLD_DEFAULT,"_ZN9Displayer11getInstanceEv")();
         /* 2.6 speaks a phrase with speakPhrase; 3.1 has no speakPhrase and speaks labels with
          * playAudioLabel(const HWLabel&, bool), as Prompt::refreshDisplay does. Either way the
-         * firmware stays silent on a model without text-to-speech (the NLS eReader). */
+         * firmware stays silent on a model without text-to-speech (the NLS eReader). The flag is the
+         * audio server's interrupt (playTTS / playMixed's boolean): the firmware's own phrases that
+         * follow another pass false, as DateTimeValuePrompt::announceContent does for its second
+         * phrase, and a row's hint after its label (SelectableActionPrompt::onRefreshed). */
         if (self->profile->hwlabel) {
             auto play=symbol<void(*)(void*,const void*,bool)>(RTLD_DEFAULT,"_ZN9Displayer14playAudioLabelERK7HWLabelb");
             void *label=self->make_hwlabel(phrase.c_str());
@@ -2957,7 +2961,7 @@ static int speak_if(BrtRuntime *self, const char *text, const std::function<bool
                 std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
                 if (!gate()) return 0;
             }
-            play(instance,label,true); return 1;
+            play(instance,label,interrupt); return 1;
         }
         auto speak=symbol<void(*)(void*,const std::string&,bool,bool,const std::string&,unsigned)>(RTLD_DEFAULT,
             "_ZN9Displayer11speakPhraseERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbbS7_j");
@@ -2965,18 +2969,33 @@ static int speak_if(BrtRuntime *self, const char *text, const std::function<bool
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             if (!gate()) return 0;
         }
-        speak(instance,phrase,true,true,language,0); return 1;
+        speak(instance,phrase,true,interrupt,language,0); return 1;
     } catch (const std::exception &e) { error=e.what(); return -1; }
 }
 extern "C" int brt_speak(BrtRuntime *self, uint64_t lease, const char *text) {
     return speak_if(self, text, [self, lease] { return self->lease_current(lease); });
 }
 /* Not tied to a surface frame: while any of the app's containers is current in the foreground. */
+static bool app_current(BrtRuntime *self) {
+    return self->running && !self->closing && self->focused && !self->native_depth &&
+           !self->focus_transition && self->current_is_ours();
+}
 extern "C" int brt_say(BrtRuntime *self, const char *text) {
-    return speak_if(self, text, [self] {
-        return self->running && !self->closing && self->focused && !self->native_depth &&
-               !self->focus_transition && self->current_is_ours();
-    });
+    return speak_if(self, text, [self] { return app_current(self); });
+}
+extern "C" int brt_say_after(BrtRuntime *self, const char *text) {
+    return speak_if(self, text, [self] { return app_current(self); }, false);
+}
+extern "C" int brt_feedback(BrtRuntime *self, int feedback) {
+    try {
+        error.clear(); if (!self || feedback < 0 || feedback > 255) throw std::runtime_error("invalid feedback");
+        self->check();
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            if (!app_current(self)) return 0;
+        }
+        self->feedback(feedback); return 1;
+    } catch (const std::exception &e) { error=e.what(); return -1; }
 }
 static int request_focus(BrtRuntime *self, int activity) {
     try {

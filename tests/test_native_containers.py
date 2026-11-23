@@ -232,6 +232,8 @@ int main() {
     assert(brt_close_container(&rt, 61) == 1);
     assert(brt_close_container(&rt, 0) == -1);                              // nothing to return to
     assert(brt_toast(&rt, "x", 0, 4) == -1 && brt_toast(&rt, "x", -1, 0) == -1);
+    assert(brt_feedback(&rt, -1) == -1 && brt_feedback(&rt, 256) == -1);
+    assert(brt_say_after(&rt, nullptr) == -1);
     // Value dialogs, forms, text flags: validation (the native work needs the firmware).
     char text[8];
     assert(nls31->value_bytes == 304 && nls31->value_confirm == 256 && nls31->value_cancel == 288 &&

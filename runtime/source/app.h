@@ -36,6 +36,12 @@ int bread_app_present(BreadApp *,const BreadAppFrame *,size_t *extent,size_t *oc
  * 1 spoken, 0 not now, -1 error. For what a screen's own text does not say ("selected"); a
  * surface's frame speech and the native widgets' speech are automatic. */
 int bread_app_speak(BreadApp *,const char *text);
+/* As bread_app_speak, but after what is being said (a row the user moved to) instead of
+ * interrupting it; speech that interrupts still cuts it off. */
+int bread_app_speak_after(BreadApp *,const char *text);
+/* A firmware sound now (6 error, 8 invalid key, 21 boundary...; see bread_app_message), while the
+ * app is in the foreground: 1 played, 0 not now, -1 error. */
+int bread_app_feedback(BreadApp *,int feedback);
 int bread_app_backtranslate(BreadApp *,unsigned dots,uint32_t *,size_t);
 int bread_app_home(BreadApp *);
 /* Move focus to another menu activity, such as a packaged application. */
@@ -59,7 +65,8 @@ int bread_app_push(BreadApp *,uint32_t screen,unsigned flags);
  * state change (BRT_INPUT_STATE) from bread_app_poll means draw the top screen again. */
 int bread_app_push_surface(BreadApp *,uint32_t screen,unsigned flags);
 /* A message: one row of text, dismissed by any key but panning, or after TIMEOUT_MS (0: never).
- * FEEDBACK is a firmware sound played as it shows (0 none, 6 error beep, 19 completed...). */
+ * FEEDBACK is a firmware sound played as it shows (0 none, 6 error beep, 8 invalid key, 21 boundary,
+ * 22 default...; the NLS eReader's firmware plays none). */
 int bread_app_message(BreadApp *,uint32_t screen,const char *text,unsigned timeout_ms,int feedback);
 /* The firmware's question dialog: Enter on CONFIRM answers 1, on CANCEL or Exit 0. */
 int bread_app_ask(BreadApp *,uint32_t screen,const char *question,const char *confirm,const char *cancel,int feedback);
