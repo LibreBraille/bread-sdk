@@ -19,6 +19,8 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
+#include <deque>
 #include <vector>
 #include <pthread.h>
 #include <fcntl.h>
@@ -77,6 +79,165 @@ struct ConnectionDelete { void operator()(NativeConnection *p) const { dispose(p
 using Connection = std::unique_ptr<NativeConnection, ConnectionDelete>;
 /* ref keeps the prompt alive independently of its Container (see BrtRuntime::retired). */
 struct Action { void *prompt; uint32_t id; std::string text; Shared ref; };
+
+/* The notification centre's system dialogs (com.humanware.app.notification, /notification,
+ * hwcommon.notification) over libdbus, loaded at run time as translation.c does, on a private
+ * system bus connection of the runtime's own. Nothing waits on the centre: the firmware's
+ * Notifier waits for a dialog's answer, and the centre answers an input dialog's call only once it
+ * is done with it, so calls are sent with their replies (the centre's ids) collected later, and the
+ * answers come as signals. No libdbus headers: its handles are opaque, its iterator a buffer larger
+ * than DBusMessageIter. Opening thread only. */
+struct SystemBus {
+    struct Iter { alignas(8) unsigned char bytes[160]; };
+    using Bool = uint32_t;
+    void *(*bus_get_private)(int, void*) = nullptr;
+    void (*set_exit_on_disconnect)(void*, Bool) = nullptr;
+    void (*add_match)(void*, const char*, void*) = nullptr;
+    Bool (*add_filter)(void*, int(*)(void*, void*, void*), void*, void(*)(void*)) = nullptr;
+    void *(*new_method_call)(const char*, const char*, const char*, const char*) = nullptr;
+    void (*iter_init_append)(void*, Iter*) = nullptr;
+    Bool (*append_basic)(Iter*, int, const void*) = nullptr;
+    Bool (*open_container)(Iter*, int, const char*, Iter*) = nullptr;
+    Bool (*close_container)(Iter*, Iter*) = nullptr;
+    Bool (*send_with_reply)(void*, void*, void**, int) = nullptr;
+    Bool (*send)(void*, void*, uint32_t*) = nullptr;
+    void (*flush)(void*) = nullptr;
+    Bool (*pending_completed)(void*) = nullptr;
+    void *(*pending_steal_reply)(void*) = nullptr;
+    void (*pending_unref)(void*) = nullptr;
+    void (*message_unref)(void*) = nullptr;
+    int (*message_type)(void*) = nullptr;
+    const char *(*error_name)(void*) = nullptr;
+    Bool (*iter_init)(void*, Iter*) = nullptr;
+    int (*iter_get_arg_type)(Iter*) = nullptr;
+    void (*iter_get_basic)(Iter*, void*) = nullptr;
+    Bool (*iter_next)(Iter*) = nullptr;
+    Bool (*read_write)(void*, int) = nullptr;
+    int (*dispatch)(void*) = nullptr;
+    Bool (*is_signal)(void*, const char*, const char*) = nullptr;
+    void (*connection_close)(void*) = nullptr;
+    void (*connection_unref)(void*) = nullptr;
+    void *connection = nullptr;
+    static constexpr const char *interface = "hwcommon.notification";
+    /* A call sent: its id (the runtime's), and the centre's once its reply is in. */
+    struct Call { uint32_t id; void *pending; uint32_t uid = 0; bool close = false; };
+    std::vector<Call> calls;
+    /* What happened since the last look: a call's reply (uid, or failed), or an answer signal. */
+    struct Answer { std::string app; bool yes; };
+    std::vector<Answer> answers;
+    std::vector<std::pair<uint32_t, std::string>> failed;   // id, why
+    bool open() {
+        if (connection) return true;
+        void *lib = dlopen("libdbus-1.so.3", RTLD_NOW);
+        if (!lib) return false;
+        bool good = true;
+        auto load = [&](auto &f, const char *name) { f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(dlsym(lib, name)); good = good && f; };
+        load(bus_get_private, "dbus_bus_get_private"); load(set_exit_on_disconnect, "dbus_connection_set_exit_on_disconnect");
+        load(add_match, "dbus_bus_add_match"); load(add_filter, "dbus_connection_add_filter");
+        load(new_method_call, "dbus_message_new_method_call"); load(iter_init_append, "dbus_message_iter_init_append");
+        load(append_basic, "dbus_message_iter_append_basic"); load(open_container, "dbus_message_iter_open_container");
+        load(close_container, "dbus_message_iter_close_container"); load(send_with_reply, "dbus_connection_send_with_reply");
+        load(send, "dbus_connection_send"); load(flush, "dbus_connection_flush");
+        load(pending_completed, "dbus_pending_call_get_completed"); load(pending_steal_reply, "dbus_pending_call_steal_reply");
+        load(pending_unref, "dbus_pending_call_unref"); load(message_unref, "dbus_message_unref");
+        load(message_type, "dbus_message_get_type"); load(error_name, "dbus_message_get_error_name");
+        load(iter_init, "dbus_message_iter_init"); load(iter_get_arg_type, "dbus_message_iter_get_arg_type");
+        load(iter_get_basic, "dbus_message_iter_get_basic"); load(iter_next, "dbus_message_iter_next");
+        load(read_write, "dbus_connection_read_write"); load(dispatch, "dbus_connection_dispatch");
+        load(is_signal, "dbus_message_is_signal"); load(connection_close, "dbus_connection_close");
+        load(connection_unref, "dbus_connection_unref");
+        if (!good) return false;
+        connection = bus_get_private(1 /* DBUS_BUS_SYSTEM */, nullptr);
+        if (!connection) return false;
+        set_exit_on_disconnect(connection, 0);
+        add_filter(connection, filter, this, nullptr);
+        add_match(connection, "type='signal',sender='com.humanware.app.notification',path='/notification',"
+                              "interface='hwcommon.notification'", nullptr);
+        return true;
+    }
+    ~SystemBus() {
+        for (auto &c : calls) if (c.pending) pending_unref(c.pending);
+        if (connection) { connection_close(connection); connection_unref(connection); }
+    }
+    /* The answer signals, as dispatch hands each message over. */
+    static int filter(void *, void *message, void *self) {
+        auto bus = static_cast<SystemBus*>(self);
+        Iter it{};
+        if (!bus->is_signal(message, interface, "modalDialogAnswer") || !bus->iter_init(message, &it))
+            return 1;                                                      // DBUS_HANDLER_RESULT_NOT_YET_HANDLED
+        Answer a{{}, false};
+        const char *text = nullptr; Bool b = 0;
+        if (bus->iter_get_arg_type(&it) == 's') { bus->iter_get_basic(&it, &text); a.app = text ? text : ""; }
+        if (bus->iter_next(&it) && bus->iter_get_arg_type(&it) == 'b') { bus->iter_get_basic(&it, &b); a.yes = b; }
+        bus->answers.push_back(a);
+        return 0;                                                          // DBUS_HANDLER_RESULT_HANDLED
+    }
+    /* One argument of a call: 's' text, 'M' a message (a label on 3.1, LABELS: one segment of
+     * literal text, as the runtime's own labels; plain text on 2.6), 'b' a flag, 'i' a number,
+     * 'u' an unsigned number. */
+    struct Arg { char type; std::string text; int number; };
+    void *message(const char *method, const std::vector<Arg> &args, bool labels) {
+        if (!open()) throw std::runtime_error("notification centre unavailable: no system bus");
+        void *m = new_method_call("com.humanware.app.notification", "/notification", interface, method);
+        if (!m) throw std::runtime_error("notification centre call failed");
+        Iter top{}; iter_init_append(m, &top);
+        bool good = true;
+        for (const auto &a : args) {
+            const char *text = a.text.c_str();
+            if (a.type == 's' || (a.type == 'M' && !labels)) good = good && append_basic(&top, 's', &text);
+            else if (a.type == 'M') {
+                Iter array{}, segment{}; int zero = 0; uint32_t none = 0;
+                good = good && open_container(&top, 'a', "(siu)", &array) && open_container(&array, 'r', nullptr, &segment) &&
+                       append_basic(&segment, 's', &text) && append_basic(&segment, 'i', &zero) &&
+                       append_basic(&segment, 'u', &none) && close_container(&array, &segment) && close_container(&top, &array);
+            } else if (a.type == 'b') { Bool b = a.number != 0; good = good && append_basic(&top, 'b', &b); }
+            else if (a.type == 'u') { uint32_t u = static_cast<uint32_t>(a.number); good = good && append_basic(&top, 'u', &u); }
+            else { int32_t i = a.number; good = good && append_basic(&top, 'i', &i); }
+        }
+        if (!good) { message_unref(m); throw std::runtime_error("notification centre call failed"); }
+        return m;
+    }
+    /* Send METHOD for dialog ID; its reply (the centre's id) is collected by poll. */
+    void call(uint32_t id, const char *method, const std::vector<Arg> &args, bool labels) {
+        void *m = message(method, args, labels), *pending = nullptr;
+        bool sent = send_with_reply(connection, m, &pending, 0x7fffffff /* DBUS_TIMEOUT_INFINITE */) && pending;
+        message_unref(m);
+        if (!sent) throw std::runtime_error("notification centre call failed");
+        flush(connection);
+        calls.push_back({id, pending});
+    }
+    void close_now(uint32_t uid) {
+        void *m = message("closeNotification", {{'u', {}, static_cast<int>(uid)}}, false);
+        send(connection, m, nullptr); message_unref(m); flush(connection);
+    }
+    /* Close dialog ID: now if the centre has given its id, else once it does. */
+    bool close(uint32_t id) {
+        for (auto &c : calls) if (c.id == id) {
+            if (c.uid) close_now(c.uid); else c.close = true;
+            return true;
+        }
+        return false;
+    }
+    /* Read what arrived: replies to calls (their ids, or failures) and answer signals. */
+    void poll() {
+        if (!connection) return;
+        read_write(connection, 0);
+        while (dispatch(connection) == 0 /* DBUS_DISPATCH_DATA_REMAINS */) {}
+        for (auto &c : calls) {
+            if (!c.pending || !pending_completed(c.pending)) continue;
+            void *reply = pending_steal_reply(c.pending);
+            pending_unref(c.pending); c.pending = nullptr;
+            if (!reply) { failed.push_back({c.id, "no reply"}); continue; }
+            Iter it{};
+            if (message_type(reply) == 3 /* DBUS_MESSAGE_TYPE_ERROR */) failed.push_back({c.id, error_name(reply) ? error_name(reply) : "error"});
+            else if (iter_init(reply, &it) && iter_get_arg_type(&it) == 'u') iter_get_basic(&it, &c.uid);
+            message_unref(reply);
+            if (c.uid && c.close) close_now(c.uid);
+        }
+        /* Calls done with: replied, and old enough that no close can come for them in turn. */
+        while (calls.size() > 64 && !calls.front().pending) calls.erase(calls.begin());
+    }
+};
 }
 
 struct BrtRuntime {
@@ -1922,6 +2083,38 @@ struct BrtRuntime {
         }
         if (showing) set_current(*parent);
     }
+    /* System dialogs (brt_system_dialog): the bus, the dialogs waiting for an answer in the order
+     * asked (the centre's answer signals name the app, not the dialog, and it shows them in turn).
+     * Opening thread only. */
+    SystemBus system_bus;
+    uint32_t next_system = 0;
+    std::deque<uint32_t> waiting;
+    /* The name the firmware gives the notification centre for this app, as its toasts do: the
+     * Notifier's (BaseProcess::getDbusNotifier()), a std::string at +4 on both profiles. */
+    std::string notifier_name() {
+        auto notifier = symbol<void*(*)(void*)>(RTLD_DEFAULT, "_ZN8hwcommon11BaseProcess15getDbusNotifierEv")(app);
+        if (!notifier) throw std::runtime_error("notification centre unavailable");
+        return *reinterpret_cast<const std::string*>(static_cast<char*>(notifier) + 4);
+    }
+    /* Answers to the app's system dialogs, reported as SYSTEM events. */
+    void pump_system() {
+        if (!system_bus.connection) return;
+        system_bus.poll();
+        for (auto &[id, why] : system_bus.failed) {     // the centre refused it: no answer is coming
+            waiting.erase(std::remove(waiting.begin(), waiting.end(), id), waiting.end());
+            report({BRT_EVENT_SYSTEM, BRT_NO_PARENT, id, -1});
+        }
+        system_bus.failed.clear();
+        std::string name;
+        auto answers = std::move(system_bus.answers); system_bus.answers.clear();
+        for (auto &answer : answers) {
+            if (name.empty()) name = notifier_name();
+            if (answer.app != name) continue;
+            if (waiting.empty()) continue;
+            uint32_t uid = waiting.front(); waiting.pop_front();
+            report({BRT_EVENT_SYSTEM, BRT_NO_PARENT, uid, answer.yes ? 1 : 0});
+        }
+    }
     /* BaseApp::displayToast(label, feedback, queue, logging): the firmware's notification centre
      * (com.humanware.app.notification) shows it over whatever is current, for this app. */
     void toast_now(const std::string &text, int sound, int queue, int logging) {
@@ -2763,6 +2956,51 @@ extern "C" int brt_toast(BrtRuntime *self, const char *text, int feedback, unsig
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
+extern "C" int brt_system_dialog(BrtRuntime *self, int kind, const BrtSystemDialog *d, uint32_t *uid) {
+    try {
+        error.clear();
+        if (!self || !d || !d->text || d->feedback < 0 || (d->flags & ~7u) || (kind != BRT_SYSTEM_MESSAGE && kind != BRT_SYSTEM_QUESTION) ||
+            (!d->option1 != !d->option2) || (!d->title != !d->extra))
+            throw std::runtime_error("invalid system dialog");
+        if (kind != BRT_SYSTEM_QUESTION && (d->option1 || d->title)) throw std::runtime_error("only a question has options or a title");
+        self->check();
+        using Arg = SystemBus::Arg;
+        std::string name = self->notifier_name();
+        bool flush = d->flags & BRT_SYSTEM_FLUSH, log = d->flags & BRT_SYSTEM_LOG, forced = d->flags & BRT_SYSTEM_FORCED;
+        int priority = d->priority, sound = d->feedback;
+        uint32_t id = ++self->next_system;
+        auto call = [&](const char *method, std::vector<Arg> args) { self->system_bus.call(id, method, args, self->profile->hwlabel); };
+        switch (kind) {
+        case BRT_SYSTEM_MESSAGE:
+            call("createSystemMessage", {{'s', name, 0}, {'M', d->text, 0}, {'i', {}, priority}, {'b', {}, flush}, {'b', {}, log}, {'i', {}, sound}});
+            break;
+        case BRT_SYSTEM_QUESTION: {
+            std::vector<Arg> args{{'s', name, 0}, {'M', d->text, 0}};
+            const char *method = "createSystemQuestion";
+            if (d->title) { args.push_back({'M', d->title, 0}); args.push_back({'M', d->extra, 0}); method = "createSystemQuestionWithExtraMess"; }
+            if (d->option1) { args.push_back({'M', d->option1, 0}); args.push_back({'M', d->option2, 0}); if (!d->title) method = "createSystemQuestionWithOptionName"; }
+            else if (d->title) { args.push_back({'M', "Mess_Yes", 0}); args.push_back({'M', "Mess_No", 0}); }
+            for (Arg a : {Arg{'b', {}, flush}, Arg{'b', {}, log}, Arg{'i', {}, priority}, Arg{'i', {}, sound}, Arg{'b', {}, forced}}) args.push_back(a);
+            call(method, args);
+            self->waiting.push_back(id);
+            break;
+        }
+        }
+        if (uid) *uid = id;
+        return 1;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_system_close(BrtRuntime *self, uint32_t uid) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid system dialog");
+        self->check();
+        /* The centre answers a closed dialog that is showing with "no", in its turn: its place in
+         * the order of dialogs waiting stays. (One still waiting behind another is not taken away:
+         * it shows in its turn.) */
+        if (!self->system_bus.close(uid)) throw std::runtime_error("unknown system dialog");
+        return 1;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
 extern "C" int brt_create_editor(BrtRuntime *self, uint32_t id, uint32_t parent, const char *label, const char *initial) {
     try {
         error.clear();
@@ -2929,6 +3167,7 @@ extern "C" int brt_poll(BrtRuntime *self, int milliseconds, uint32_t *row) {
         self->check();
         for (unsigned i = 0; i < 64 && self->dispatch(self->connection.get()); ++i) {}
         self->drain();
+        self->pump_system();
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             if (self->input_overflow) throw std::runtime_error("native input queue overflow; restart application");
@@ -2952,6 +3191,7 @@ extern "C" int brt_poll_event(BrtRuntime *self, int milliseconds, BrtEvent *even
         self->check();
         for (unsigned i = 0; i < 64 && self->dispatch(self->connection.get()); ++i) {}
         self->drain();
+        self->pump_system();
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             if (self->input_overflow) throw std::runtime_error("native input queue overflow; restart application");
@@ -2983,6 +3223,7 @@ extern "C" int brt_poll_input(BrtRuntime *self, int milliseconds, BrtInput *inpu
         self->check();
         for (unsigned i=0; i<64 && self->dispatch(self->connection.get()); ++i) {}
         self->drain();
+        self->pump_system();
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             if (self->input_overflow) throw std::runtime_error("native input queue overflow; restart application");

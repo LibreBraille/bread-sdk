@@ -238,6 +238,15 @@ int main() {
     assert(brt_set_keys(&rt, 5, nullptr, 1, 0) == -1 && brt_set_keys(&rt, 5, key_codes, 2, 2) == -1);
     assert(brt_set_keys(&rt, 99, key_codes, 2, 0) == -1 && std::string(brt_error()) == "unknown container id");
     assert(brt_set_keys(&rt, 5, key_codes, 2, BRT_KEYS_UNHANDLED) >= 0 && brt_set_keys(&rt, 5, nullptr, 0, 0) >= 0);
+    BrtSystemDialog system{"Delete?", "Yes", nullptr, nullptr, nullptr, 0, 1, 0};
+    uint32_t system_id = 0;
+    assert(brt_system_dialog(&rt, BRT_SYSTEM_QUESTION, &system, &system_id) == -1);    // one answer
+    system = {"Saved", "Yes", "No", nullptr, nullptr, 0, 1, 0};
+    assert(brt_system_dialog(&rt, BRT_SYSTEM_MESSAGE, &system, &system_id) == -1);     // not a question
+    assert(std::string(brt_error()) == "only a question has options or a title");
+    system = {"Q?", nullptr, nullptr, nullptr, nullptr, 0, 1, 8};
+    assert(brt_system_dialog(&rt, BRT_SYSTEM_QUESTION, &system, &system_id) == -1);    // unknown flag
+    assert(brt_system_dialog(&rt, 3, &system, &system_id) == -1 && brt_system_close(&rt, 7) == -1);   // no such kind
     char key_name[8];
     assert(brt_key_command(&rt, 0xf817, "", key_name, sizeof key_name) == -1);
     // Value dialogs, forms, text flags: validation (the native work needs the firmware).

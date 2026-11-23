@@ -176,9 +176,11 @@ int brt_destroy_container(BrtRuntime *, uint32_t container);
  *              as brt_create_ask_choice
  *   KEY        container, row, value: a key the container takes (brt_set_keys), with the focused
  *              row's id (0 when none, or not a list), and the key's code as value
+ *   SYSTEM     BRT_NO_PARENT, row, value: a system question's answer (brt_system_dialog), its id
+ *              as row, value 1, 0 or -1 (refused)
  * brt_poll returns only ACTIVATED rows and discards the other kinds; use one or the other. */
 enum BrtEventKind { BRT_EVENT_ACTIVATED = 1, BRT_EVENT_CLOSED, BRT_EVENT_EXIT, BRT_EVENT_ANSWERED,
-    BRT_EVENT_FOCUSED, BRT_EVENT_MENU, BRT_EVENT_KEY };
+    BRT_EVENT_FOCUSED, BRT_EVENT_MENU, BRT_EVENT_KEY, BRT_EVENT_SYSTEM };
 enum BrtCloseReason { BRT_CLOSED_BY_USER = 0, BRT_CLOSED_BY_TIMEOUT = 1 };
 typedef struct { enum BrtEventKind kind; uint32_t container; uint32_t row; int32_t value; } BrtEvent;
 int brt_poll_event(BrtRuntime *, int milliseconds, BrtEvent *);
@@ -270,6 +272,31 @@ int brt_set_status(BrtRuntime *, uint32_t container, uint32_t id, const char *te
 /* Put the cursor on row INDEX (0-based in display order: the action rows, then appended
  * widgets in the order added). When the container is showing, the row is shown and announced. */
 int brt_set_cursor(BrtRuntime *, uint32_t container, size_t index);
+/* SYSTEM DIALOGS, from the firmware's notification centre (com.humanware.app.notification), as
+ * the firmware's own services show them: over whatever is current, this app's screens or another
+ * app's, so they work while the app is in the background too. KIND:
+ *   BRT_SYSTEM_MESSAGE    TEXT, which takes the user's keys until dismissed (a routing key),
+ *                         unlike a toast; no answer
+ *   BRT_SYSTEM_QUESTION   TEXT with two answers: the firmware's own, or OPTION1 (answers 1) and
+ *                         OPTION2 (answers 0); with TITLE and EXTRA, a row named TITLE that
+ *                         opens EXTRA, to read and close, comes before them
+ * (The centre's confirmation dialog, confirmed by a pound or Play key it names only in speech,
+ * and its text input, which braille typing does not reach, are for other HumanWare devices.)
+ * FEEDBACK is a sound (see brt_create_message); PRIORITY the centre's (the firmware's apps pass 1,
+ * its power manager 2 for what must not wait). FLAGS: BRT_SYSTEM_FLUSH drops this app's dialogs
+ * and toasts still queued there; BRT_SYSTEM_LOG keeps it in the centre's log; BRT_SYSTEM_FORCED
+ * is a question's "forced". Texts may be firmware message ids, shown in the device's language.
+ * 1 with the dialog's id (the runtime's) in UID, or -1. Sent at once; nothing waits on the centre.
+ * A question's answer arrives as BRT_EVENT_SYSTEM (container BRT_NO_PARENT, row the id, value 1
+ * the first answer, 0 the second, -1 the centre refused it). The centre names the app, not the
+ * dialog, in its answers: they are matched to questions in the order asked, as the centre shows
+ * them in turn. brt_system_close closes the one showing, which answers
+ * it 0; on 3.1 one still waiting behind another dialog is not taken away, and shows in its turn. */
+enum BrtSystemKind { BRT_SYSTEM_MESSAGE = 1, BRT_SYSTEM_QUESTION };
+enum BrtSystemFlags { BRT_SYSTEM_FLUSH = 1, BRT_SYSTEM_LOG = 2, BRT_SYSTEM_FORCED = 4 };
+typedef struct { const char *text, *option1, *option2, *title, *extra; int feedback, priority; unsigned flags; } BrtSystemDialog;
+int brt_system_dialog(BrtRuntime *, int kind, const BrtSystemDialog *, uint32_t *uid);
+int brt_system_close(BrtRuntime *, uint32_t uid);
 /* KEYS, as the firmware gives them: the code of a KeyCombinationEvent. A typed braille character is
  * U+2800 plus its dots (bit n-1 for dot n; 0x10000 may be set as well). A combination with Space is
  * 0xF800 plus its dots: Backspace is dot 7 (0x40) and Enter dot 8 (0x80), together or alone, so

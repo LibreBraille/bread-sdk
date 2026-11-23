@@ -113,9 +113,11 @@ uint32_t bread_app_top(BreadApp *);
  *              focused row's id and index (0 and -1 on an empty screen); answer it with a menu
  *              such as bread_app_ask_choice
  *   KEY        screen, row, value: a key the screen takes (bread_app_keys), with the focused
- *              row's id, and the key code as value */
+ *              row's id, and the key code as value
+ *   SYSTEM     -, row, value: a system question's answer (bread_app_system): its id as row,
+ *              value 1 (the first answer), 0 (the second) or -1 (refused) */
 enum BreadEventKind{BREAD_EVENT_ACTIVATED=1,BREAD_EVENT_BACK,BREAD_EVENT_CLOSED,BREAD_EVENT_ANSWERED,BREAD_EVENT_FOCUSED,
- BREAD_EVENT_MENU,BREAD_EVENT_KEY};
+ BREAD_EVENT_MENU,BREAD_EVENT_KEY,BREAD_EVENT_SYSTEM};
 typedef struct {enum BreadEventKind kind;uint32_t screen,row;int32_t value;} BreadEvent;
 /* 1 an event, 0 none. */
 int bread_app_event(BreadApp *,BreadEvent *);
@@ -135,6 +137,11 @@ int bread_app_can_back(BreadApp *,uint32_t screen,int can_back);
 int bread_app_keys(BreadApp *,uint32_t screen,const uint32_t *codes,size_t count,unsigned flags);
 /* What CODE means in the firmware's keymap CONTEXT: 1 with its command name, 0 none, -1 error. */
 int bread_app_key_command(BreadApp *,uint32_t code,const char *context,char *buffer,size_t size);
+/* A system dialog from the firmware's notification centre, shown over whatever is current, also
+ * while the app is in the background (see brt_system_dialog): KIND BRT_SYSTEM_MESSAGE or
+ * BRT_SYSTEM_QUESTION. A question's answer is BREAD_EVENT_SYSTEM with its ID as row. */
+int bread_app_system(BreadApp *,int kind,const BrtSystemDialog *,uint32_t *id);
+int bread_app_system_close(BreadApp *,uint32_t id);
 int bread_app_add_toggle(BreadApp *,uint32_t screen,uint32_t id,const char *label,const char *on,const char *off,int initial);
 int bread_app_set_toggle(BreadApp *,uint32_t screen,uint32_t id,int state);
 int bread_app_toggle_state(BreadApp *,uint32_t screen,uint32_t id);

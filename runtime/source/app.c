@@ -118,9 +118,10 @@ static void forget_answered(BreadApp *self){
  while(self->answered_count)(void)brt_destroy_container(self->native,self->answered[--self->answered_count]);
 }
 static void take(BreadApp *self,const BrtEvent *e){
- int i=stacked(self,e->container);if(i<0)return; /* popped by the app meanwhile */
+ int i=e->kind==BRT_EVENT_SYSTEM?0:stacked(self,e->container);if(i<0)return; /* popped by the app meanwhile */
  BreadEvent out={BREAD_EVENT_ACTIVATED,e->container,e->row,e->value};
  switch(e->kind){
+  case BRT_EVENT_SYSTEM:out.kind=BREAD_EVENT_SYSTEM;break;
   case BRT_EVENT_ACTIVATED:break;
   case BRT_EVENT_EXIT:out.kind=BREAD_EVENT_BACK;break;
   case BRT_EVENT_FOCUSED:out.kind=BREAD_EVENT_FOCUSED;break;
@@ -308,6 +309,8 @@ int bread_app_cursor(BreadApp *self,uint32_t screen,size_t row){NATIVE(brt_set_c
 int bread_app_can_back(BreadApp *self,uint32_t screen,int can_back){NATIVE(brt_set_can_back(self->native,screen,can_back));}
 int bread_app_keys(BreadApp *self,uint32_t screen,const uint32_t *codes,size_t count,unsigned flags){NATIVE(brt_set_keys(self->native,screen,codes,count,flags));}
 int bread_app_key_command(BreadApp *self,uint32_t code,const char *context,char *buffer,size_t size){NATIVE(brt_key_command(self->native,code,context,buffer,size));}
+int bread_app_system(BreadApp *self,int kind,const BrtSystemDialog *dialog,uint32_t *id){NATIVE(brt_system_dialog(self->native,kind,dialog,id));}
+int bread_app_system_close(BreadApp *self,uint32_t id){NATIVE(brt_system_close(self->native,id));}
 int bread_app_insert_row(BreadApp *self,uint32_t screen,size_t index,uint32_t id,const char *label){NATIVE(brt_insert_row(self->native,screen,index,id,label));}
 int bread_app_remove_row(BreadApp *self,uint32_t screen,size_t index){NATIVE(brt_remove_row(self->native,screen,index));}
 int bread_app_add_toggle(BreadApp *self,uint32_t screen,uint32_t id,const char *label,const char *on,const char *off,int initial){NATIVE(brt_add_toggle(self->native,screen,id,label,on,off,initial));}
