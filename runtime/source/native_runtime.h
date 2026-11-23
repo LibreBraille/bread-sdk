@@ -329,8 +329,10 @@ int brt_toggle_state(BrtRuntime *, uint32_t container, uint32_t id);
 int brt_state(BrtRuntime *, BrtState *);
 /* Baker's launch argument, as the firmware's own ArgumentParser split it
  * (key=value items, quotes stripped). It belongs to the focus_epoch at the end
- * of the resume that delivered it or, if a native dialog was current then, to
- * the epoch when that dialog returns to the root. Any later root refocus (a
+ * of the resume that delivered it when one of the app's containers is current
+ * (the root or one it made: a list, dialog or surface) or, if a firmware
+ * container that is not the app's was current then, to the epoch when the app's
+ * containers are current again. Any later refocus (returning to the root, a
  * native dialog returning) has no argument. 1 copies the NUL-terminated value;
  * 0 the current epoch has no such key, or the app is not focused; -1 invalid
  * request or capacity below value length + 1. */

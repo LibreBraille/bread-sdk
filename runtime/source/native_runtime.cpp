@@ -415,10 +415,12 @@ struct BrtRuntime {
     /* Baker's launch argument, parsed by the firmware, for the resume whose
      * focus_serial is argument_serial. Like native onFocusGetWithArgument it is
      * delivered once: it belongs to argument_epoch, the focus_epoch at the end
-     * of that resume, or, if a native dialog was current then (argument_pending),
-     * of the root refocus when that dialog returns. Any later root refocus
-     * advances focus_epoch and reports no argument. resume_serial is the serial
-     * of the innermost resume in progress, so an outer resume's older
+     * of that resume when one of the app's own screens is current (the root, or
+     * a list, dialog or surface it pushed), or, if a firmware screen that is not
+     * the app's was current then (argument_pending), the focus_epoch when the
+     * app's screens are current again. Any later refocus (returning to the root
+     * included) advances focus_epoch and reports no argument. resume_serial is
+     * the serial of the innermost resume in progress, so an outer resume's older
      * arguments cannot replace a nested resume's. */
     Arguments arguments;
     uint64_t argument_serial = 0, argument_epoch = 0, resume_serial = 0;
@@ -466,6 +468,16 @@ struct BrtRuntime {
         --native_depth;
         if (focus_call) --focus_transition;
         note_current(now);
+        deliver_argument();
+    }
+    /* The app's own screen is current: the root, or any container it made. Caller holds ui_mutex. */
+    bool app_current() { return root_current || current_is_ours(); }
+    /* A launch argument held while a firmware screen was current belongs to the focus in which
+     * the app's own screens are current again, whichever of them it is. Caller holds ui_mutex. */
+    void deliver_argument() {
+        if (argument_pending && !closing && focused && argument_serial == focus_serial && app_current()) {
+            argument_epoch = focus_epoch; argument_pending = false;
+        }
     }
     bool surface_key(const void *event, unsigned flags) {
         if (!event) return false;
@@ -778,9 +790,9 @@ struct BrtRuntime {
          * Completing the older resume must not restore stale SDK focus. */
         if (!self->closing && serial == self->focus_serial) {
             self->focused = true;
-            /* With a native dialog current, the app sees this focus only when
-             * the dialog returns to the root; deliver the argument then. */
-            if (self->root_current) self->argument_epoch = self->focus_epoch;
+            /* With a firmware screen current that is not the app's, the app sees this focus only
+             * when that screen returns to one of the app's; deliver the argument then. */
+            if (self->app_current()) self->argument_epoch = self->focus_epoch;
             else self->argument_pending = true;
         }
     }
@@ -812,10 +824,7 @@ struct BrtRuntime {
         catch (...) {self->finish_native();throw;}
         self->finish_native();
         std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-        if (self->argument_pending && !self->closing && self->root_current &&
-            self->argument_serial == self->focus_serial) {
-            self->argument_epoch = self->focus_epoch; self->argument_pending = false;
-        }
+        self->deliver_argument();
     }
     /* Replaces primary onFocusGetWithArgument, which BaseApp::onResumeEvent calls
      * with ArgumentParser::parse(argument) for a non-empty argument. Stock apps

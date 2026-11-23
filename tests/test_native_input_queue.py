@@ -90,6 +90,12 @@ class NativeFocusArguments(unittest.TestCase):
         # newer arguments; quoted values keep spaces.
         self.group('delivery')
 
+    def test_argument_reaches_app_on_its_pushed_screens_once(self):
+        # Launched while a pushed surface or widget list is current: delivered with that focus
+        # change; held only while a firmware screen that is not the app's is current, then
+        # delivered when the app's own list is current again; never again on return to root.
+        self.group('screens')
+
     def test_oversized_arguments_record_nothing(self):
         result = self.group('limits')
         self.assertIn('focus arguments rejected', result.stderr)

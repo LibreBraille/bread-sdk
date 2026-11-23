@@ -10,7 +10,9 @@
  * the root Container's onResume (vptr slot 29) and displayCurrentContainer,
  * which calls Container::displayCurrentItem (slot 8). Neither runs Container
  * onFocus (slot 28); that comes from callOnFocus, e.g. a native dialog
- * returning. While `dialog` is set, the current container is not the root. */
+ * returning. While `dialog` is set, the current container is a firmware one
+ * that is not the app's; while `screen` is set (and no dialog), it is a
+ * container the app pushed. */
 #include "native_runtime.cpp"
 #include <cstdio>
 #include <cstdlib>
@@ -53,7 +55,9 @@ struct FakeApp {
     std::array<void*, 44> root_table{};
     alignas(8) unsigned char root[256]{};
     alignas(8) unsigned char dialog_container[8]{};
+    alignas(8) unsigned char screen_container[8]{};
     bool dialog = false;
+    void *screen = nullptr;
     std::string nested; // delivered reentrantly inside the next resume, before its focus call
     const Profile *profile;
     static FakeApp *current;
@@ -132,7 +136,8 @@ static BrtRuntime *open_fixture(FakeApp &fake, const Profile *profile) {
     BrtRuntime::instance = runtime;
     runtime->install_guards();
     runtime->current_container = [](void *) -> void * {
-        return FakeApp::current->dialog ? FakeApp::current->dialog_container : FakeApp::current->root;
+        auto *fake = FakeApp::current;
+        return fake->dialog ? fake->dialog_container : fake->screen ? fake->screen : fake->root;
     };
     runtime->dispatch = no_dispatch;
     runtime->running = true;
@@ -235,6 +240,54 @@ static void delivery(const Profile *profile) {
     close_fixture(runtime);
 }
 
+/* An app on one of its own pushed screens gets the argument with the launch's focus change, not
+ * only once it pops back to the root; popping back later does not deliver it again. */
+static void screens(const Profile *profile) {
+    char value[64];
+    FakeApp fake(profile);
+    BrtRuntime *runtime = open_fixture(fake, profile);
+    auto push = [&](BrtRuntime::ContainerKind kind) {
+        auto node = std::make_shared<BrtRuntime::Container>();
+        node->kind = kind; node->id = 7; node->serial = 100;
+        node->native = Shared(fake.screen_container, [](void *) {});
+        runtime->nodes.push_back(node); fake.screen = fake.screen_container;
+        fake.refocus();                      // the pushed screen takes focus
+    };
+    auto pop = [&] { runtime->nodes.pop_back(); fake.screen = nullptr; fake.refocus(); };
+    fake.deliver("");
+    CHECK(app_state_argument(runtime, "content", value, sizeof value) == 0);
+    /* A pushed surface is current: delivered at once. */
+    push(BrtRuntime::ContainerKind::Surface);
+    BrtState state{}; CHECK(!brt_state(runtime, &state) && state.surface_current && !state.root_current && state.current == 7);
+    CHECK(app_state_argument(runtime, "content", value, sizeof value) == 0);
+    fake.deliver("content=/surface.brf");
+    CHECK(app_state_argument(runtime, "content", value, sizeof value) == 1 && !std::strcmp(value, "/surface.brf"));
+    CHECK(get(runtime, "content", 1) == "/surface.brf");
+    /* Back on the root: no second delivery, no stale path. */
+    pop();
+    CHECK(app_state_argument(runtime, "content", value, sizeof value) == 0);
+    CHECK(get(runtime, "content", 0).empty());
+    /* A pushed widget list is current: delivered at once too. */
+    push(BrtRuntime::ContainerKind::List);
+    CHECK(!brt_state(runtime, &state) && !state.surface_current && !state.root_current && state.current == 7);
+    CHECK(app_state_argument(runtime, "content", value, sizeof value) == 0);
+    fake.deliver("content=/list.brf");
+    CHECK(app_state_argument(runtime, "content", value, sizeof value) == 1 && !std::strcmp(value, "/list.brf"));
+    /* Held while a firmware screen that is not the app's is current, then delivered once when
+     * it returns to the app's list (not only to the root)... */
+    fake.dialog = true;
+    fake.deliver("content=/held.brf");
+    CHECK(app_state_argument(runtime, "content", value, sizeof value) == 0);
+    CHECK(get(runtime, "content", 0).empty());
+    fake.dialog = false; fake.refocus();
+    CHECK(app_state_argument(runtime, "content", value, sizeof value) == 1 && !std::strcmp(value, "/held.brf"));
+    /* ...and not again when the app returns to the root. */
+    pop();
+    CHECK(app_state_argument(runtime, "content", value, sizeof value) == 0);
+    CHECK(get(runtime, "content", 0).empty());
+    close_fixture(runtime);
+}
+
 static void limits(const Profile *profile) {
     FakeApp fake(profile);
     BrtRuntime *runtime = open_fixture(fake, profile);
@@ -310,6 +363,7 @@ int main(int argc, char **argv) {
     for (const auto &profile : profiles) {
         if (group == "focus") focus(&profile);
         else if (group == "delivery") delivery(&profile);
+        else if (group == "screens") screens(&profile);
         else if (group == "limits") limits(&profile);
         else if (group == "capacity") capacity(&profile);
         else if (group == "mismatch") mismatch(&profile);

@@ -32,9 +32,11 @@ int bread_app_state(BreadApp *,BrtState *);
 /* Launch argument from the firmware's own argument parser, exactly as stock apps
  * receive it. Baker's file-manager launches use key "content" with the file's
  * path. Read it once when bread_app_poll reports the BRT_INPUT_STATE focus
- * change that follows the launch (if a native dialog was showing, the change
- * when it returns to the app); later focus changes, such as returning from a
- * native dialog, report no argument. A relaunch, even with the same argument,
+ * change that follows the launch, whichever of the app's screens is on top (the
+ * root, or a screen, dialog or surface it pushed); only if a firmware screen that
+ * is not the app's was showing does it wait for the change when that returns to
+ * one of the app's. Later focus changes, such as popping back to the root or
+ * returning from a native dialog, report no argument. A relaunch, even with the same argument,
  * is a new focus change with the argument again. 1 copied the NUL-terminated
  * value; 0 no such key for this focus change (or not focused); -1 error, see
  * bread_app_error (a capacity below the value length + 1 names the size needed).
