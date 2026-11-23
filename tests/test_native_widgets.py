@@ -42,10 +42,22 @@ static const bread_native::Profile *find(const char *name) {
     return nullptr;
 }
 int main() {
-    auto nls31 = find("nls-3.1"), classic = find("braille-reader-2.6"), unknown = find("nls");
+    auto nls31 = find("nls-3.1"), classic = find("braille-reader-2.6"), nls301 = find("nls");
     assert(nls31 && nls31->edit_bytes == 288 && nls31->edit_mode == 0xa5 && nls31->choice_bytes == 224);
     assert(classic && classic->edit_bytes == 280 && classic->edit_mode == 0x9d && classic->choice_bytes == 216);
-    assert(unknown && unknown->edit_bytes == 0 && unknown->choice_bytes == 0);
+    // 3.0.1 is 2.6's ABI except MultipleValuePrompt, which lacks 2.6's trailing std::string.
+    assert(nls301 && nls301->edit_bytes == 280 && nls301->edit_mode == 0x9d && nls301->choice_bytes == 192);
+    assert(nls301->diff_bytes == 0 && find("nls-menuext")->choice_bytes == 192);
+    /* Every widget field zero: what an uncharacterized firmware's profile looks like. */
+    static bread_native::Profile blank = *nls301;
+    blank.toggle_bytes = blank.toggle_value = 0; blank.toggle_words = 0;
+    blank.edit_bytes = blank.edit_mode = blank.choice_bytes = blank.question_bytes = blank.question_confirm = 0;
+    blank.edit_words = blank.choice_words = 0;
+    blank.status_bytes = 0; blank.status_words = 0; blank.diff_bytes = 0; blank.diff_words = 0;
+    blank.document_bytes = 0; blank.document_words = 0; blank.wait_bytes = blank.wait_progress = 0; blank.wait_words = 0;
+    blank.value_bytes = blank.value_confirm = blank.value_cancel = blank.form_bytes = blank.form_confirm = 0;
+    blank.multiline_bytes = blank.loading_bytes = blank.dial_bytes = blank.dismiss_bytes = 0;
+    const bread_native::Profile *unknown = &blank;
 
     BrtRuntime runtime;
     runtime.profile = nls31;

@@ -51,16 +51,27 @@ static std::shared_ptr<C> make(BrtRuntime &rt, uint64_t serial, uint32_t id, K k
     return node;
 }
 int main() {
-    const bread_native::Profile *nls31 = nullptr, *unknown = nullptr;
+    const bread_native::Profile *nls31 = nullptr, *nls301 = nullptr;
     for (const auto &candidate : bread_native::profiles) {
         if (!std::strcmp(candidate.name, "nls-3.1")) nls31 = &candidate;
-        if (!std::strcmp(candidate.name, "nls")) unknown = &candidate;
+        if (!std::strcmp(candidate.name, "nls")) nls301 = &candidate;
     }
     assert(nls31 && nls31->question_bytes == 328 && nls31->question_confirm == 256);
     for (const auto &candidate : bread_native::profiles)
         if (!std::strcmp(candidate.name, "braille-reader-2.6"))
             assert(candidate.question_bytes == 320 && candidate.question_confirm == 248);
-    assert(unknown && unknown->question_bytes == 0);
+    assert(nls301 && nls301->question_bytes == 320 && nls301->question_confirm == 248);
+    assert(nls301->value_bytes == 296 && nls301->wait_bytes == 288 && nls301->multiline_bytes == 368);
+    /* Every widget field zero: what an uncharacterized firmware's profile looks like. */
+    static bread_native::Profile blank = *nls301;
+    blank.toggle_bytes = blank.toggle_value = 0; blank.toggle_words = 0;
+    blank.edit_bytes = blank.edit_mode = blank.choice_bytes = blank.question_bytes = blank.question_confirm = 0;
+    blank.edit_words = blank.choice_words = 0;
+    blank.status_bytes = 0; blank.status_words = 0; blank.diff_bytes = 0; blank.diff_words = 0;
+    blank.document_bytes = 0; blank.document_words = 0; blank.wait_bytes = blank.wait_progress = 0; blank.wait_words = 0;
+    blank.value_bytes = blank.value_confirm = blank.value_cancel = blank.form_bytes = blank.form_confirm = 0;
+    blank.multiline_bytes = blank.loading_bytes = blank.dial_bytes = blank.dismiss_bytes = 0;
+    const bread_native::Profile *unknown = &blank;
 
     BrtRuntime rt;
     rt.profile = nls31;

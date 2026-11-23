@@ -1947,11 +1947,13 @@ struct BrtRuntime {
             if (auto node = owner.lock()) {
                 std::string value;
                 { std::lock_guard<std::recursive_mutex> lock(ui_mutex); value = node->answer; }
-                try {
-                    symbol<void(*)(const void*,const std::string&,bool)>(libraries[0],
-                        "_ZNK19EnterValueContainer8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb")
-                        (node->native.get(), value, true);
-                } catch (...) {}
+                /* const on 2.6 and 3.1, non-const on 3.0.1; the calling convention is the same. */
+                using SetValue = void(*)(const void*,const std::string&,bool);
+                auto set = reinterpret_cast<SetValue>(dlsym(libraries[0],
+                    "_ZNK19EnterValueContainer8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb"));
+                if (!set) set = reinterpret_cast<SetValue>(dlsym(libraries[0],
+                    "_ZN19EnterValueContainer8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb"));
+                if (set) set(node->native.get(), value, true);
             }
             answer(owner, 0);
         };

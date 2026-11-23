@@ -45,10 +45,20 @@ int main() {
         if (!std::strcmp(candidate.name, "braille-reader-2.6")) classic = &candidate;
     assert(classic && classic->toggle_bytes == 192 && classic->toggle_value == 0x80);
     // A firmware whose toggle ABI is not characterized must refuse, never guess.
-    const bread_native::Profile *unknown = nullptr;
+    const bread_native::Profile *nls301 = nullptr;
     for (const auto &candidate : bread_native::profiles)
-        if (!std::strcmp(candidate.name, "nls")) unknown = &candidate;
-    assert(unknown && unknown->toggle_bytes == 0);
+        if (!std::strcmp(candidate.name, "nls")) nls301 = &candidate;
+    assert(nls301 && nls301->toggle_bytes == 192 && nls301->toggle_value == 0x80 && nls301->toggle_words == 28);
+    /* Every widget field zero: what an uncharacterized firmware's profile looks like. */
+    static bread_native::Profile blank = *nls301;
+    blank.toggle_bytes = blank.toggle_value = 0; blank.toggle_words = 0;
+    blank.edit_bytes = blank.edit_mode = blank.choice_bytes = blank.question_bytes = blank.question_confirm = 0;
+    blank.edit_words = blank.choice_words = 0;
+    blank.status_bytes = 0; blank.status_words = 0; blank.diff_bytes = 0; blank.diff_words = 0;
+    blank.document_bytes = 0; blank.document_words = 0; blank.wait_bytes = blank.wait_progress = 0; blank.wait_words = 0;
+    blank.value_bytes = blank.value_confirm = blank.value_cancel = blank.form_bytes = blank.form_confirm = 0;
+    blank.multiline_bytes = blank.loading_bytes = blank.dial_bytes = blank.dismiss_bytes = 0;
+    const bread_native::Profile *unknown = &blank;
 
     BrtRuntime runtime;
     runtime.profile = profile;
@@ -103,6 +113,10 @@ int main() {
     try { runtime.enqueue([] { throw std::runtime_error("boom"); }); }
     catch (const std::exception &e) { reported = std::string(e.what()) == "live update failed: boom"; }
     assert(reported && runtime.pending.empty());
+
+    runtime.profile = unknown;                                   // refuse, never guess
+    assert(brt_add_toggle(&runtime, 0, 8, "x", "on", "off", 0) == -1);
+    assert(std::string(brt_error()) == "toggle widget unavailable for this firmware profile");
 
     BrtRuntime::instance = nullptr;
     puts("native toggle tests passed");
