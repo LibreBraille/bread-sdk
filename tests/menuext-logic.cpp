@@ -179,7 +179,14 @@ static void registry() {
     CHECK(why_of(managed + "menu=" + std::string(64, 'm') + "\nservice=a\n") == "ok");
     CHECK(why_of(managed + "menu=" + std::string(65, 'm') + "\nservice=a\n") == "bad menu");
     CHECK(why_of(managed + "menu=a\n") == "menu without service");
-    CHECK(why_of(managed + "service=a\n") == "service without menu");
+    // A service without a menu gets only its D-Bus policy.
+    CHECK(parse_text(managed + "service=my_app2\n", e, why) && e.menu.empty() && e.service == "my_app2");
+    CHECK(why_of(managed + "service=\n") == "bad service");
+    CHECK(why_of(managed + "service=A\n") == "bad service");
+    CHECK(why_of(managed + "service=a\nservice=a\n") == "duplicate key service");
+    CHECK(why_of(base + "service=a\n") == "service requires app_id org.bread.menutest.<id>");
+    CHECK(why_of("id=1100\napp_id=org.bread.x.1100\nname=a\nexec=/a\nservice=a\n") ==
+          "service requires app_id org.bread.menutest.<id>");
     CHECK(why_of(managed + "menu=\nservice=a\n") == "bad menu");
     CHECK(why_of(managed + "menu=a;b\nservice=a\n") == "bad menu");
     for (const char *bad : {"", "A", "1a", "_a", "a-b", "a.b", "a b", "aB", "a\r"})

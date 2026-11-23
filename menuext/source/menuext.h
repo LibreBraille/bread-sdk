@@ -22,7 +22,7 @@ struct Result { size_t maps, inserted, rejected; };
 const char *pin_label(const std::string &sha256, const char *process);
 bool check_entry(const std::string &id, Entry &entry, std::string &why);
 // Parses registry text (key=value lines, blank lines and "#" comments; each key
-// at most once; menu and service together) into a fresh entry and checks it.
+// at most once; menu only with service) into a fresh entry and checks it.
 bool parse_text(const std::string &text, Entry &entry, std::string &why);
 // Optional extensions/extensions_mode keys; nullptr means the key is absent.
 bool parse_extensions(const std::string *extensions, const std::string *mode, Entry &entry, std::string &why);

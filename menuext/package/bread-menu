@@ -7,7 +7,9 @@
 #   /mnt/profile/appsConfigs/<service>.xml      activity configuration
 #   /etc/dbus-1/system.d/<dash>.conf            D-Bus policy for com.humanware.app.<service>
 #   one row in both appmenu.xml files, before com.humanware.clock in the reader's product
-# where <dash> is <service> with "_" replaced by "-".
+# where <dash> is <service> with "_" replaced by "-". An entry with service= and
+# no menu= (an app another app opens) gets only the D-Bus policy. When an entry
+# gains or loses menu=, the launcher, configuration and row follow it.
 #
 # Usage: bread-menu sync [--boot] [--require SERVICE] [--root ROOT]
 #        bread-menu purge [--root ROOT]
@@ -21,6 +23,7 @@
 # State (/opt/var/lib/bread-menu, mode 700):
 #   env                         runtime, model and menu version the apps were built for
 #   apps/<service>/             activity app_id row files managed.1-3 conf installed
+#                               (without menu=: no row, files lines 1-2 empty, managed.3 only)
 #   menus/synthesized           the user menu was created from the root menu
 #   journal/                    an unfinished transaction, finished on the next run
 #   lock/pid                    "<pid> <boot id>"; broken when that process is gone
@@ -103,8 +106,8 @@ function number(s,   i, v) {
 }
 function label_ok(s) { return s != "" && length(s) <= 64 && s ~ /^[A-Za-z0-9 ._+()-]+$/ }
 function check(   v, list, rest, bar, item, n, seen, digits) {
-    # parse_text: menu/service pairing and empty values, then check_entry, then extensions.
-    if (hmenu != hsvc) { if (hmenu) return "menu without service"; return "service without menu" }
+    # parse_text: menu needs service, empty values, then check_entry, then extensions.
+    if (hmenu && !hsvc) return "menu without service"
     if (hmenu && menu == "") return "bad menu"
     if (hsvc && svc == "") return "bad service"
     v = number(id)
@@ -118,10 +121,13 @@ function check(   v, list, rest, bar, item, n, seen, digits) {
         if (digits != idn) return "org.bread. app_id must end in id"
     }
     if (!label_ok(name)) return "bad name"
-    if (hmenu) {
-        if (!label_ok(menu)) return "bad menu"
+    if (hsvc) {
+        if (hmenu && !label_ok(menu)) return "bad menu"
         if (length(svc) > 48 || svc !~ /^[a-z][a-z0-9_]*$/) return "bad service"
-        if (app != "org.bread.menutest." idn) return "menu requires app_id org.bread.menutest.<id>"
+        if (app != "org.bread.menutest." idn) {
+            if (hmenu) return "menu requires app_id org.bread.menutest.<id>"
+            return "service requires app_id org.bread.menutest.<id>"
+        }
     }
     if (ex == "" || length(ex) > 400 || substr(ex, 1, 1) != "/" || ex !~ "^[A-Za-z0-9 _./=:+,@%-]+$") return "bad exec"
     if (hmode) {
@@ -600,12 +606,12 @@ if [ "$command" = sync ]; then
     while IFS='|' read -r r_kind r_file r_valid r_why r_id r_app_id r_exec r_menu r_service; do
         if [ "$r_valid" = no ] || [ "$r_valid" = dir ]; then
             # Only an entry that looks managed is ours to report.
-            if [ "$r_valid" = no ] && [ "$r_kind" = opt ] && grep -q '^menu=' "$optreg/$r_file" 2>/dev/null; then
+            if [ "$r_valid" = no ] && [ "$r_kind" = opt ] && grep -Eq '^(menu|service)=' "$optreg/$r_file" 2>/dev/null; then
                 report "conf $r_file invalid $r_why"; skipped=1
             fi
             continue
         fi
-        [ -n "$r_menu" ] || continue
+        [ -n "$r_service" ] || continue
         if [ "$r_kind" = etc ]; then report "conf $r_file skipped managed entries must be in /opt/etc/bread-menu/apps.d"; skipped=1; continue; fi
         if [ "$r_valid" = dup ]; then report "conf $r_file skipped duplicate id or app_id"; skipped=1; continue; fi
         if [ "$clash" = 1 ]; then continue; fi
@@ -650,9 +656,8 @@ while IFS= read -r t_service; do
     else
         t_valid=$(printf '%s\n' "$t_record" | cut -d'|' -f3)
         t_why=$(printf '%s\n' "$t_record" | cut -d'|' -f4)
-        t_menu=$(printf '%s\n' "$t_record" | cut -d'|' -f8)
         t_svc=$(printf '%s\n' "$t_record" | cut -d'|' -f9)
-        if [ "$t_valid" = yes ] && { [ -z "$t_menu" ] || [ "$t_svc" != "$t_service" ]; }; then
+        if [ "$t_valid" = yes ] && [ "$t_svc" != "$t_service" ]; then
             printf '%s\n' "$t_service" >>"$work/remove"
         else
             printf '%s\n' "$t_service" >>"$work/keep"
@@ -673,7 +678,7 @@ require_code() {
         [ "$q_kind" = opt ] && [ "$q_valid" = no ] || continue
         if grep -qx "service=$require" "$optreg/$q_file" 2>/dev/null; then return 5; fi
     done <"$registry"
-    if is_desired "$require" || awk -F'|' -v s="$require" '$1 == "opt" && $3 == "yes" && $8 != "" && $9 == s { x = 1 } END { exit !x }' "$registry"; then
+    if is_desired "$require" || awk -F'|' -v s="$require" '$1 == "opt" && $3 == "yes" && $9 == s { x = 1 } END { exit !x }' "$registry"; then
         [ -f "$work/next/apps/$require/installed" ] || return 5
         if grep -Eq "^app $require (conflict|kept|skipped|legacy-pending)" "$work/report"; then return 5; fi
         return 0
@@ -838,20 +843,20 @@ if [ -f "$root/$user_menu" ] && [ ! -L "$root/$user_menu" ]; then menu_src_6=$ro
 elif [ ! -e "$root/$user_menu" ] && [ ! -L "$root/$user_menu" ] && [ -n "$menu_src_5" ]; then menu_src_6=$menu_src_5; synth_candidate=1
 fi
 
-# --- Legacy adoption (Package Manager and Braille Shell integrate.sh).
+# --- Legacy adoption (Package Manager integrate.sh).
 
 legacy_dir() {
     case "$1" in
         package_manager) echo opt/var/lib/package-manager/integration ;;
-        braille_shell) echo opt/var/lib/braille-shell/integration ;;
         *) return 1 ;;
     esac
 }
-legacy_activity() { case "$1" in package_manager) echo 1001 ;; braille_shell) echo 1004 ;; esac; }
+legacy_activity() { case "$1" in package_manager) echo 1001 ;; esac; }
 first_line() { la_value=; [ -f "$1" ] && [ ! -L "$1" ] && read -r la_value <"$1"; printf '%s' "$la_value"; }
 
 # adopt_legacy SERVICE DASH GENDIR ROW: 0 adopted (T set), 1 nothing legacy,
-# 2 not adoptable (a_why set).
+# 2 not adoptable (a_why set). integrate.sh always wrote a row, so a conf
+# without menu= (empty ROW) is not adoptable.
 adopt_legacy() {
     al_rel=$(legacy_dir "$1") || return 1
     al_dir=$root/$al_rel
@@ -860,6 +865,7 @@ adopt_legacy() {
         || { a_why='unsafe legacy state'; a_word=conflict; return 2; }
     if [ ! -f "$al_dir/activity" ]; then a_why='legacy stock-slot integration; run its legacy-integrate.sh remove first'; a_word=legacy-pending; return 2; fi
     a_word=conflict
+    [ -n "$4" ] || { a_why='legacy integration has a menu row; the conf has no menu='; return 2; }
     [ "$(first_line "$al_dir/activity")" = "$(legacy_activity "$1")" ] && [ "$r_id" = "$(legacy_activity "$1")" ] \
         || { a_why='legacy activity differs'; return 2; }
     [ "$(first_line "$al_dir/runtime")" = "$env_runtime" ] && [ "$(first_line "$al_dir/model")" = "$env_model" ] \
@@ -902,10 +908,13 @@ plan_app() {
     S=$r_service
     dash=$(printf '%s' "$S" | tr _ -)
     a_why= a_word= a_tracked=0 a_legacy= a_div=0 a_changed=0 T=
+    # Without menu= only the D-Bus policy (file 3) is wanted, and no row.
+    a_rows=1 R=
+    [ -n "$r_menu" ] || a_rows=0
     g=$work/gen/$S
     mkdir -p "$g" || fail 'cannot prepare generation'
     gen_files "$g" "$S" "$dash" "$r_app_id" "$r_exec"
-    R=$(row_for "$r_app_id" "$S" "$r_menu")
+    [ "$a_rows" = 0 ] || R=$(row_for "$r_app_id" "$S" "$r_menu")
     if is_tracked "$S"; then
         a_tracked=1; T=$state/apps/$S
     else
@@ -924,11 +933,21 @@ plan_app() {
     i=0
     for rel in "usr/bin/bread-$dash" "mnt/profile/appsConfigs/$S.xml" "etc/dbus-1/system.d/$dash.conf"; do
         i=$((i+1))
-        printf '%s\n' "$rel" >>"$N/files"
         target=$root/$rel
+        m=
+        [ "$a_tracked" = 0 ] || [ ! -f "$T/managed.$i" ] || m=$T/managed.$i
+        if [ "$a_rows" = 0 ] && [ "$i" != 3 ]; then
+            # Without menu= the launcher and the activity configuration go, if unchanged.
+            printf '\n' >>"$N/files"
+            [ -n "$m" ] && [ -f "$target" ] || continue
+            if ! path_safe "$rel"; then say "not removing unsafe path /$rel"; continue; fi
+            if cmp -s "$target" "$m"; then stage_delete "$rel" "$a_ops"; a_changed=1
+            else say "preserving changed file: /$rel"; a_div=1; fi
+            continue
+        fi
+        printf '%s\n' "$rel" >>"$N/files"
         if ! path_safe "$rel"; then a_why="unsafe path /$rel"; break; fi
-        if [ "$a_tracked" = 1 ]; then
-            m=$T/managed.$i
+        if [ -n "$m" ]; then
             if [ ! -e "$target" ]; then
                 stage_write "$g/$i" "$rel" "$a_ops"; cp "$g/$i" "$N/managed.$i"; a_changed=1
             elif cmp -s "$target" "$m"; then
@@ -938,11 +957,13 @@ plan_app() {
                 cp "$g/$i" "$N/managed.$i"
             else
                 # Changed by the user: keep it, and keep the record it is compared with.
-                if [ -f "$m" ]; then cp "$m" "$N/managed.$i"; else : >"$N/managed.$i"; fi
+                cp "$m" "$N/managed.$i"
                 a_div=1
             fi
+        elif [ -e "$target" ] || [ -L "$target" ]; then
+            # Not ours, even with identical bytes: another package may own it.
+            a_why="occupied /$rel"; break
         else
-            if [ -e "$target" ] || [ -L "$target" ]; then a_why="occupied /$rel"; break; fi
             stage_write "$g/$i" "$rel" "$a_ops"; cp "$g/$i" "$N/managed.$i"; a_changed=1
         fi
     done
@@ -953,7 +974,7 @@ plan_app() {
         old_app_id=$(cat "$T/app_id" 2>/dev/null)
         [ "$old" != "$R" ] || old=
     fi
-    if [ -z "$a_why" ]; then
+    if [ -z "$a_why" ] && [ "$a_rows" = 1 ]; then
         for k in 5 6; do
             eval "src=\$menu_src_$k"
             if [ -z "$src" ]; then a_why='root menu is missing'; break; fi
@@ -971,6 +992,15 @@ plan_app() {
             esac
         done
     fi
+    # The tracked row goes when menu= does, and with a changed activity; only as
+    # a single <app/> element, as when the app is removed.
+    old_row_id=
+    if [ "$a_rows" = 0 ] && [ -n "$old" ]; then old_row_id=$old_app_id
+    elif [ "$a_rows" = 1 ] && [ -n "$old_app_id" ] && [ -s "$T/row" ] && [ "$old_app_id" != "$r_app_id" ]; then old_row_id=$old_app_id
+    fi
+    if [ -z "$a_why" ] && [ -n "$old_row_id" ] && ! rows_removable "$old_row_id"; then
+        a_why="menu line for $old_row_id is not a single <app/> element"
+    fi
     if [ -n "$a_why" ]; then
         report "app $S conflict $a_why"; skipped=1
         rm -rf "$N"
@@ -978,15 +1008,9 @@ plan_app() {
         if [ "$a_tracked" = 1 ] && [ -z "$a_legacy" ]; then cp -R "$state/apps/$S" "$work/next/apps/$S" || fail 'cannot copy state'; fi
         return 0
     fi
-    # A changed activity leaves its old row behind otherwise.
-    if [ -n "$old_app_id" ] && [ "$old_app_id" != "$r_app_id" ]; then
-        if ! rows_removable "$old_app_id"; then
-            report "app $S conflict menu line for $old_app_id is not a single <app/> element"; skipped=1
-            rm -rf "$N"
-            cp -R "$state/apps/$S" "$work/next/apps/$S" || fail 'cannot copy state'
-            return 0
-        fi
-        printf 'remove-id|%s\n' "$old_app_id" >>"$work/menuops"
+    if [ -n "$old_row_id" ]; then
+        printf 'remove-id|%s\n' "$old_row_id" >>"$work/menuops"
+        [ "$a_rows" = 1 ] || a_changed=1
     fi
     while IFS='|' read -r k action; do
         printf '%s|%s|%s|%s|%s\n' "$k" "$action" "$r_app_id" "$R" "$old" >>"$work/menuops"
@@ -994,7 +1018,7 @@ plan_app() {
     cat "$a_ops" >>"$work/ops"
     printf '%s\n' "$r_id" >"$N/activity"
     printf '%s\n' "$r_app_id" >"$N/app_id"
-    printf '%s\n' "$R" >"$N/row"
+    [ "$a_rows" = 0 ] || printf '%s\n' "$R" >"$N/row"
     printf '%s\n' "$r_file" >"$N/conf"
     : >"$N/installed"
     mv "$N" "$work/next/apps/$S" || fail 'cannot stage state'
@@ -1041,7 +1065,10 @@ while IFS= read -r x_service; do
     [ -n "$x_service" ] || continue
     T=$state/apps/$x_service
     x_app_id=$(cat "$T/app_id" 2>/dev/null)
-    if ! rows_removable "$x_app_id"; then
+    # An app registered without menu= has no row to take out.
+    x_rows=0
+    [ ! -s "$T/row" ] || x_rows=1
+    if [ "$x_rows" = 1 ] && ! rows_removable "$x_app_id"; then
         # Leave the menu and the files alone rather than cut a shared line.
         cp -R "$T" "$work/next/apps/$x_service" || fail 'cannot copy state'
         report "app $x_service conflict menu line for $x_app_id is not a single <app/> element"; skipped=1
@@ -1057,15 +1084,20 @@ while IFS= read -r x_service; do
             else say "preserving changed file: /$rel"; fi
         fi
     done <"$T/files"
-    printf 'remove-id|%s\n' "$x_app_id" >>"$work/menuops"
+    [ "$x_rows" = 0 ] || printf 'remove-id|%s\n' "$x_app_id" >>"$work/menuops"
     report "app $x_service removed"
 done <"$work/remove"
 
 # --- Build the menus.
 
-next_has_apps=0
+# Only apps with a row keep a synthesized user menu; any app keeps the environment.
+next_has_apps=0 next_has_rows=0
 set +f
-for na in "$work"/next/apps/*/installed; do [ -f "$na" ] && next_has_apps=1; done
+for na in "$work"/next/apps/*/installed; do
+    [ -f "$na" ] || continue
+    next_has_apps=1
+    [ ! -s "${na%/installed}/row" ] || next_has_rows=1
+done
 set -f
 apply_menu_ops() {
     # apply_menu_ops K FILE: rewrites FILE in place.
@@ -1088,20 +1120,22 @@ fi
 if [ -n "$menu_src_6" ] && [ "$synth_candidate" = 0 ] && [ -s "$work/menuops" ]; then
     cp "$menu_src_6" "$work/menu.6" && apply_menu_ops 6 "$work/menu.6" || fail "cannot rebuild /$user_menu"
     cmp -s "$work/menu.6" "$menu_src_6" || stage_write "$work/menu.6" "$user_menu" "$work/ops"
-elif [ "$synth_candidate" = 1 ] && [ "$next_has_apps" = 1 ] && [ "$env_ok" = 1 ]; then
+elif [ "$synth_candidate" = 1 ] && [ "$next_has_rows" = 1 ] && [ "$env_ok" = 1 ]; then
     if [ -f "$work/menu.5" ]; then cp "$work/menu.5" "$work/menu.6"; else cp "$menu_src_5" "$work/menu.6"; fi || fail 'cannot synthesize the user menu'
     if path_safe "$user_menu"; then stage_write "$work/menu.6" "$user_menu" "$work/ops"; synth_now=1
     else fail "refusing unsafe path /$user_menu"; fi
 fi
 if [ "$next_has_apps" = 1 ]; then
-    if [ "$synth_now" = 1 ] || [ "$any_synth_legacy" = 1 ] || [ -f "$state/menus/synthesized" ]; then
-        : >"$work/next/menus/synthesized"
-    fi
     if [ "$env_ok" = 1 ] && [ -f "$work/env" ]; then cp "$work/env" "$work/next/env" || fail 'cannot stage state'
     elif [ -f "$state/env" ]; then cp "$state/env" "$work/next/env" || fail 'cannot stage state'
     fi
+fi
+if [ "$next_has_rows" = 1 ]; then
+    if [ "$synth_now" = 1 ] || [ "$any_synth_legacy" = 1 ] || [ -f "$state/menus/synthesized" ]; then
+        : >"$work/next/menus/synthesized"
+    fi
 elif [ -f "$state/menus/synthesized" ] && [ "$synth_candidate" = 0 ] && [ -n "$menu_src_6" ] && [ -n "$menu_src_5" ]; then
-    # Remove the user menu bread-menu synthesized once no app needs it and it
+    # Remove the user menu bread-menu synthesized once no row needs it and it
     # is unedited, that is, it still matches the root menu.
     cu_user=$menu_src_6 cu_root=$menu_src_5
     [ ! -f "$work/menu.6" ] || cu_user=$work/menu.6

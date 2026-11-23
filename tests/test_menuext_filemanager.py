@@ -64,6 +64,9 @@ class FileTypeLogic(unittest.TestCase):
         cases = {
             'id=1100\napp_id=org.bread.menutest.1100\nname=a\nexec=/a\nmenu=A\nservice=a\n': 'ok',
             'id=1100\napp_id=org.bread.menutest.1100\nname=a\nexec=/a\nmenu=A\n': 'reject: menu without service',
+            'id=1100\napp_id=org.bread.menutest.1100\nname=a\nexec=/a\nservice=a\n': 'ok',
+            'id=1100\napp_id=org.example.a\nname=a\nexec=/a\nservice=a\n':
+                'reject: service requires app_id org.bread.menutest.<id>',
             'id=1100\napp_id=org.bread.menutest.1101\nname=a\nexec=/a\n': 'reject: org.bread. app_id must end in id',
             'id=1100\napp_id=a.b\nname=a\nexec=/a\n' + '#' * 4096: 'reject: unreadable or too large',
         }
@@ -265,14 +268,18 @@ class FileManagerPreload(unittest.TestCase):
         self.conf('16-foreign.conf', 1106, '.a6', app_id='org.example.menutest.9')     # other prefixes are free
         self.conf('17-menuid.conf', 1107, '.a7', app_id='org.bread.app1107', extra='menu=x\nservice=x\n')
         self.conf('18-plain.conf', 1108, '.a8', app_id='org.bread.app1108')
-        exts = ('md', 'a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8')
+        self.conf('19-service.conf', 1109, '.a9', app_id=menutest(1109), extra='service=app_nine\n')  # policy only
+        self.conf('20-serviceid.conf', 1110, '.b0', app_id='org.bread.app1110', extra='service=x\n')
+        exts = ('md', 'a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8', 'a9', 'b0')
         lines = self.run_as('filemanager', 'nls', *(f'/m/f.{x}' for x in exts))
-        self.assertEqual(self.outcomes(lines), ['1100', 'none', 'none', 'none', 'none', 'none', '1106', 'none', '1108'])
+        self.assertEqual(self.outcomes(lines), ['1100', 'none', 'none', 'none', 'none', 'none', '1106', 'none', '1108',
+                                                '1109', 'none'])
         status = self.status_text()
         for name, why in (('11-nomenu', 'menu without service'), ('12-service', 'bad service'),
                           ('13-dup', 'duplicate key name'), ('14-digits', 'org.bread. app_id must end in id'),
                           ('15-zero', 'org.bread. app_id must end in id'),
-                          ('17-menuid', 'menu requires app_id org.bread.menutest.<id>')):
+                          ('17-menuid', 'menu requires app_id org.bread.menutest.<id>'),
+                          ('20-serviceid', 'service requires app_id org.bread.menutest.<id>')):
             self.assertIn(f'rejected {name}.conf: {why}', status)
 
     def test_no_claims_is_pass_through(self):

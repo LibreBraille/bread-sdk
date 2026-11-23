@@ -113,11 +113,11 @@ extensions=.md|.org
 | Key | What it does | Rules |
 | --- | --- | --- |
 | `id` | The application's activity number. Baker launches and focuses applications by this number, and the program passes the same number to `bread_app_open`. | 100 to 65535. 1000-1004 are taken (Development Tools, Package Manager, the openbread editors, Braille Shell). |
-| `app_id` | The name the main menu uses for the activity. The menu finds the activity number from its trailing digits. | Exactly `org.bread.menutest.<id>` when `menu` is set. Every `org.bread.` app_id must end in its `id`. |
+| `app_id` | The name the main menu uses for the activity. The menu finds the activity number from its trailing digits. | Exactly `org.bread.menutest.<id>` when `service` is set. Every `org.bread.` app_id must end in its `id`. |
 | `name` | Baker's internal name for the activity, shown in its logs. | 1-64 characters from letters, digits, space and `._-+()`. |
 | `exec` | The command Baker runs to start the application, and the command in the generated launcher. Baker adds no arguments. | Absolute path, run through `/bin/sh`, no shell metacharacters. Start it with `/opt/bin/bread-app-run`, which checks that native applications may start on this boot. |
 | `menu` | Adds a main-menu item with this label. Without it, the application has no menu entry. | Same characters as `name`. Requires `service`. |
-| `service` | The D-Bus service the application owns, `com.humanware.app.<service>`. Baker delivers focus and file paths to it. It also names the generated files. | `[a-z][a-z0-9_]`, at most 48 characters, unique. Requires `menu`. The program passes the full name to `bread_app_open`. |
+| `service` | The D-Bus service the application owns, `com.humanware.app.<service>`. Baker delivers focus and file paths to it. It also names the generated files. | `[a-z][a-z0-9_]`, at most 48 characters, unique. The program passes the full name to `bread_app_open`. Without `menu`, only the D-Bus policy is generated. |
 | `extensions` | File types the application opens from the file manager. The file manager lists these files and launches the application with the file's path. | Optional. `\|`-separated, such as `.md\|.org`. Each is `.` and 1-15 characters from `a-z0-9_+-`, compared case-insensitively. At most 32. |
 | `extensions_mode` | Decides what happens when a stock application already opens the type. `fallback` leaves those types to the stock application; `override` takes them. | Optional, `fallback` by default. Requires `extensions`. |
 
@@ -138,13 +138,20 @@ service name with `_` replaced by `-`.
 | `/etc/dbus-1/system.d/<dash>.conf` | Lets the application own its service name. |
 | `appmenu.xml` and `userprofile/appmenu.xml` | One row before the clock in the reader's product. |
 
+A registry file with `service` and no `menu` gets the D-Bus policy and no menu
+entry. Use it for an application that another application opens, the way
+Development Tools starts Braille Shell and focuses its activity. It needs
+`bread-menuext (>= 0.2-2)`.
+
 A registry file without `menu` and `service` registers only the activity and
 its file types, and nothing is generated for it.
 
 Generated files and rows are tracked in `/opt/var/lib/bread-menu`. Deleting the
-registry file removes them. Files changed after generation are kept.
+registry file removes them, and removing `menu` removes the launcher,
+activity configuration and row. Files changed after generation are kept.
 `bread-menu` never overwrites a path or menu row that something else already
-uses. It skips that application as a conflict.
+uses, and never takes over a file it did not write, even one with the same
+contents. It skips that application as a conflict.
 
 ## Opening files
 
@@ -179,7 +186,10 @@ Package the program and its registry file as an Entware ipk for `armv7-3.2`.
 `packages/braille-shell/package_app.py` build theirs with the shared
 `archive()` helper.
 
-- `Depends: bread-app-runtime (>= 0.2-6), bread-menuext (>= 0.2-1)`.
+- `Depends: bread-app-runtime, bread-menuext (>= 0.2-1)`. Use
+  `bread-app-runtime (>= 0.2-6)` if the application reads launch arguments with
+  `bread_app_argument`; otherwise the version the application needs. Use
+  `bread-menuext (>= 0.2-2)` for a registry file with `service` and no `menu`.
 - Ship the registry file in `opt/etc/bread-menu/apps.d/`, mode 644. opkg takes
   over a registry file that is already on disk.
 - `postinst`: run `/bin/sh /opt/lib/bread-menuext/bread-menu sync --require <service>`.
