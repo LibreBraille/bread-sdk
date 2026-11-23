@@ -2,14 +2,15 @@
 
 Native applications run on the reader alongside the stock ones. They show text
 on the braille display, take keys from the reader's keyboard, appear in the main
-menu, and can open files from the file manager. [Package
-Manager](../packages/package-manager/) is a complete example built from the
-reader's own widgets. [Braille Shell](../packages/braille-shell/) is a complete
-example that draws its own display.
+menu, and can open files from the file manager. Cellshock's
+[Package Manager](https://github.com/LibreBraille/cellshock/tree/main/packages/package-manager)
+is a complete example built from the reader's own widgets, and its
+[Braille Shell](https://github.com/LibreBraille/cellshock/tree/main/packages/braille-shell)
+is a complete example that draws its own display.
 
 An application needs:
 
-1. a program linked against the [native runtime](../runtime/bread-app-runtime/)
+1. a program linked against the [native runtime](../runtime/)
    (`libbread-app.so`);
 2. a registry file that gives it a menu entry;
 3. an Entware package that installs both.
@@ -20,7 +21,7 @@ application cannot start.
 
 ## The runtime
 
-Include [`app.h`](../runtime/bread-app-runtime/source/app.h) and link with
+Include [`app.h`](../runtime/source/app.h) and link with
 `-lbread-app`. The library is installed by the `bread-app-runtime` package in
 `/opt/lib/bread-app-runtime`. Every call must come from the thread that opened
 the application.
@@ -176,15 +177,17 @@ such as `BREAD_TEXT_OK`, `BREAD_TEXT_CANCEL`, `BREAD_TEXT_PLEASE_WAIT` and
 ## Building
 
 Applications are cross-compiled for ARM hard float and must use only glibc
-symbols up to 2.26 (see [Native runtime](building.md#native-runtime)). Build
-the way `build/build-development-tools.sh` builds Package Manager:
+symbols up to 2.26 (see
+[Native runtime](https://github.com/LibreBraille/cellshock/blob/main/docs/building.md#native-runtime)).
+Build the way Cellshock's `build/build-development-tools.sh` builds Package
+Manager:
 
 - `arm-linux-gnueabihf-gcc` with
   `-mcpu=cortex-a5 -mfpu=vfpv3-d16 -mfloat-abi=hard -fno-tree-vectorize`;
-- `-Ldist/payload -lbread-app -Wl,--enable-new-dtags,-rpath,/opt/lib/bread-app-runtime`;
+- `-Ldist -lbread-app -Wl,--enable-new-dtags,-rpath,/opt/lib/bread-app-runtime`;
 - the import libraries from `build/target-imports.py`, so `libdl` and
   `libpthread` symbols bind to the firmware's own libraries;
-- `apps/compat/glibc-compat.c` for functions whose current glibc versions are
+- `build/glibc-compat.c` for functions whose current glibc versions are
   too new.
 
 `build/check-target-abi.py --policy consumer BINARY` rejects a program that
@@ -255,8 +258,9 @@ The `extensions` key claims file types. With the default
 `extensions_mode=fallback`, the application claims only types that no stock
 application opens on the reader's model. With `override`, it also takes types
 from the stock application. The file manager lists the claimed files and opens
-them in the application. [File manager](research.md#file-manager) describes
-the mechanism.
+them in the application. Cellshock's
+[file manager notes](https://github.com/LibreBraille/cellshock/blob/main/docs/research.md#file-manager)
+describe the mechanism.
 
 The application gets no command-line argument for the file. Instead, the focus
 change that follows the launch carries the path:
@@ -279,7 +283,7 @@ to the application from the menu or a native dialog carries no argument.
 ## Packaging
 
 Package the program and its registry file as an Entware ipk for `armv7-3.2`.
-`packages/package-manager/package_app.py` and
+Cellshock's `packages/package-manager/package_app.py` and
 `packages/braille-shell/package_app.py` build theirs with the shared
 `archive()` helper.
 
