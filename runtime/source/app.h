@@ -96,8 +96,10 @@ int bread_app_document(BreadApp *,uint32_t screen,const char *text);
  * app may treat as cancelling the work. */
 int bread_app_wait(BreadApp *,uint32_t screen,const char *message,unsigned flags);
 /* The firmware's value dialog (see brt_create_value): one text field, then CONFIRM and CANCEL rows;
- * answered 1 or 0, then popped. FLAGS as for text fields. An answered value dialog or form stays
- * readable (bread_app_value_text, or its widgets' values) until the next bread_app_poll. */
+ * answered 1 or 0, then popped. FLAGS as for text fields. An answered value dialog, form or editor
+ * stays readable (bread_app_value_text, its widgets' values, bread_app_editor_text) until the next
+ * bread_app_poll or until the screen it returned to closes, whichever is first: popping that
+ * screen, or that screen closing in the same poll, destroys it, and reading it then fails. */
 int bread_app_value(BreadApp *,uint32_t screen,const char *label,const char *initial,const char *confirm,
  const char *cancel,unsigned flags);
 int bread_app_value_text(BreadApp *,uint32_t screen,char *buffer,size_t size);
@@ -105,8 +107,8 @@ int bread_app_value_text(BreadApp *,uint32_t screen,char *buffer,size_t size);
  * others), then it shows CONFIRM and CANCEL rows; answered 1 or 0, then popped. */
 int bread_app_form(BreadApp *,uint32_t screen,const char *title,const char *confirm,const char *cancel);
 /* The firmware's full-screen text editor (see brt_create_editor): opens editing INITIAL; Exit
- * finishes and pops it. Read the text (as of when it was left) with bread_app_editor_text; it
- * stays readable until the next bread_app_poll, like a value dialog's. */
+ * finishes and pops it. Read the text (as of when it was left) with bread_app_editor_text, as long
+ * as a value dialog's answer stays readable (see bread_app_value). */
 int bread_app_editor(BreadApp *,uint32_t screen,const char *label,const char *initial);
 int bread_app_editor_text(BreadApp *,uint32_t screen,char *buffer,size_t size);
 int bread_app_set_wait(BreadApp *,uint32_t screen,const char *message);
