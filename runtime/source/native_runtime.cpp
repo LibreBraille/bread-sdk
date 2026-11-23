@@ -2959,7 +2959,9 @@ extern "C" int brt_toast(BrtRuntime *self, const char *text, int feedback, unsig
 extern "C" int brt_system_dialog(BrtRuntime *self, int kind, const BrtSystemDialog *d, uint32_t *uid) {
     try {
         error.clear();
-        if (!self || !d || !d->text || d->feedback < 0 || (d->flags & ~7u) || (kind != BRT_SYSTEM_MESSAGE && kind != BRT_SYSTEM_QUESTION) ||
+        // Priority 2 is the centre's fatal level: never refocusing the app once answered.
+        if (!self || !d || !d->text || d->feedback < 0 || d->priority < 0 || d->priority > 1 || (d->flags & ~7u) ||
+            (kind != BRT_SYSTEM_MESSAGE && kind != BRT_SYSTEM_QUESTION) ||
             (!d->option1 != !d->option2) || (!d->title != !d->extra))
             throw std::runtime_error("invalid system dialog");
         if (kind != BRT_SYSTEM_QUESTION && (d->option1 || d->title)) throw std::runtime_error("only a question has options or a title");

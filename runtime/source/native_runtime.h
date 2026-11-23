@@ -186,8 +186,9 @@ typedef struct { enum BrtEventKind kind; uint32_t container; uint32_t row; int32
 int brt_poll_event(BrtRuntime *, int milliseconds, BrtEvent *);
 /* A TOAST: the firmware's notification centre (com.humanware.app.notification, the service that
  * BaseApp::displayToast calls over D-Bus) shows TEXT over whatever is current, this app's
- * screens or another app's, so it works while the app is in the background too. It stays until
- * the user dismisses it. FEEDBACK is a FeedbackType sound (see brt_create_message).
+ * screens or another app's, so it works while the app is in the background too. It shows for
+ * the user's toast display time (a System Settings setting; the centre takes no time from the
+ * app), or until the user dismisses it. FEEDBACK is a FeedbackType sound (see brt_create_message).
  * The flags are the service's own: BRT_TOAST_FLUSH sets flushAppQueue (this app's notifications
  * still queued there are dropped), BRT_TOAST_LOG sets logged. Applied at once (not queued). */
 enum BrtToastFlags { BRT_TOAST_FLUSH = 1, BRT_TOAST_LOG = 2 };
@@ -282,8 +283,10 @@ int brt_set_cursor(BrtRuntime *, uint32_t container, size_t index);
  *                         opens EXTRA, to read and close, comes before them
  * (The centre's confirmation dialog, confirmed by a pound or Play key it names only in speech,
  * and its text input, which braille typing does not reach, are for other HumanWare devices.)
- * FEEDBACK is a sound (see brt_create_message); PRIORITY the centre's (the firmware's apps pass 1,
- * its power manager 2 for what must not wait). FLAGS: BRT_SYSTEM_FLUSH drops this app's dialogs
+ * FEEDBACK is a sound (see brt_create_message). PRIORITY is the centre's: 1, as the firmware's
+ * apps pass, goes ahead of the notifications waiting there at 0 (toasts are 0), behind those
+ * already at 1; 0 waits in turn. Its 2 is refused: the power manager's fatal level, whose
+ * question, answered with its first option, keeps the centre in focus for good. FLAGS: BRT_SYSTEM_FLUSH drops this app's dialogs
  * and toasts still queued there; BRT_SYSTEM_LOG keeps it in the centre's log; BRT_SYSTEM_FORCED
  * is a question's "forced". Texts may be firmware message ids, shown in the device's language.
  * 1 with the dialog's id (the runtime's) in UID, or -1. Sent at once; nothing waits on the centre.
