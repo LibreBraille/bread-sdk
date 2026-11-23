@@ -32,6 +32,10 @@ class NativeWidgets(unittest.TestCase):
 #include <cassert>
 #include <cstring>
 #include <string>
+/* 3.0.1's EnterValueContainer::setValue is non-const: only the _ZN name exists here. */
+extern "C" void fake_set_value(const void *, const std::string &, bool)
+    __asm__("_ZN19EnterValueContainer8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb");
+extern "C" void fake_set_value(const void *, const std::string &, bool) {}
 static int validated, discarded;
 static void *seen_container, *seen_prompt;
 static const std::wstring *seen_value;
@@ -143,12 +147,14 @@ int main() {
 
     runtime.root_node().texts.clear(); runtime.root_node().choices.clear();
     BrtRuntime::instance = nullptr;
+    // The value dialog's setter falls back to the non-const name (exported with -rdynamic).
+    assert(BrtRuntime::value_setter(dlopen(nullptr, RTLD_NOW)) == fake_set_value);
     puts("native widget tests passed");
 }
 ''')
             subprocess.run(['g++', '-std=c++17', '-O2', '-Wno-subobject-linkage',
                             '-I' + str(sdk), str(source), str(sdk / 'native_keys.cpp'),
-                            '-ldl', '-pthread', '-o', str(binary)], check=True)
+                            '-rdynamic', '-ldl', '-pthread', '-o', str(binary)], check=True)
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('native widget tests passed', result.stdout)

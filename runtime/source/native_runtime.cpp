@@ -1936,6 +1936,16 @@ struct BrtRuntime {
      * the dialog by itself (Exit while editing only leaves edit mode), so both functions answer and
      * return to the parent, as for questions. It opens with the field in edit mode, its value
      * selected. Its vtable is kept. */
+    /* EnterValueContainer::setValue(const string&, bool): const on 2.6 and 3.1, non-const on 3.0.1,
+     * with the same calling convention. Null if LIBRARY has neither. */
+    using ValueSetter = void(*)(const void*,const std::string&,bool);
+    static ValueSetter value_setter(void *library) {
+        auto set = reinterpret_cast<ValueSetter>(dlsym(library,
+            "_ZNK19EnterValueContainer8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb"));
+        if (!set) set = reinterpret_cast<ValueSetter>(dlsym(library,
+            "_ZN19EnterValueContainer8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb"));
+        return set;
+    }
     void create_value_now(uint64_t serial, uint32_t id, uint32_t parent, const std::string &label_text,
                           const std::string &initial, const std::string &confirm, const std::string &cancel, unsigned flags) {
         if (!profile->value_bytes) throw std::runtime_error("value dialog unavailable for this firmware profile");
@@ -1970,18 +1980,16 @@ struct BrtRuntime {
                 answer(owner, 1);
             };
         *reinterpret_cast<std::function<void()>*>(base + profile->value_cancel) = [this, owner] {
-            /* The field keeps what was typed: put back the last confirmed value, as text fields do. */
-            if (auto node = owner.lock()) {
-                std::string value;
-                { std::lock_guard<std::recursive_mutex> lock(ui_mutex); value = node->answer; }
-                /* const on 2.6 and 3.1, non-const on 3.0.1; the calling convention is the same. */
-                using SetValue = void(*)(const void*,const std::string&,bool);
-                auto set = reinterpret_cast<SetValue>(dlsym(libraries[0],
-                    "_ZNK19EnterValueContainer8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb"));
-                if (!set) set = reinterpret_cast<SetValue>(dlsym(libraries[0],
-                    "_ZN19EnterValueContainer8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb"));
-                if (set) set(node->native.get(), value, true);
-            }
+            /* The field keeps what was typed: put back the last confirmed value, as text fields do.
+             * This runs inside the firmware's close() on the key thread, so nothing may escape it,
+             * and the dialog is answered whether or not the value could be put back. */
+            try {
+                if (auto node = owner.lock()) {
+                    std::string value;
+                    { std::lock_guard<std::recursive_mutex> lock(ui_mutex); value = node->answer; }
+                    if (auto set = value_setter(libraries[0])) set(node->native.get(), value, true);
+                }
+            } catch (...) {}
             answer(owner, 0);
         };
         node->answer = initial;
