@@ -1,14 +1,15 @@
 """Exercise the runtime's containers and events without loading firmware libraries.
 
 Building containers, making them current and the firmware's own key handling need the firmware
-environment and are covered by the emulator UI tests. This checks the host-testable half: create,
-show and destroy are validated when requested (unique ids, parents that exist, dialogs need a
-parent, the root and containers with children are not destroyed, widgets only in list
-containers); requests queue while a native callback is in flight; events carry the container;
-an askChoice row answers, a message's row dismisses and a question's confirm/cancel answers, each
-closing to the parent without destroying; destroying keeps objects for the grace period and
-refuses the showing container; a message times out; the key hook reports CLOSED when the
-firmware closed a container to its parent and EXIT when a container without one left Exit
+environment and are covered by the emulator UI tests. This checks the host-testable half.
+
+Create, show and destroy are validated when requested: ids are unique, parents exist, dialogs
+need a parent, the root and containers with children are not destroyed, and widgets go only in
+list containers. Requests queue while a native callback is in flight, and events carry the
+container. An askChoice row answers, a message's row dismisses, and a question's confirm/cancel
+answers, each closing to the parent without destroying. Destroying keeps objects for the grace
+period and refuses the showing container. A message times out. The key hook reports CLOSED when
+the firmware closed a container to its parent, and EXIT when a container without one left Exit
 unhandled.
 """
 from pathlib import Path
@@ -62,7 +63,7 @@ int main() {
             assert(candidate.question_bytes == 320 && candidate.question_confirm == 248);
     assert(nls301 && nls301->question_bytes == 320 && nls301->question_confirm == 248);
     assert(nls301->value_bytes == 296 && nls301->wait_bytes == 288 && nls301->multiline_bytes == 368);
-    /* Every widget field zero: what an uncharacterized firmware's profile looks like. */
+    /* Every widget field zero, as in the profile of an uncharacterized firmware. */
     static bread_native::Profile blank = *nls301;
     blank.toggle_bytes = blank.toggle_value = 0; blank.toggle_words = 0;
     blank.edit_bytes = blank.edit_mode = blank.choice_bytes = blank.question_bytes = blank.question_confirm = 0;
@@ -299,7 +300,7 @@ int main() {
     assert(std::string(brt_error()) == "diff status rows unavailable for this firmware profile");
     rt.profile = nls31;
     rt.pending.clear(); rt.native_depth = 0;
-    // The editor moves by paragraph between line breaks: blank lines only separate them.
+    // The editor moves by paragraph between line breaks, and blank lines only separate them.
     assert(BrtRuntime::document_text("One.\r\n\n  \nTwo.\nThree.\n") == "One.\nTwo.\nThree.");
     assert(BrtRuntime::document_text("").empty() && BrtRuntime::document_text("\n\n").empty());
 

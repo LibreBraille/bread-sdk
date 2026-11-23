@@ -91,9 +91,10 @@ class NativeFocusArguments(unittest.TestCase):
         self.group('delivery')
 
     def test_argument_reaches_app_on_its_pushed_screens_once(self):
-        # Launched while a pushed surface or widget list is current: delivered with that focus
-        # change; held only while a firmware screen that is not the app's is current, then
-        # delivered when the app's own list is current again; never again on return to root.
+        # Launched while a pushed surface or widget list is current, the argument is delivered
+        # with that focus change. It is held only while a firmware screen that is not the app's
+        # is current, delivered once the app's own list is current again, and never delivered
+        # again on return to root.
         self.group('screens')
 
     def test_oversized_arguments_record_nothing(self):

@@ -24,7 +24,8 @@ FIELDS = ('ui baker hwlabel container_bytes prompt_bytes action_words activate_s
           'diff_bytes diff_words document_bytes document_words wait_bytes wait_progress wait_words '
           'value_bytes value_confirm value_cancel form_bytes form_confirm multiline_bytes '
           'loading_bytes dial_bytes dismiss_bytes primary_slots focus_get_slot focus_args_slot').split()
-# Profile vtable-word fields and the class whose _ZTV symbol size they are (a zero field: absent).
+# Profile vtable-word fields, each mapped to the class whose _ZTV symbol size it records (zero
+# means the class is absent).
 VTABLES = {'action_words': '_ZTV11BasicAction', 'toggle_words': '_ZTV17ToggleValuePrompt',
            'edit_words': '_ZTV10EditPrompt', 'choice_words': '_ZTV19MultipleValuePrompt',
            'status_words': '_ZTV6Prompt', 'diff_words': '_ZTV10DiffPrompt',

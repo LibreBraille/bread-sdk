@@ -2,10 +2,12 @@
 
 The real widget construction (dlsym of the firmware constructor, vtable clone, addPrompt)
 needs the full firmware environment and is validated on the emulator/device. This checks the
-host-testable half: that activating a toggle flips its state byte, rebuilds and refreshes the native
-display content once, reports the row id like an action, and that brt_toggle_state reads it back; and
-the live-update queue: updates apply immediately when no native callback is in flight, are queued
-(and applied by a later flush) while one is, are validated when requested, and surface failures.
+host-testable half.
+
+Activating a toggle flips its state byte, rebuilds and refreshes the native display content once,
+and reports the row id like an action, and brt_toggle_state reads it back. The live-update queue
+applies updates immediately when no native callback is in flight, queues them (to be applied by a
+later flush) while one is, validates them when requested, and surfaces failures.
 """
 from pathlib import Path
 import os
@@ -49,7 +51,7 @@ int main() {
     for (const auto &candidate : bread_native::profiles)
         if (!std::strcmp(candidate.name, "nls")) nls301 = &candidate;
     assert(nls301 && nls301->toggle_bytes == 192 && nls301->toggle_value == 0x80 && nls301->toggle_words == 28);
-    /* Every widget field zero: what an uncharacterized firmware's profile looks like. */
+    /* Every widget field zero, as in the profile of an uncharacterized firmware. */
     static bread_native::Profile blank = *nls301;
     blank.toggle_bytes = blank.toggle_value = 0; blank.toggle_words = 0;
     blank.edit_bytes = blank.edit_mode = blank.choice_bytes = blank.question_bytes = blank.question_confirm = 0;

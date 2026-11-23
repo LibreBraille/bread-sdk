@@ -68,7 +68,7 @@ int main(void) {
     BreadEvent e;
 
     /* Events past the 64-event queue drop the oldest; the app keeps getting the newest, and new
-       events keep arriving after it catches up (it used to fail every read from then on). */
+       events keep arriving after it catches up, so reads do not fail from then on. */
     BreadApp *app = fresh();
     for (uint32_t row = 0; row < 70; row++) {
         BrtEvent in = { BRT_EVENT_ACTIVATED, 0, row, 0 };
@@ -97,7 +97,7 @@ int main(void) {
 
     /* Popping a screen with a value dialog over it releases the dialog before the screen (the
        native runtime refuses to destroy a container with children): nothing leaks and the id can
-       be pushed again (it used to fail with "duplicate container id"). */
+       be pushed again without a "duplicate container id" failure. */
     app = fresh();
     assert(bread_app_push(app, 10, 0) == 0);
     assert(bread_app_value(app, 11, "Name", "", "OK", "Cancel", 0) == 0);

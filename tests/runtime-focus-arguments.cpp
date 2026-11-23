@@ -109,7 +109,7 @@ struct FakeApp {
         focus[4] = reinterpret_cast<void*>(resume); focus[5] = reinterpret_cast<void*>(fake_pause);
         root_table[30] = reinterpret_cast<void*>(fake_root_focus); root_table[33] = reinterpret_cast<void*>(fake_root_key);
         root_table[31] = reinterpret_cast<void*>(fake_root_resume); root_table[10] = reinterpret_cast<void*>(fake_root_display);
-        // Container slots 0/1, IEditPromptValidator onValidate/onDiscard, which text fields need.
+        // Container slots 0/1 hold IEditPromptValidator onValidate/onDiscard, which text fields need.
         root_table[2] = reinterpret_cast<void*>(fake_validate); root_table[3] = reinterpret_cast<void*>(fake_discard);
         set(0, primary.data() + 2); set(176, key.data() + 2); set(184, focus.data() + 2);
         void **root_vptr = root_table.data() + 2; std::memcpy(root, &root_vptr, sizeof root_vptr);

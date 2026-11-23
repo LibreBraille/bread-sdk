@@ -3,10 +3,12 @@ loading firmware libraries.
 
 Constructing the widgets and the firmware's editing, validation and selection-list behavior need
 the firmware environment and are covered by the emulator UI tests. This checks the host-testable
-half: the per-firmware ABI facts, that a commit (the root Container's onValidate override) records
-the value as UTF-8 and reports the row before running the stock body, that a choice's
-value-changed callback records the index, the value getters, request validation, queueing while a
-native callback is in flight, and that an uncharacterized firmware refuses both widgets.
+half.
+
+It covers the per-firmware ABI facts, request validation, the value getters, and queueing while a
+native callback is in flight. A commit (the root Container's onValidate override) records the
+value as UTF-8 and reports the row before running the stock body, a choice's value-changed
+callback records the index, and an uncharacterized firmware refuses both widgets.
 """
 from pathlib import Path
 import os
@@ -48,7 +50,7 @@ int main() {
     // 3.0.1 is 2.6's ABI except MultipleValuePrompt, which lacks 2.6's trailing std::string.
     assert(nls301 && nls301->edit_bytes == 280 && nls301->edit_mode == 0x9d && nls301->choice_bytes == 192);
     assert(nls301->diff_bytes == 0 && find("nls-menuext")->choice_bytes == 192);
-    /* Every widget field zero: what an uncharacterized firmware's profile looks like. */
+    /* Every widget field zero, as in the profile of an uncharacterized firmware. */
     static bread_native::Profile blank = *nls301;
     blank.toggle_bytes = blank.toggle_value = 0; blank.toggle_words = 0;
     blank.edit_bytes = blank.edit_mode = blank.choice_bytes = blank.question_bytes = blank.question_confirm = 0;
