@@ -222,7 +222,7 @@ int main(void) {
 @unittest.skipUnless(os.name == 'posix' and shutil.which('gcc') and shutil.which('nm'), 'requires Linux C toolchain')
 class AppScreens(unittest.TestCase):
     def test_event_queue_and_screen_stack(self):
-        sdk = ROOT / 'runtime/bread-app-runtime/source'
+        sdk = ROOT / 'runtime/source'
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / 'screens.c'
             binary = Path(temporary) / 'screens'

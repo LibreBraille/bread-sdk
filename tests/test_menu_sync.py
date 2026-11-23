@@ -38,7 +38,7 @@ if APPLETS:
     VARIANTS.append(('busybox sh + applets', ['busybox', 'sh'], {'BREAD_MENU_TEST_PATH': APPLETS}))
 
 BASE = Path(__file__).resolve().parents[1]
-SCRIPT = BASE / 'packages/menuext/package/bread-menu'
+SCRIPT = BASE / 'menuext/package/bread-menu'
 FIXTURES = BASE / 'tests/fixtures'
 LEGACY = {
     'package-manager': FIXTURES / 'legacy-package-manager-integrate.sh',
@@ -702,7 +702,7 @@ class ServiceOnly(SyncBase):
     def test_an_untracked_policy_is_occupied_even_when_identical(self):
         # Development Tools' policy comes from recovery, byte for byte what
         # bread-menu would write for service=development_tools. It is never ours.
-        tools = (BASE / 'apps/development-tools/development-tools.conf').read_bytes()
+        tools = (FIXTURES / 'development-tools.conf').read_bytes()
         policy = self.root / 'etc/dbus-1/system.d/development-tools.conf'
         policy.parent.mkdir(parents=True)
         policy.write_bytes(tools)
@@ -1347,7 +1347,7 @@ class ParserParity(unittest.TestCase):
         harness = os.environ.get('BREAD_MENU_PARSE_HARNESS')
         if not harness:
             harness = str(Path(cls.build.name) / 'menuext-logic')
-            source = BASE / 'packages/menuext/source'
+            source = BASE / 'menuext/source'
             built = subprocess.run([GXX, '-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror', '-I', str(source),
                                     str(BASE / 'tests/menuext-logic.cpp'), str(source / 'menuext.cpp'),
                                     '-ldl', '-lpthread', '-o', harness], capture_output=True, text=True)

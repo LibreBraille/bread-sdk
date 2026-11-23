@@ -17,19 +17,19 @@ FILEMANAGER = {
 
 
 def pinned():
-    source = (ROOT / 'packages/menuext/source/menuext.cpp').read_text()
+    source = (ROOT / 'menuext/source/menuext.cpp').read_text()
     block = source.split('constexpr Pin pins[] = {', 1)[1].split('};', 1)[0]
     return dict(re.findall(r'\{"([0-9a-f]{64})",\s*"([^"]+)"\}', block))
 
 
 class MenuExtensionPins(unittest.TestCase):
     def test_boot_patch_outputs_are_recognized(self):
-        source = (ROOT / 'packages/menuext/source/menuext.cpp').read_text()
+        source = (ROOT / 'menuext/source/menuext.cpp').read_text()
         pins = source.split('constexpr Pin pins[] = {', 1)[1].split('};', 1)[0]
         hashes = set(re.findall(r'"([0-9a-f]{64})"', pins))
         targets = source.split('constexpr ExeTarget exe_targets[] = {', 1)[1].split('};', 1)[0]
         targets = dict(re.findall(r'\{"([0-9a-f]{64})",\s*([^\n]+)\},', targets))
-        manifests = list((ROOT / 'packages/menuext/package/patches').glob('*/manifest'))
+        manifests = list((ROOT / 'menuext/package/patches').glob('*/manifest'))
         self.assertTrue(manifests)
         for manifest in manifests:
             for line in manifest.read_text().splitlines():
@@ -51,7 +51,7 @@ class MenuExtensionPins(unittest.TestCase):
         for sha, firmware in FILEMANAGER.items():
             self.assertEqual(pins.get(sha), firmware + ' filemanager')
         self.assertEqual({sha for sha, label in pins.items() if 'filemanager' in label}, set(FILEMANAGER))
-        hook = (ROOT / 'packages/menuext/package/boot-hook').read_text()
+        hook = (ROOT / 'menuext/package/boot-hook').read_text()
         listed = hook.split("filemanager_sha='", 1)[1].split("'", 1)[0].split()
         self.assertEqual(set(listed), set(FILEMANAGER), 'boot hook and preload must pin the same file managers')
 
@@ -108,7 +108,7 @@ class FileManagerWrapping(unittest.TestCase):
         if disabled:
             (work / 'opt/etc/bread-menu').mkdir(parents=True, exist_ok=True)
             (work / 'opt/etc/bread-menu/disable').touch()
-        script =(ROOT / 'packages/menuext/package/boot-hook').read_text()
+        script =(ROOT / 'menuext/package/boot-hook').read_text()
         script = script.replace('/usr/lib/bread-boot/allowed.sh', str(gate))
         script = script.replace('/opt/lib/bread-menuext/bread-menuext.so', str(library))
         script = script.replace('/opt', str(work / 'opt')).replace('/run/bread-menuext', str(work / 'run'))

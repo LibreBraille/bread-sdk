@@ -19,7 +19,7 @@ def check_versions(output):
 def inspect_abi(data):
     if len(data) < 18 or struct.unpack_from('<H', data, 16)[0] not in (2, 3):
         raise ValueError('Unsupported ELF type; expected ET_EXEC or ET_DYN')
-    spec = importlib.util.spec_from_file_location('native_abi_elf', ROOT / 'build/image_builder.py')
+    spec = importlib.util.spec_from_file_location('native_abi_elf', ROOT / 'build/elf_info.py')
     elf = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = elf
     spec.loader.exec_module(elf)

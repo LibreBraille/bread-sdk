@@ -46,7 +46,7 @@ class TargetImports(unittest.TestCase):
             source.write_text('extern void absent(void); void test(void) { absent(); }')
             library = work / 'broken.so'
             subprocess.run(['gcc', '-shared', '-fPIC', str(source), '-o', str(library)], check=True)
-            script = (ROOT / 'packages/menuext/package/boot-hook').read_text()
+            script = (ROOT / 'menuext/package/boot-hook').read_text()
             gate = work / 'allowed.sh'
             gate.write_text('bread_boot_allowed() { return 0; }\n')
             script = script.replace('/usr/lib/bread-boot/allowed.sh', str(gate))

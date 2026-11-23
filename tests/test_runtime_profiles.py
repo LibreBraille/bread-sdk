@@ -1,9 +1,9 @@
 """Check native_profiles.h primary-vtable numbers against real firmware libraries.
 
-Firmware is never part of the repository. Set CELLSHOCK_FIRMWARE_LIBS to a
-directory with nls301/, br26/ and nls31/ subdirectories, each holding that
-build's libBreadCommon.so (and, for the widget vtable checks, its stock
-libBaseApp.so); otherwise these tests skip.
+Firmware is never part of the repository. Set BREAD_FIRMWARE_LIBS (or
+CELLSHOCK_FIRMWARE_LIBS) to a directory with nls301/, br26/ and nls31/
+subdirectories, each holding that build's libBreadCommon.so (and, for the
+widget vtable checks, its stock libBaseApp.so); otherwise these tests skip.
 """
 import hashlib
 import os
@@ -13,8 +13,8 @@ import struct
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILES = ROOT / 'runtime/bread-app-runtime/source/native_profiles.h'
-FIRMWARE = os.environ.get('CELLSHOCK_FIRMWARE_LIBS')
+PROFILES = ROOT / 'runtime/source/native_profiles.h'
+FIRMWARE = os.environ.get('BREAD_FIRMWARE_LIBS') or os.environ.get('CELLSHOCK_FIRMWARE_LIBS')
 BUILDS = ('nls301', 'br26', 'nls31')
 R_ARM_ABS32, R_ARM_RELATIVE = 2, 23
 FIRST_SECONDARY = -112  # offset-to-top of the first secondary vtable (observer at +112)
@@ -120,7 +120,7 @@ class Elf32:
         return None
 
 
-@unittest.skipUnless(FIRMWARE, 'set CELLSHOCK_FIRMWARE_LIBS to check against firmware libraries')
+@unittest.skipUnless(FIRMWARE, 'set BREAD_FIRMWARE_LIBS to check against firmware libraries')
 class PrimaryVtableProfiles(unittest.TestCase):
     def test_primary_slot_counts_and_focus_slots_match_firmware(self):
         table = profiles()

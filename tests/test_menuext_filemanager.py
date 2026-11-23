@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / 'packages/menuext/source'
+SOURCE = ROOT / 'menuext/source'
 FILEMANAGER_PINS = {
     '03afe62d19eda785807ae716c45e43629a93c327c816713fc826c073d33554f4',
     '2e1ac52c67d789e5f789af281dc1b4da0b18edcd12386856df1c68fb033148f1',

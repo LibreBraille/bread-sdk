@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @unittest.skipUnless(os.name == 'posix' and shutil.which('g++'), 'requires Linux C++ toolchain')
 class NativeWidgets(unittest.TestCase):
     def test_text_commit_choice_callback_and_validation(self):
-        sdk = ROOT / 'runtime/bread-app-runtime/source'
+        sdk = ROOT / 'runtime/source'
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / 'widgets.cpp'
             binary = Path(temporary) / 'widgets'

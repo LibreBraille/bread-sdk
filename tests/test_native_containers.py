@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @unittest.skipUnless(os.name == 'posix' and shutil.which('g++'), 'requires Linux C++ toolchain')
 class NativeContainers(unittest.TestCase):
     def test_containers_projection_and_events(self):
-        sdk = ROOT / 'runtime/bread-app-runtime/source'
+        sdk = ROOT / 'runtime/source'
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / 'containers.cpp'
             binary = Path(temporary) / 'containers'

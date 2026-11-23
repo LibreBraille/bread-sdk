@@ -9,7 +9,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-HEADER = ROOT / 'runtime/bread-app-runtime/source'
+HEADER = ROOT / 'runtime/source'
 
 
 @unittest.skipUnless(os.name == 'posix' and shutil.which('g++'), 'requires Linux C++ compiler')
@@ -61,7 +61,7 @@ int main(int argc,char **argv){
             standalone = Path(temporary)
             tests = standalone / 'tests'
             tests.mkdir()
-            header = standalone / 'runtime/bread-app-runtime/source'
+            header = standalone / 'runtime/source'
             header.mkdir(parents=True)
             shutil.copyfile(HEADER / 'activation.h', header / 'activation.h')
             source = tests / Path(__file__).name

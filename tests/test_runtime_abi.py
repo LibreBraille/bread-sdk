@@ -15,7 +15,7 @@ def valid_library():
 
 class RuntimeAbi(unittest.TestCase):
     def test_rejects_non_executable_non_shared_elf_types(self):
-        from test_payload_provenance import DynamicAbiEvidence
+        from abi_fixtures import DynamicAbiEvidence
         for elf_type in (0, 1, 4, 0xffff):
             data = bytearray(DynamicAbiEvidence.binary())
             struct.pack_into('<H', data, 16, elf_type)
@@ -57,7 +57,7 @@ class RuntimeAbi(unittest.TestCase):
             self.abi.validate_abi(library, policy='library')
 
     def test_real_elf_inspection_records_deployment_and_provider_metadata(self):
-        binary = ROOT / 'dist/payload/libbread-app.so'
+        binary = ROOT / 'dist/libbread-app.so'
         if not binary.is_file():
             self.skipTest('build native outputs first')
         record = self.abi.inspect_abi(binary.read_bytes())

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @unittest.skipUnless(os.name == 'posix' and shutil.which('g++'), 'requires Linux C++ toolchain')
 class NativeInputQueue(unittest.TestCase):
     def test_overflow_fails_closed_until_runtime_restart(self):
-        sdk = ROOT / 'runtime/bread-app-runtime/source'
+        sdk = ROOT / 'runtime/source'
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / 'queue.cpp'
             binary = Path(temporary) / 'queue'
@@ -60,7 +60,7 @@ class NativeFocusArguments(unittest.TestCase):
     focus vtables and BaseApp::onResumeEvent for every pinned profile."""
     @classmethod
     def setUpClass(cls):
-        sdk = ROOT / 'runtime/bread-app-runtime/source'
+        sdk = ROOT / 'runtime/source'
         cls.work = tempfile.TemporaryDirectory(prefix='focus-arguments-')
         cls.addClassCleanup(cls.work.cleanup)
         work = Path(cls.work.name)

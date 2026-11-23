@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @unittest.skipUnless(os.name == 'posix' and shutil.which('g++'), 'requires Linux C++ toolchain')
 class NativeToggle(unittest.TestCase):
     def test_activation_flips_state_refreshes_and_reports(self):
-        sdk = ROOT / 'runtime/bread-app-runtime/source'
+        sdk = ROOT / 'runtime/source'
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / 'toggle.cpp'
             binary = Path(temporary) / 'toggle'
