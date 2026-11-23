@@ -4,12 +4,6 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
-#include <time.h>
-#if defined(__arm__) && !defined(__aarch64__) && defined(__linux__)
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
 
 #define BREAD_TEXT_LIMIT 65536u
 #define BREAD_CELL_LIMIT 262144u
@@ -17,8 +11,8 @@ struct BreadView {
     BreadViewBackend backend;
     size_t width,count,occupied;
     char *text,*spoken;
-    unsigned char *cells,percentage[4];
-    int computer,cached_percent,has_generation,has_context,announced;
+    unsigned char *cells;
+    int computer,has_generation,has_context,announced;
     unsigned long generation,context;
 };
 
@@ -62,22 +56,17 @@ void bread_view_invalidate(BreadView *view) {
     if(!view)return;
     free(view->text);free(view->cells);free(view->spoken);
     view->text=NULL;view->cells=NULL;view->spoken=NULL;view->count=0;view->occupied=0;
-    view->cached_percent=-1;view->has_generation=0;view->has_context=0;view->announced=0;
+    view->has_generation=0;view->has_context=0;view->announced=0;
 }
 BreadView *bread_view_new(const BreadViewBackend *backend,size_t width) {
     if(!backend||!backend->translate||!backend->current||!backend->commit||
        (width!=20&&width!=40)){errno=EINVAL;return NULL;}
     BreadView *view=calloc(1,sizeof(*view));if(!view)return NULL;
-    view->backend=*backend;view->width=width;view->cached_percent=-1;return view;
+    view->backend=*backend;view->width=width;return view;
 }
 void bread_view_free(BreadView *view) {
     if(!view)return;
     bread_view_invalidate(view);free(view);
-}
-size_t bread_view_content_width(const BreadView *view,int busy,int percent) {
-    if(!view)return 0;
-    size_t reserved=(busy?2u:0u)+(percent>=0?5u:0u);
-    return view->width-reserved;
 }
 size_t bread_view_occupied(const BreadView *view) {return view?view->occupied:0;}
 static int is_current(BreadView *view,unsigned long generation) {
@@ -96,6 +85,7 @@ static int translate(BreadView *view,const char *text,int computer,
     uint32_t *scalars=NULL;size_t n=0;
     if(bread_text_decode(text,&scalars,&n)<0)return 0;
     free(scalars);
+    if(!n)return 1; /* empty text: no cells (a frame drawn by its dot overlay alone) */
     int good=view->backend.translate(view->backend.user,text,computer,cells,count);
     int current=is_current(view,generation);
     if(!good||!current||*count>BREAD_CELL_LIMIT||(*count&&!*cells)||(!*count&&n)) {
@@ -103,22 +93,9 @@ static int translate(BreadView *view,const char *text,int computer,
     }
     return 1;
 }
-static unsigned spinner_step(void) {
-#if defined(__arm__) && !defined(__aarch64__) && defined(__linux__)
-    /* Use the old ARM kernel ABI directly. This shared SDK supports firmware
-     * libc predating modern cross-header time64 symbols and struct layouts. */
-    struct {long sec,nsec;} now;
-    if(syscall(SYS_clock_gettime,CLOCK_MONOTONIC,&now)<0)return 0;
-    return (unsigned)(((uint64_t)now.sec*8+(unsigned long)now.nsec/125000000u)%8);
-#else
-    struct timespec now;
-    if(clock_gettime(CLOCK_MONOTONIC,&now)<0)return 0;
-    return (unsigned)(((uint64_t)now.tv_sec*8+(unsigned long)now.tv_nsec/125000000u)%8);
-#endif
-}
 int bread_view_present(BreadView *view,const char *text,const char *speech_text,
                        int computer,size_t pan,unsigned long context,
-                       unsigned long generation,int busy,int percent,
+                       unsigned long generation,
                        uint8_t *frame,size_t *extent,size_t *occupied) {
     if(extent)*extent=0;
     if(occupied)*occupied=0;
@@ -137,21 +114,8 @@ int bread_view_present(BreadView *view,const char *text,const char *speech_text,
         free(view->text);free(view->cells);
         view->text=copy;view->cells=cells;view->count=count;view->computer=computer;
     }
-    if(percent>100)percent=100;
-    if(percent>=0&&view->cached_percent!=percent) {
-        char label[5];unsigned char *cells=NULL;size_t count=0;
-        snprintf(label,sizeof(label),"%3d%%",percent);
-        if(!translate(view,label,1,generation,&cells,&count))return 0;
-        if(count!=4){free(cells);return 0;}
-        memcpy(view->percentage,cells,4);free(cells);view->cached_percent=percent;
-    }
-    unsigned char next[40]={0};size_t content=bread_view_content_width(view,busy,percent);
-    size_t used=bread_text_window(view->cells,view->count,pan,content,next);
-    if(busy) {
-        static const unsigned char spinner[]={1,2,4,64,128,32,16,8};
-        next[used?used+1:0]=spinner[spinner_step()];
-    }
-    if(percent>=0)memcpy(next+view->width-4,view->percentage,4);
+    unsigned char next[40]={0};
+    size_t used=bread_text_window(view->cells,view->count,pan,view->width,next);
     if(!is_current(view,generation))return 0;
     view->occupied=used;
     if(!view->backend.commit(view->backend.user,next,view->width,generation)){view->occupied=0;return 0;}

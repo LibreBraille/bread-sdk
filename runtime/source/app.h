@@ -5,13 +5,24 @@
 extern "C" {
 #endif
 typedef struct BreadApp BreadApp;
-#define BREAD_APP_ABI_VERSION 1
+#define BREAD_APP_ABI_VERSION 2
 unsigned bread_app_abi_version(void);
-typedef struct {const char *name,*service_name;int activity;size_t width;} BreadAppOptions;
-typedef struct {const char *text,*speech_text;int computer;size_t pan;unsigned long context;int busy,percent;
- /* Cursor is a visible cell offset. Idle frames allow the content viewport;
-  * busy frames restrict it to actual translated text, excluding indicators. */
- size_t cursor;int cursor_visible;} BreadAppFrame;
+/* BREAD_APP_WIDGETS: the root screen (0) is a list of native rows and widgets instead of the
+ * braille surface; bread_app_surface does not apply to it. Either kind of app can push surface
+ * screens (bread_app_push_surface). */
+enum {BREAD_APP_WIDGETS=1};
+typedef struct {const char *name,*service_name;int activity;size_t width;unsigned flags;} BreadAppOptions;
+/* One line of a surface, for screens the app draws itself (a terminal, a game, a custom control).
+ * TEXT is translated with the user's braille settings (COMPUTER: computer braille) and panned by
+ * PAN cells; SPEECH_TEXT (NULL: TEXT, "": silent) is spoken when it changes or CONTEXT does.
+ * Progress and status belong in widgets (a wait screen, progress or status rows). */
+typedef struct {const char *text,*speech_text;int computer;size_t pan;unsigned long context;
+ /* Cursor is a cell offset on the display; cursor_visible marks it with dots 7 and 8. */
+ size_t cursor;int cursor_visible;
+ /* NULL, or one byte per display cell (the full width, bread_app_cells): dots added to that cell
+  * after translation and panning (bit 0 dot 1 ... bit 7 dot 8), to mark a selection or draw raw
+  * cells. With TEXT "" the frame is these cells alone. */
+ const uint8_t *dots;} BreadAppFrame;
 int bread_app_cells(void);
 int bread_app_probe(void);
 BreadApp *bread_app_open(const BreadAppOptions *);
@@ -27,14 +38,217 @@ int bread_app_state(BreadApp *,BrtState *);
  * is a new focus change with the argument again. 1 copied the NUL-terminated
  * value; 0 no such key for this focus change (or not focused); -1 error, see
  * bread_app_error (a capacity below the value length + 1 names the size needed).
- * Needs bread-app-runtime >= 0.2-6; BREAD_APP_ABI_VERSION stays 1, so depend on the package version. */
+ * ABI 1 runtimes have it from bread-app-runtime 0.2-6; ABI 2 runtimes from 0.3-2. */
 int bread_app_argument(BreadApp *,const char *key,char *value,size_t capacity);
+/* Draw the top screen when it is a surface (the root of a surface app, or a pushed surface) and
+ * the app is in the foreground: 1 shown, 0 not now (draw again after the next state change). */
 int bread_app_present(BreadApp *,const BreadAppFrame *,size_t *extent,size_t *occupied);
-size_t bread_app_content_width(BreadApp *,int busy,int percent);
+/* Speak TEXT now, interrupting other speech, from any screen while the app is in the foreground:
+ * 1 spoken, 0 not now, -1 error. For what a screen's own text does not say ("selected"); a
+ * surface's frame speech and the native widgets' speech are automatic. */
+int bread_app_speak(BreadApp *,const char *text);
+/* As bread_app_speak, but after what is being said (a row the user moved to) instead of
+ * interrupting it; speech that interrupts still cuts it off. */
+int bread_app_speak_after(BreadApp *,const char *text);
+/* A firmware sound now (6 error, 8 invalid key, 21 boundary...; see bread_app_message), while the
+ * app is in the foreground: 1 played, 0 not now, -1 error. */
+int bread_app_feedback(BreadApp *,int feedback);
+/* A braille cell (bit 0 dot 1 ... bit 7 dot 8) as text, in the computer braille table of the
+ * device's language whatever grade the user reads (the z cell is "z", never "as"): the number of
+ * code points written, or -1. */
 int bread_app_backtranslate(BreadApp *,unsigned dots,uint32_t *,size_t);
 int bread_app_home(BreadApp *);
 /* Move focus to another running menu activity, such as a packaged application. */
 int bread_app_focus(BreadApp *,int activity);
+/* SCREENS (ABI 2). The app's UI is a stack: screen 0 is the root (the surface, or a widget list
+ * with BREAD_APP_WIDGETS), and the app pushes screens of native widgets and the firmware's
+ * dialogs over it with ids of its choosing (unique among open screens). The top one shows from
+ * the next bread_app_poll, with whatever was added to it in the same turn.
+ * Exit (Space+E) closes the top screen, unless it was pushed with BREAD_SCREEN_MANUAL_BACK:
+ * then the app gets BREAD_EVENT_BACK and decides (bread_app_pop), and the app stays in front. Exit while a text field is
+ * being edited cancels the edit instead. A closed, answered or dismissed screen is popped and
+ * reported; bread_app_pop closes a screen, and every screen above it, without a report.
+ * While a widget screen shows, a surface root is covered: bread_app_poll reports a state change
+ * when it is uncovered, as for any focus change. */
+enum {BREAD_SCREEN_MANUAL_BACK=1};
+int bread_app_push(BreadApp *,uint32_t screen,unsigned flags);
+/* A surface screen: the app draws it with bread_app_present and gets its keys from bread_app_poll,
+ * as on a surface root, while it is the top screen; it has no rows or widgets. FLAGS are
+ * BrtSurfaceFlags (BRT_CAN_BACK, BRT_DISMISS_ANY, BRT_RAW_TERMINAL, BRT_EDITING). Exit closes it
+ * (BREAD_EVENT_CLOSED) unless BRT_CAN_BACK makes Exit a BRT_COMMAND_BACK input for the app. A
+ * state change (BRT_INPUT_STATE) from bread_app_poll means draw the top screen again. */
+int bread_app_push_surface(BreadApp *,uint32_t screen,unsigned flags);
+/* A message: one row of text, dismissed by any key but panning, or after TIMEOUT_MS (0: never).
+ * FEEDBACK is a firmware sound played as it shows (0 none, 6 error beep, 8 invalid key, 21 boundary,
+ * 22 default...; the NLS eReader's firmware plays none). */
+int bread_app_message(BreadApp *,uint32_t screen,const char *text,unsigned timeout_ms,int feedback);
+/* The firmware's question dialog: Enter on CONFIRM answers 1, on CANCEL or Exit 0. */
+int bread_app_ask(BreadApp *,uint32_t screen,const char *question,const char *confirm,const char *cancel,int feedback);
+/* A list of choices; choosing one answers with its row id and index. */
+int bread_app_ask_choice(BreadApp *,uint32_t screen,const BrtRow *rows,size_t count,size_t initial);
+/* Long read-only text to read through (the firmware's document reader); Exit closes it. */
+int bread_app_document(BreadApp *,uint32_t screen,const char *text);
+/* The firmware's wait screen while the app works (see brt_create_wait): FLAGS BRT_WAIT_PERCENT,
+ * BRT_WAIT_STEP. Pop it when the work is done; Exit closes it (BREAD_EVENT_CLOSED), which the
+ * app may treat as cancelling the work. */
+int bread_app_wait(BreadApp *,uint32_t screen,const char *message,unsigned flags);
+/* The firmware's value dialog (see brt_create_value): one text field, then CONFIRM and CANCEL rows;
+ * answered 1 or 0, then popped. FLAGS as for text fields. An answered value dialog or form stays
+ * readable (bread_app_value_text, or its widgets' values) until the next bread_app_poll. */
+int bread_app_value(BreadApp *,uint32_t screen,const char *label,const char *initial,const char *confirm,
+ const char *cancel,unsigned flags);
+int bread_app_value_text(BreadApp *,uint32_t screen,char *buffer,size_t size);
+/* The firmware's form (see brt_create_form): add widgets to SCREEN (bread_app_add_text and the
+ * others), then it shows CONFIRM and CANCEL rows; answered 1 or 0, then popped. */
+int bread_app_form(BreadApp *,uint32_t screen,const char *title,const char *confirm,const char *cancel);
+/* The firmware's full-screen text editor (see brt_create_editor): opens editing INITIAL; Exit
+ * finishes and pops it. Read the text (as of when it was left) with bread_app_editor_text; it
+ * stays readable until the next bread_app_poll, like a value dialog's. */
+int bread_app_editor(BreadApp *,uint32_t screen,const char *label,const char *initial);
+int bread_app_editor_text(BreadApp *,uint32_t screen,char *buffer,size_t size);
+int bread_app_set_wait(BreadApp *,uint32_t screen,const char *message);
+int bread_app_progress(BreadApp *,uint32_t screen,unsigned done,unsigned total);
+int bread_app_step(BreadApp *,uint32_t screen,const char *text);
+int bread_app_pop(BreadApp *,uint32_t screen);
+/* The top screen's id. */
+uint32_t bread_app_top(BreadApp *);
+/* Events from widget screens, gathered by bread_app_poll: read them all after each poll.
+ *   ACTIVATED  screen, row: an action row, a toggle flip, a text-field commit, a choice change
+ *   BACK       screen: Exit on the root or on a screen pushed with BREAD_SCREEN_MANUAL_BACK
+ *   CLOSED     screen, value 0 by the user / 1 a message's timeout: popped
+ *   ANSWERED   screen, row, value: a question's answer (1/0), or a choice's row id and index:
+ *              popped
+ *   FOCUSED    screen, row, value: the row (id) now focused on the display, and its index
+ *   MENU       screen, row, value: the context-menu key (Space+M; Space+H on the NLS eReader;
+ *              Ctrl+M on a QWERTY keyboard) on a list screen, with the
+ *              focused row's id and index (0 and -1 on an empty screen); answer it with a menu
+ *              such as bread_app_ask_choice
+ *   KEY        screen, row, value: a key the screen takes (bread_app_keys), with the focused
+ *              row's id, and the key code as value
+ *   SYSTEM     -, row, value: a system question's answer (bread_app_system): its id as row,
+ *              value 1 (the first answer), 0 (the second) or -1 (refused) */
+enum BreadEventKind{BREAD_EVENT_ACTIVATED=1,BREAD_EVENT_BACK,BREAD_EVENT_CLOSED,BREAD_EVENT_ANSWERED,BREAD_EVENT_FOCUSED,
+ BREAD_EVENT_MENU,BREAD_EVENT_KEY,BREAD_EVENT_SYSTEM};
+typedef struct {enum BreadEventKind kind;uint32_t screen,row;int32_t value;} BreadEvent;
+/* 1 an event, 0 none. */
+int bread_app_event(BreadApp *,BreadEvent *);
+/* ROWS AND WIDGETS of a list screen (the widget root, or one from bread_app_push); see the
+ * matching brt_* calls in native_runtime.h. Live: they apply to a showing screen at once. */
+int bread_app_rows(BreadApp *,uint32_t screen,const BrtRow *rows,size_t count);
+int bread_app_label(BreadApp *,uint32_t screen,size_t row,const char *text);
+int bread_app_insert_row(BreadApp *,uint32_t screen,size_t index,uint32_t id,const char *label);
+int bread_app_remove_row(BreadApp *,uint32_t screen,size_t index);
+int bread_app_cursor(BreadApp *,uint32_t screen,size_t row);
+/* Whether Exit on the ROOT list goes back (app handles it, stays open) or leaves the app (default
+ * on the top page). An app rendering its own pages on the root list sets this per page. */
+int bread_app_can_back(BreadApp *,uint32_t screen,int can_back);
+/* The keys SCREEN takes from the firmware, as key codes (see KEYS in native_runtime.h), each
+ * arriving as BREAD_EVENT_KEY: listed keys before the firmware sees them; with
+ * BRT_KEYS_UNHANDLED, also every key press the firmware leaves unhandled. */
+int bread_app_keys(BreadApp *,uint32_t screen,const uint32_t *codes,size_t count,unsigned flags);
+/* What CODE means in the firmware's keymap CONTEXT: 1 with its command name, 0 none, -1 error. */
+int bread_app_key_command(BreadApp *,uint32_t code,const char *context,char *buffer,size_t size);
+/* A system dialog from the firmware's notification centre, shown over whatever is current, also
+ * while the app is in the background (see brt_system_dialog): KIND BRT_SYSTEM_MESSAGE or
+ * BRT_SYSTEM_QUESTION. A question's answer is BREAD_EVENT_SYSTEM with its ID as row. */
+int bread_app_system(BreadApp *,int kind,const BrtSystemDialog *,uint32_t *id);
+int bread_app_system_close(BreadApp *,uint32_t id);
+int bread_app_add_toggle(BreadApp *,uint32_t screen,uint32_t id,const char *label,const char *on,const char *off,int initial);
+int bread_app_set_toggle(BreadApp *,uint32_t screen,uint32_t id,int state);
+int bread_app_toggle_state(BreadApp *,uint32_t screen,uint32_t id);
+int bread_app_add_text(BreadApp *,uint32_t screen,uint32_t id,const char *label,const char *initial,unsigned flags);
+int bread_app_set_text(BreadApp *,uint32_t screen,uint32_t id,const char *value);
+int bread_app_text_value(BreadApp *,uint32_t screen,uint32_t id,char *buffer,size_t size);
+int bread_app_add_choice(BreadApp *,uint32_t screen,uint32_t id,const char *label,const char *const *options,size_t count,size_t initial);
+int bread_app_set_choice(BreadApp *,uint32_t screen,uint32_t id,size_t index);
+int bread_app_choice_value(BreadApp *,uint32_t screen,uint32_t id);
+/* Status rows (see brt_add_status): FLAGS BRT_STATUS_DIFF; ANNOUNCE speaks a focused row's update. */
+int bread_app_add_status(BreadApp *,uint32_t screen,uint32_t id,const char *text,unsigned flags);
+/* A progress row (see brt_add_progress): FLAGS BRT_WAIT_PERCENT, BRT_WAIT_STEP; update it with
+ * bread_app_update_progress (STEP may be NULL to leave the step unchanged). */
+int bread_app_add_progress(BreadApp *,uint32_t screen,uint32_t id,const char *label,unsigned flags);
+int bread_app_update_progress(BreadApp *,uint32_t screen,uint32_t id,unsigned done,unsigned total,const char *step);
+int bread_app_set_status(BreadApp *,uint32_t screen,uint32_t id,const char *text,int announce);
+/* A toast from the firmware's notification centre, shown over whatever is current, also while
+ * the app is in the background (see brt_toast): FLAGS BRT_TOAST_FLUSH, BRT_TOAST_LOG. */
+int bread_app_toast(BreadApp *,const char *text,int feedback,unsigned flags);
+/* TEXT. The firmware translates any label that is one of its message ids into the device's
+ * language (see TEXT AND TRANSLATION in native_runtime.h). These general-purpose ids are in
+ * Braille Reader 2.6 and NLS eReader 3.1, with their English text; for example
+ * bread_app_ask(app, 5, "Delete this note?", BREAD_TEXT_DELETE, BREAD_TEXT_CANCEL, 0). Generated
+ * by bread-uitest's scripts/message-ids.py sdk, which also lists all of a firmware's ids. */
+/* Answers */
+#define BREAD_TEXT_OK              "Mess_Confirm"          /* ok */
+#define BREAD_TEXT_CANCEL          "Mess_Cancel"           /* cancel */
+#define BREAD_TEXT_YES             "Mess_Yes"              /* yes */
+#define BREAD_TEXT_NO              "Mess_No"               /* no */
+#define BREAD_TEXT_ACCEPT          "Mess_Accept"           /* accept */
+/* States */
+#define BREAD_TEXT_ON              "Mess_On"               /* on */
+#define BREAD_TEXT_OFF             "Mess_Off"              /* off */
+#define BREAD_TEXT_ENABLED         "Mess_Enabled"          /* enabled */
+#define BREAD_TEXT_DISABLED        "Mess_Disabled"         /* disabled */
+#define BREAD_TEXT_SELECTED        "Mess_Selected"         /* selected */
+#define BREAD_TEXT_DEFAULT         "Mess_Default"          /* default */
+#define BREAD_TEXT_ALL             "Mess_All"              /* all */
+#define BREAD_TEXT_NONE            "Mess_None"             /* none */
+#define BREAD_TEXT_ALWAYS          "Mess_Always"           /* always */
+#define BREAD_TEXT_NEVER           "Mess_Never"            /* never */
+#define BREAD_TEXT_EMPTY           "Mess_Empty"            /* empty */
+#define BREAD_TEXT_UNKNOWN         "Mess_Unknown"          /* unknown */
+/* Actions */
+#define BREAD_TEXT_SAVE            "Mess_Save"             /* save */
+#define BREAD_TEXT_DELETE          "Mess_Delete"           /* delete */
+#define BREAD_TEXT_CLOSE           "Mess_Close"            /* close */
+#define BREAD_TEXT_OPEN            "Mess_Open"             /* open */
+#define BREAD_TEXT_NEW             "Mess_New"              /* new */
+#define BREAD_TEXT_RENAME          "Mess_Rename"           /* rename */
+#define BREAD_TEXT_COPY            "Mess_Copy"             /* copy */
+#define BREAD_TEXT_CUT             "Mess_Cut"              /* cut */
+#define BREAD_TEXT_PASTE           "Mess_Paste"            /* paste */
+#define BREAD_TEXT_SEARCH          "Mess_Search"           /* search */
+#define BREAD_TEXT_DOWNLOAD        "Mess_Download"         /* download */
+#define BREAD_TEXT_START           "Mess_Start"            /* start */
+#define BREAD_TEXT_STOP            "Mess_Stop"             /* stop */
+#define BREAD_TEXT_NEXT            "Mess_Next"             /* next */
+#define BREAD_TEXT_PREVIOUS        "Mess_Previous"         /* previous */
+#define BREAD_TEXT_BACK            "Mess_Back"             /* back */
+#define BREAD_TEXT_MENU            "Mess_Menu"             /* menu */
+/* Progress and results */
+#define BREAD_TEXT_PLEASE_WAIT     "Mess_PleaseWait"       /* please wait */
+#define BREAD_TEXT_LOADING         "Mess_Loading"          /* loading */
+#define BREAD_TEXT_DOWNLOADING     "Mess_Downloading"      /* downloading */
+#define BREAD_TEXT_COMPLETED       "Mess_Completed"        /* completed */
+#define BREAD_TEXT_FAILED          "Mess_Failed"           /* failed */
+#define BREAD_TEXT_ERROR           "Mess_Error"            /* error */
+#define BREAD_TEXT_SAVED           "Mess_Saved"            /* saved */
+#define BREAD_TEXT_DELETED         "Mess_Deleted"          /* deleted */
+#define BREAD_TEXT_COPIED          "Mess_Copied"           /* copied */
+#define BREAD_TEXT_CREATED         "Mess_Created"          /* created */
+#define BREAD_TEXT_NO_RESULTS      "Mess_NoResults"        /* no results */
+#define BREAD_TEXT_EMPTY_LIST      "Mess_EmptyList"        /* empty list */
+#define BREAD_TEXT_FILE_NOT_FOUND  "Mess_FileNotFound"     /* file not found */
+#define BREAD_TEXT_NOT_AVAILABLE   "Mess_NotAvailable"     /* not available */
+#define BREAD_TEXT_NOT_SUPPORTED   "Mess_NotSupported"     /* Not supported */
+#define BREAD_TEXT_ALREADY_EXISTS  "Mess_AlreadyExists"    /* already exists */
+/* Fields */
+#define BREAD_TEXT_NAME            "Mess_Name"             /* name */
+#define BREAD_TEXT_TITLE           "Mess_Title"            /* title */
+#define BREAD_TEXT_AUTHOR          "Mess_Author"           /* author */
+#define BREAD_TEXT_DATE            "Mess_Date"             /* date */
+#define BREAD_TEXT_TIME            "Mess_Time"             /* time */
+#define BREAD_TEXT_SIZE            "Mess_Size"             /* size */
+#define BREAD_TEXT_VERSION         "Mess_Version"          /* version */
+#define BREAD_TEXT_VOLUME          "Mess_Volume"           /* volume */
+#define BREAD_TEXT_PASSWORD        "Mess_Password"         /* password */
+#define BREAD_TEXT_USERNAME        "Mess_Username"         /* username */
+/* Reading */
+#define BREAD_TEXT_TOP             "Mess_TopOfFile"        /* top */
+#define BREAD_TEXT_BOTTOM          "Mess_EndOfFile"        /* bottom */
+/* ID (a BREAD_TEXT_* or any firmware message id) as the firmware shows it (SPEECH 0) or speaks it
+ * (SPEECH 1), in the device's language, like snprintf: see brt_translate. An unchanged result
+ * means this firmware has no such id. */
+int bread_app_translate(BreadApp *,const char *id,int speech,char *buffer,size_t size);
 /* 0 closed; 1 native handlers still unwinding, poll and retry. */
 int bread_app_close(BreadApp *);
 const char *bread_app_error(void);

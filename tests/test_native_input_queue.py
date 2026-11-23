@@ -27,14 +27,14 @@ int main() {
     runtime.surface_flags = BRT_RAW_TERMINAL;
     runtime.dispatch = dispatch;
     uint32_t event[5] = {1, 1, 0, 'a', 1};
-    for (int i = 0; i < 128; ++i) assert(runtime.surface_key(event));
+    for (int i = 0; i < 128; ++i) assert(runtime.surface_key(event, runtime.surface_flags));
     event[3] = 'b';
-    assert(runtime.surface_key(event)); // Never leak a rejected key into native fallback.
+    assert(runtime.surface_key(event, runtime.surface_flags)); // Never leak a rejected key into native fallback.
     BrtInput input{};
     assert(brt_poll_input(&runtime, 0, &input) == -1);
     assert(strstr(brt_error(), "overflow"));
     event[3] = '\n';
-    assert(runtime.surface_key(event));
+    assert(runtime.surface_key(event, runtime.surface_flags));
     assert(brt_poll_input(&runtime, 0, &input) == -1);
     uint32_t row;
     assert(brt_poll(&runtime, 0, &row) == -1); // BreadApp may have locally queued text.

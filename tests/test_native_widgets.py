@@ -1,0 +1,144 @@
+"""Exercise the native text field (EditPrompt) and choice row (MultipleValuePrompt) logic without
+loading firmware libraries.
+
+Constructing the widgets and the firmware's editing, validation and selection-list behavior need
+the firmware environment and are covered by the emulator UI tests. This checks the host-testable
+half: the per-firmware ABI facts, that a commit (the root Container's onValidate override) records
+the value as UTF-8 and reports the row before running the stock body, that a choice's
+value-changed callback records the index, the value getters, request validation, queueing while a
+native callback is in flight, and that an uncharacterized firmware refuses both widgets.
+"""
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@unittest.skipUnless(os.name == 'posix' and shutil.which('g++'), 'requires Linux C++ toolchain')
+class NativeWidgets(unittest.TestCase):
+    def test_text_commit_choice_callback_and_validation(self):
+        sdk = ROOT / 'runtime/bread-app-runtime/source'
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'widgets.cpp'
+            binary = Path(temporary) / 'widgets'
+            source.write_text(r'''
+#include "native_runtime.cpp"
+#include <cassert>
+#include <cstring>
+#include <string>
+static int validated, discarded;
+static void *seen_container, *seen_prompt;
+static const std::wstring *seen_value;
+static void fake_validate(void *container, void *prompt, const std::wstring *value) {
+    ++validated; seen_container = container; seen_prompt = prompt; seen_value = value;
+}
+static void fake_discard(void *, void *) { ++discarded; }
+static const bread_native::Profile *find(const char *name) {
+    for (const auto &candidate : bread_native::profiles) if (!std::strcmp(candidate.name, name)) return &candidate;
+    return nullptr;
+}
+int main() {
+    auto nls31 = find("nls-3.1"), classic = find("braille-reader-2.6"), unknown = find("nls");
+    assert(nls31 && nls31->edit_bytes == 288 && nls31->edit_mode == 0xa5 && nls31->choice_bytes == 224);
+    assert(classic && classic->edit_bytes == 280 && classic->edit_mode == 0x9d && classic->choice_bytes == 216);
+    assert(unknown && unknown->edit_bytes == 0 && unknown->choice_bytes == 0);
+
+    BrtRuntime runtime;
+    runtime.profile = nls31;
+    BrtRuntime::instance = &runtime;
+    runtime.original_validate = fake_validate;
+    runtime.original_discard = fake_discard;
+
+    // Commit: value recorded as UTF-8, row reported, then the stock body runs with the same args.
+    unsigned char field[288] = {0}, container = 0, stranger = 0;
+    runtime.root_node().texts.push_back({field, 20, "Bob", {}});
+    std::wstring typed = L"hé €\U0001F600";
+    BrtRuntime::root_validate(&container, field, &typed);
+    const std::string committed = "h\xc3\xa9 \xe2\x82\xac\xf0\x9f\x98\x80";
+    assert(runtime.root_node().texts[0].value == committed);
+    assert(runtime.events.size() == 1 && runtime.events[0].row == 20 && runtime.events[0].kind == BRT_EVENT_ACTIVATED);
+    assert(validated == 1 && seen_container == &container && seen_prompt == field && seen_value == &typed);
+    char buffer[64];
+    assert(brt_text_value(&runtime, 0, 20, buffer, sizeof buffer) == 11 && committed == buffer);
+    assert(brt_text_value(&runtime, 0, 20, buffer, 3) == 11 && !std::strcmp(buffer, "h\xc3"));  // truncated, terminated
+    assert(brt_text_value(&runtime, 0, 20, nullptr, 0) == 11);                                // length query
+    assert(brt_text_value(&runtime, 0, 21, buffer, sizeof buffer) == -1);                     // unknown id
+
+    // A field we do not own (another Container's validator path): stock body only.
+    std::wstring other = L"x";
+    BrtRuntime::root_validate(&container, &stranger, &other);
+    assert(validated == 2 && runtime.events.size() == 1 && runtime.root_node().texts[0].value == committed);
+    // Closing: nothing recorded or reported.
+    runtime.closing = true;
+    BrtRuntime::root_validate(&container, field, &other);
+    assert(runtime.events.size() == 1 && runtime.root_node().texts[0].value == committed);
+    runtime.closing = false;
+    // Cancel runs the stock body and is never reported (restoring the value needs the firmware).
+    BrtRuntime::root_discard(&container, field);
+    assert(discarded == 1 && runtime.events.size() == 1);
+
+    // Choice: the std::any the firmware hands back is the option index given to addValue.
+    unsigned char choice[224] = {0};
+    runtime.root_node().choices.push_back({choice, 30, 1, {}});
+    runtime.choice_changed(runtime.nodes[0], 30, std::any(2));
+    assert(brt_choice_value(&runtime, 0, 30) == 2);
+    assert(runtime.events.size() == 2 && runtime.events[1].row == 30 && runtime.events[1].kind == BRT_EVENT_ACTIVATED);
+    runtime.choice_changed(runtime.nodes[0], 30, std::any(std::string("2")));       // not ours: ignored
+    runtime.choice_changed(runtime.nodes[0], 30, std::any(-1));
+    runtime.choice_changed(runtime.nodes[0], 31, std::any(0));                      // unknown row
+    assert(brt_choice_value(&runtime, 0, 30) == 2 && runtime.events.size() == 2);
+    assert(brt_choice_value(&runtime, 0, 31) == -1);
+
+    // Requests are validated when made.
+    const char *speeds[] = {"Slow", "Fast"};
+    const char *holes[] = {"Slow", nullptr};
+    assert(brt_add_choice(&runtime, 0, 31, "Speed", speeds, 2, 2) == -1);    // initial out of range
+    assert(brt_add_choice(&runtime, 0, 31, "Speed", holes, 2, 0) == -1);     // null option
+    assert(brt_add_choice(&runtime, 0, 31, "Speed", speeds, 0, 0) == -1);    // no options
+    assert(brt_add_text(&runtime, 0, 22, "Name", "", 4) == -1);              // unknown flag
+    assert(brt_add_text(&runtime, 0, 22, "Name", nullptr, 0) == -1);
+    runtime.projected_containers[0].items = {{BrtRuntime::Kind::Text, 20, 0}, {BrtRuntime::Kind::Choice, 30, 2}};
+    assert(brt_add_text(&runtime, 0, 30, "Dup", "", 0) == -1);               // ids are shared by all widgets
+    assert(std::string(brt_error()) == "duplicate widget id");
+    assert(brt_set_text(&runtime, 0, 30, "x") == -1);                        // a choice, not a text field
+    assert(brt_set_choice(&runtime, 0, 30, 2) == -1);                        // index out of range
+    assert(brt_set_choice(&runtime, 0, 20, 0) == -1);                        // a text field, not a choice
+    assert(brt_set_cursor(&runtime, 0, 2) == -1);                            // only two rows will exist
+
+    // While a native callback is in flight, valid updates queue (nothing touches the firmware).
+    runtime.native_depth = 1;
+    assert(brt_set_text(&runtime, 0, 20, "Carol") == 1);
+    assert(brt_set_choice(&runtime, 0, 30, 0) == 1);
+    assert(brt_set_cursor(&runtime, 0, 1) == 1);
+    assert(brt_add_text(&runtime, 0, 22, "Name", "", BRT_TEXT_SILENT | BRT_TEXT_NUMERIC) == 1);
+    assert(runtime.pending.size() == 4);
+    assert(brt_text_value(&runtime, 0, 20, buffer, sizeof buffer) == 11);   // reflects applied state only
+    assert(brt_choice_value(&runtime, 0, 30) == 2);
+    runtime.pending.clear(); runtime.native_depth = 0;
+
+    // A firmware whose widget ABI is not characterized refuses, never guesses.
+    runtime.profile = unknown;
+    assert(brt_add_text(&runtime, 0, 40, "Name", "", 0) == -1);
+    assert(std::string(brt_error()) == "text field unavailable for this firmware profile");
+    assert(brt_add_choice(&runtime, 0, 41, "Speed", speeds, 2, 0) == -1);
+    assert(std::string(brt_error()) == "choice row unavailable for this firmware profile");
+
+    runtime.root_node().texts.clear(); runtime.root_node().choices.clear();
+    BrtRuntime::instance = nullptr;
+    puts("native widget tests passed");
+}
+''')
+            subprocess.run(['g++', '-std=c++17', '-O2', '-Wno-subobject-linkage',
+                            '-I' + str(sdk), str(source), str(sdk / 'native_keys.cpp'),
+                            '-ldl', '-pthread', '-o', str(binary)], check=True)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('native widget tests passed', result.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()

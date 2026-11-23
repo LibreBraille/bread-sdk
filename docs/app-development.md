@@ -43,7 +43,7 @@ int main(void) {
             bread_app_home(app);
         BrtState state;
         if (!bread_app_state(app, &state) && state.focused && state.root_current) {
-            BreadAppFrame frame = {.text = "hello", .percent = -1};
+            BreadAppFrame frame = {.text = "hello"};
             size_t extent, occupied;
             bread_app_present(app, &frame, &extent, &occupied);
         }
@@ -59,8 +59,7 @@ int main(void) {
 | `bread_app_surface` | Declares the current view and its input flags: `BRT_CAN_BACK`, `BRT_DISMISS_ANY`, `BRT_RAW_TERMINAL`, `BRT_EDITING`. |
 | `bread_app_poll` | Waits up to the given milliseconds for one input. Returns 1 with an input, 0 on timeout, -1 on error. |
 | `bread_app_state` | Reports whether the application is focused (`focused`) and showing its own screen rather than a native dialog (`root_current`). |
-| `bread_app_present` | Shows a frame: text, optional speech text, cursor, and a busy or percent indicator. Present only while focused and `root_current`. |
-| `bread_app_content_width` | Number of cells available for text, given the indicators. |
+| `bread_app_present` | Shows a frame: text, optional speech text, cursor, and dots added to cells. Present only while focused and `root_current`. |
 | `bread_app_argument` | Reads the launch argument for the current focus; see [Opening files](#opening-files). |
 | `bread_app_home` | Returns to the main menu. |
 | `bread_app_focus` | Moves focus to another running activity. |
@@ -177,7 +176,7 @@ if (ready && event.kind == BRT_INPUT_STATE) {
 change has no such key, and -1 on error. If the application is already
 running, opening another file produces a new focus change with the new path.
 Returning to the application from the menu or a native dialog carries no
-argument. `bread_app_argument` needs `bread-app-runtime (>= 0.2-6)`.
+argument. With SDK ABI 2, `bread_app_argument` needs `bread-app-runtime (>= 0.3-2)`.
 
 ## Packaging
 
@@ -186,9 +185,9 @@ Package the program and its registry file as an Entware ipk for `armv7-3.2`.
 `packages/braille-shell/package_app.py` build theirs with the shared
 `archive()` helper.
 
-- `Depends: bread-app-runtime, bread-menuext (>= 0.2-1)`. Use
-  `bread-app-runtime (>= 0.2-6)` if the application reads launch arguments with
-  `bread_app_argument`; otherwise the version the application needs. Use
+- `Depends: bread-app-runtime (>= 0.3-1), bread-menuext (>= 0.2-1)`: SDK ABI 2
+  starts at 0.3-1. Use `bread-app-runtime (>= 0.3-2)` if the application reads
+  launch arguments with `bread_app_argument`. Use
   `bread-menuext (>= 0.2-2)` for a registry file with `service` and no `menu`.
 - Ship the registry file in `opt/etc/bread-menu/apps.d/`, mode 644. opkg takes
   over a registry file that is already on disk.

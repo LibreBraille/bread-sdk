@@ -25,6 +25,65 @@ inline constexpr const char *input_file = "libInputHandler.so";
  * which BaseApp::onResumeEvent calls for an empty or non-empty argument. */
 struct Profile { const char *name; size_t app_bytes; const char *hash[4]; const char *input; size_t ui,baker;
     bool hwlabel; size_t container_bytes, prompt_bytes; int action_words, activate_slot;
+    /* ToggleValuePrompt ABI (all zero = profile not yet characterized, so toggles are refused).
+     * toggle_bytes: object size passed to operator new (and matched by its sized delete);
+     * toggle_value: byte offset of the bool state; toggle_words: full vtable length to clone.
+     * Its activatePrompt override occupies activate_slot, the same word BasicAction::activate uses
+     * (NLS 3.1 word 27 / classic word 26), so one override drops into the existing action pattern.
+     * 2.6: 192/0x80/28 (classic Label+std::string value text). 3.1: 208/0x94/29 (HWLabel). Both
+     * cross-checked across SystemSettings/appmenu/Keypad/UpdateMngr and the menuext libBaseApp. */
+    size_t toggle_bytes, toggle_value; int toggle_words;
+    /* EditPrompt object size (0 = not characterized, so text fields are refused). The runtime
+     * keeps its own vtable: commit and cancel arrive at the parent Container's onValidate /
+     * onDiscard (Container slots 0/1), which the root's vtable copy already overrides.
+     * 2.6: 280 (operator delete(p, 280) in D0; make_shared block 296 = 16 + 280);
+     * 3.1: 288 (D0 sized delete; new(288) in SystemSettings and FindReplaceDialog).
+     * edit_mode is the editing flag byte that enable/disableEditMode write (2.6 +0x9d, 3.1 +0xa5,
+     * next to the read-only byte); app-side value changes are refused while it is set. */
+    size_t edit_bytes, edit_mode;
+    /* MultipleValuePrompt object size (0 = not characterized). The firmware's own vtable is used
+     * unchanged; selection is reported by its value-changed std::function. 2.6: 216, 3.1: 224
+     * (new(216)/new(224) before the constructor in SystemSettings and nfbNewsLine; make_shared
+     * blocks 232/240; the destructor's last member is a std::string at +192/+200). */
+    size_t choice_bytes;
+    /* QuestionDialog object size and its confirm std::function<void()> (cancel follows at +16);
+     * 0 = not characterized. Both are empty after construction and the dialog never closes itself:
+     * the firmware's own non-blocking users (filemanager, WifiManager) assign them and restore the
+     * previous Container in them, as the runtime does. 2.6: 320 (D0 operator delete(p, 320);
+     * BaseApp::ask make_shared block 336), confirm +248. 3.1: 328 (D0 sized delete; make_shared
+     * 344 in ask, WifiManager, filemanager), confirm +256. Deleting destructor in vptr slot 4. */
+    size_t question_bytes, question_confirm;
+    /* Vtable words (from the start of _ZTV) of EditPrompt and MultipleValuePrompt, which the
+     * runtime copies to report row focus (Prompt::onFocus, word 12 in every Prompt vtable):
+     * 2.6 93 and 29, 3.1 96 and 30 (the _ZTV symbol sizes). */
+    int edit_words, choice_words;
+    /* Status rows: plain Prompt (2.6 112 bytes, 26 vtable words; 3.1 120, 27: D0 sized delete, and
+     * new() before Prompt(label, Container*) at 20 sites) and, on 3.1 only, DiffPrompt (240 bytes,
+     * 27 words: D0 sized delete; downloadManager's make_shared block 256). */
+    size_t status_bytes; int status_words; size_t diff_bytes; int diff_words;
+    /* DocumentReaderContainer: 2.6 448, 3.1 456 bytes (D0 sized delete; make_shared 464/472), 53
+     * vtable words on both, no secondary vptr; its key handler (SpeakableDocument::onKey) is word 33
+     * like Container's, and its deleting destructor word 6. */
+    size_t document_bytes; int document_words;
+    /* PleaseWaitContainer: 2.6 288, 3.1 296 bytes (D0 sized delete), 44 vtable words on both (the
+     * _ZTV symbol size), key handler word 33 like Container's, deleting destructor word 6. Its
+     * LoadingPrompt (the message and progress row it builds in init) is held at +236 / +244
+     * (setMessage and setInitialWaitTime load it from there). */
+    size_t wait_bytes, wait_progress; int wait_words;
+    /* EnterValueContainer (D0 sized delete: 2.6 296, 3.1 304 bytes): its confirm
+     * std::function<void(const std::string&)>, which onConfirm calls with the value, and its
+     * cancel std::function<void()>, which close() calls (setOnCancelCallback's): 2.6 +248 / +280,
+     * 3.1 +256 / +288. FormDialog (272 bytes on both): its confirm std::function<void()>, which
+     * onConfirmFormDialog calls: 2.6 +236, 3.1 +244. */
+    size_t value_bytes, value_confirm, value_cancel, form_bytes, form_confirm;
+    /* MultilineEditPrompt object size (D0 sized delete: 2.6 368, 3.1 376). An EditPrompt subclass
+     * (primary base at +0, so onFocus / setValue / getValue / the edit_mode byte are inherited);
+     * Enter inserts a line break while editing, so it needs its own commit key. */
+    size_t multiline_bytes;
+    /* LoadingPrompt as a standalone progress row (2.6 360, 3.1 376 bytes); ArrowDialPrompt, a value
+     * dial (2.6 176, 3.1 184); AutoDismissContainer, a self-closing info screen (2.6 240, 3.1 248). */
+    size_t loading_bytes, dial_bytes, dismiss_bytes;
+    /* PlatformBaseApp's primary vtable (see above); last, as tests/test_runtime_profiles.py reads them. */
     int primary_slots, focus_get_slot, focus_args_slot; };
 inline constexpr Profile profiles[] = {
     {"nls", 0x4f0, {
@@ -32,25 +91,25 @@ inline constexpr Profile profiles[] = {
         "8e869be5a5d36c7e895a8422a7955fcc8a693c9efaf163c1e5cd1eb406175a95",
         "857d8bd56524b69944961d2e1722bc288fd7caf56a3c0b7c7986150dce570a1f",
         "1ea40b8d02e55d797a7f735971f1a91141df467561a1f2c6413af7fe1ebe20e3"},
-     "d5ac1637b189efc1f9e1e7bf2d370ff13b764e61804c75bee9ddfbbc4163b28f",0x118,0x4a0, false,240,112,28,26, 44,27,28},
+     "d5ac1637b189efc1f9e1e7bf2d370ff13b764e61804c75bee9ddfbbc4163b28f",0x118,0x4a0, false,240,112,28,26, 0,0,0, 0,0, 0, 0,0, 0,0, 0,0,0,0, 0,0, 0,0,0, 0,0,0,0,0, 0, 0,0,0, 44,27,28},
     {"braille-reader-2.6", 0x570, {
         "6a4549e1891f451394d54c4c10383b311b6e253d77d7074f49e3443510b07f87",
         "75ded9ad4a3ff43d9635487ace5c7590d0c9d88a590c8cde45d60ddc4bc5175a",
         "ed2af3491191ae88fe818d0387c5c8f8a8072b7a66d751e971e889b8c83f20f7",
         "bb6c8f0599feec8ed07f1618d723febf5de8a087a551db423f94abb37f3f10ad"},
-     "d39b8fb5091de92bc99b72bca3882c7598d372bdc7c859737a5bf50a297ee971",0x118,0x51c, false,240,112,28,26, 50,27,28},
+     "d39b8fb5091de92bc99b72bca3882c7598d372bdc7c859737a5bf50a297ee971",0x118,0x51c, false,240,112,28,26, 192,0x80,28, 280,0x9d, 216, 320,248, 93,29, 112,26,0,0, 448,53, 288,236,44, 296,248,280,272,236, 368, 360,176,240, 50,27,28},
     {"nls-menuext", 0x4f0, {
         "e4ed258f7be7d2753ed50a99827f7042c1f5e8bbcc1566c24a7c153c9fdd7a8e",
         "8e869be5a5d36c7e895a8422a7955fcc8a693c9efaf163c1e5cd1eb406175a95",
         "857d8bd56524b69944961d2e1722bc288fd7caf56a3c0b7c7986150dce570a1f",
         "1ea40b8d02e55d797a7f735971f1a91141df467561a1f2c6413af7fe1ebe20e3"},
-     "d5ac1637b189efc1f9e1e7bf2d370ff13b764e61804c75bee9ddfbbc4163b28f",0x118,0x4a0, false,240,112,28,26, 44,27,28},
+     "d5ac1637b189efc1f9e1e7bf2d370ff13b764e61804c75bee9ddfbbc4163b28f",0x118,0x4a0, false,240,112,28,26, 0,0,0, 0,0, 0, 0,0, 0,0, 0,0,0,0, 0,0, 0,0,0, 0,0,0,0,0, 0, 0,0,0, 44,27,28},
     {"braille-reader-2.6-menuext", 0x570, {
         "f745bbb0760ea39a58e0e33a187be1b7a6a25189d4a402500f3a7834fe30c517",
         "75ded9ad4a3ff43d9635487ace5c7590d0c9d88a590c8cde45d60ddc4bc5175a",
         "ed2af3491191ae88fe818d0387c5c8f8a8072b7a66d751e971e889b8c83f20f7",
         "bb6c8f0599feec8ed07f1618d723febf5de8a087a551db423f94abb37f3f10ad"},
-     "d39b8fb5091de92bc99b72bca3882c7598d372bdc7c859737a5bf50a297ee971",0x118,0x51c, false,240,112,28,26, 50,27,28},
+     "d39b8fb5091de92bc99b72bca3882c7598d372bdc7c859737a5bf50a297ee971",0x118,0x51c, false,240,112,28,26, 192,0x80,28, 280,0x9d, 216, 320,248, 93,29, 112,26,0,0, 448,53, 288,236,44, 296,248,280,272,236, 368, 360,176,240, 50,27,28},
     /* NLS_eReader 3.1.0_build4432. libBaseApp.so is the first fingerprint file,
      * so two entries: stock, and the bread-menuext-patched copy that the menuext
      * boot hook bind-mounts over /usr/lib/libBaseApp.so (sha 2bf9889b). The other
@@ -64,12 +123,12 @@ inline constexpr Profile profiles[] = {
         "e2d9e62c3291287fde1560806297fce6415d62dbaedcf2365ad2702478ba5408",
         "367863df1b7c3a241006cbca92e0c2748d766a701891d1d7eb9c23ff2d176efb",
         "bb6c8f0599feec8ed07f1618d723febf5de8a087a551db423f94abb37f3f10ad"},
-     "a03cfea68969b2db1b1dfb8ffc5abc7652cf6bf759fc903aa912719d591a22b3",0x118,0x538, true,248,120,29,27, 51,29,30},
+     "a03cfea68969b2db1b1dfb8ffc5abc7652cf6bf759fc903aa912719d591a22b3",0x118,0x538, true,248,120,29,27, 208,0x94,29, 288,0xa5, 224, 328,256, 96,30, 120,27,240,27, 456,53, 296,244,44, 304,256,288,272,244, 376, 376,184,248, 51,29,30},
     {"nls-3.1-menuext", 0x588, {
         "2bf9889b13c798bdab92a2107a6789d7383eb990a83580820e8d8e7c93b14b2e",
         "e2d9e62c3291287fde1560806297fce6415d62dbaedcf2365ad2702478ba5408",
         "367863df1b7c3a241006cbca92e0c2748d766a701891d1d7eb9c23ff2d176efb",
         "bb6c8f0599feec8ed07f1618d723febf5de8a087a551db423f94abb37f3f10ad"},
-     "a03cfea68969b2db1b1dfb8ffc5abc7652cf6bf759fc903aa912719d591a22b3",0x118,0x538, true,248,120,29,27, 51,29,30}
+     "a03cfea68969b2db1b1dfb8ffc5abc7652cf6bf759fc903aa912719d591a22b3",0x118,0x538, true,248,120,29,27, 208,0x94,29, 288,0xa5, 224, 328,256, 96,30, 120,27,240,27, 456,53, 296,244,44, 304,256,288,272,244, 376, 376,184,248, 51,29,30}
 };
 }

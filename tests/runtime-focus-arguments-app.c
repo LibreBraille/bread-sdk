@@ -2,10 +2,9 @@
 #include "app.c"
 BreadView *bread_view_new(const BreadViewBackend *backend,size_t width){(void)backend;(void)width;return NULL;}
 int bread_view_present(BreadView *view,const char *text,const char *speech_text,int computer,size_t pan,
- unsigned long context,unsigned long generation,int busy,int percent,uint8_t *frame,size_t *extent,size_t *occupied){
- (void)view;(void)text;(void)speech_text;(void)computer;(void)pan;(void)context;(void)generation;(void)busy;
- (void)percent;(void)frame;(void)extent;(void)occupied;return 0;}
-size_t bread_view_content_width(const BreadView *view,int busy,int percent){(void)view;(void)busy;(void)percent;return 0;}
+ unsigned long context,unsigned long generation,uint8_t *frame,size_t *extent,size_t *occupied){
+ (void)view;(void)text;(void)speech_text;(void)computer;(void)pan;(void)context;(void)generation;
+ (void)frame;(void)extent;(void)occupied;return 0;}
 size_t bread_view_occupied(const BreadView *view){(void)view;return 0;}
 void bread_view_invalidate(BreadView *view){(void)view;}
 void bread_view_free(BreadView *view){(void)view;}

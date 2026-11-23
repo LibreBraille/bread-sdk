@@ -172,19 +172,19 @@ class SharedConsumer(unittest.TestCase):
         self.assertIn('Permission is hereby granted', license_text)
         self.assertIn('libvterm 0.3.3', license_text)
         self.run_fixture('shell', '--shell-self-test')
-        self.assertEqual(self.run_fixture('shell', '--sdk-abi').strip(), '1')
+        self.assertEqual(self.run_fixture('shell', '--sdk-abi').strip(), '2')
 
     def test_braille_shell_application_focus_back_and_exit(self):
         self.assertIn('tests passed', self.run_fixture('shell-semantics'))
 
     def test_loaded_sdk_abi_check_needs_no_firmware_framework(self):
-        self.assertEqual(self.run_fixture('consumer', '--sdk-abi').strip(), '1')
+        self.assertEqual(self.run_fixture('consumer', '--sdk-abi').strip(), '2')
 
     def test_sdk_abi_query_remains_available_with_installed_denied_selector(self):
         self.gate_hook.write_text('installed selector\n')
         try:
             self.assertFalse(self.gate_coordinator.exists())
-            self.assertEqual(self.run_fixture('consumer', '--sdk-abi').strip(), '1')
+            self.assertEqual(self.run_fixture('consumer', '--sdk-abi').strip(), '2')
         finally:
             self.gate_hook.unlink()
 
@@ -214,14 +214,14 @@ class SharedConsumer(unittest.TestCase):
                       'ssh-control|/run/development-tools.log|/run/development-tools.pid|/etc/ssh-unlock-activity', output)
 
     def test_sdk_abi_mismatch_reports_loaded_abi_and_refuses_start(self):
-        stub = self.output / 'abi2.so'
+        stub = self.output / 'abi3.so'
         subprocess.run(['gcc', '-shared', '-fPIC', '-x', 'c', '-', '-o', str(stub)],
-                       input='unsigned bread_app_abi_version(void) { return 2; }', text=True, check=True)
+                       input='unsigned bread_app_abi_version(void) { return 3; }', text=True, check=True)
         result = subprocess.run([str(self.binaries['consumer']), '--sdk-abi'],
                                 env=dict(self.environment, LD_PRELOAD=str(stub)),
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertEqual(result.stdout.strip(), '2')
+        self.assertEqual(result.stdout.strip(), '3')
 
     def test_terminal_pty_batch_cursor_review_and_back_at_20_and_40_cells(self):
         for width in ('20', '40'):

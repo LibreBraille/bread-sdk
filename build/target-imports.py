@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 
 EXPORTS = {
-    'libdl.so.2': 'dlopen dlclose dlsym dlerror dladdr',
+    'libdl.so.2': 'dlopen dlclose dlsym dlerror dladdr dladdr1',
     'libpthread.so.0': ('pthread_create pthread_attr_setstacksize pthread_attr_setdetachstate '
                         'pthread_attr_destroy pthread_attr_init pthread_mutex_lock '
                         'pthread_mutex_unlock pthread_self'),

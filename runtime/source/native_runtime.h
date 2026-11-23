@@ -7,8 +7,11 @@ extern "C" {
 #endif
 typedef struct BrtRuntime BrtRuntime;
 typedef struct { uint32_t id; const char *label; } BrtRow;
+/* surface_current: the current container is a surface (the root in surface mode, or one made by
+ * brt_create_surface); current: its id, or BRT_NO_PARENT when it is not one of the app's. */
 typedef struct { uint64_t generation; int focused; int root_current;
-    unsigned native_depth, focus_transition; uint64_t focus_epoch; } BrtState;
+    unsigned native_depth, focus_transition; uint64_t focus_epoch;
+    int surface_current; uint32_t current; } BrtState;
 enum BrtSurfaceFlags { BRT_CAN_BACK=1, BRT_DISMISS_ANY=2, BRT_RAW_TERMINAL=4, BRT_EDITING=8 };
 typedef struct { unsigned flags; } BrtSurfaceOptions;
 enum BrtInputKind { BRT_INPUT_COMMAND=1, BRT_INPUT_TEXT=2, BRT_INPUT_RAW=3, BRT_INPUT_STATE=4,
@@ -29,10 +32,300 @@ BrtRuntime *brt_open(const char *library_directory, const char *name, int activi
 int brt_claim_name(BrtRuntime *, const char *service_name);
 /* Call public methods on the opening thread. Native keys run on a vendor worker;
  * focus callbacks run on the bus dispatcher. Snapshot locks never cover vendor
- * calls. Live widget updates are disabled after start (return 1) until a safe
- * native worker mutation boundary is established; 0 means applied before start. */
-int brt_set_rows(BrtRuntime *, const BrtRow *, size_t);
-int brt_set_label(BrtRuntime *, size_t, const char *);
+ * calls.
+ * Updates (container creation, showing and destruction, rows and widgets) work before and
+ * after start, including on what is showing. Each is validated when called, then applied in
+ * call order on this thread whenever no native callback is in flight: 0 = applied now,
+ * 1 = queued (brt_poll / brt_poll_event / brt_poll_input apply it), -1 = invalid or failed
+ * (brt_error; a failure of a queued update is reported by the poll that applied it). A visible
+ * change redraws the focused row; rows and containers removed are freed after a grace period,
+ * since a vendor thread may still be finishing work on one. */
+/* CONTAINERS, as the firmware has them. Container 0 is the root, created with the app; it is
+ * current from brt_start unless another was shown first, and is never destroyed. The app
+ * creates more with ids of its choosing, each optionally with a PARENT (another container, or
+ * BRT_NO_PARENT), makes one current with brt_show_container, and destroys them when done.
+ *   brt_create_container     a list of rows and widgets
+ *   brt_create_message       showMessage's message dialog: one row of text that any key but
+ *                            panning dismisses, or an optional timeout
+ *   brt_create_question      the firmware's QuestionDialog: the question, a confirm row and a
+ *                            cancel row
+ *   brt_create_ask_choice    askChoice's dialog: rows that each answer and close it
+ *   brt_create_document      DocumentReaderContainer: long read-only text to read through
+ *   brt_create_wait          PleaseWaitContainer: a message, and progress, while the app works
+ *   brt_create_value         EnterValueContainer: one text field to fill in, confirmed or cancelled
+ *   brt_create_form          FormDialog: the app's widgets, then confirm and cancel rows
+ *   brt_create_editor        MultilineEditPrompt full-screen: free multi-line text editing
+ * The firmware's showMessage / ask / askChoice block until answered; these are the same dialogs
+ * without blocking: the answer arrives as an event. Dialogs and documents need a parent.
+ *
+ * Closing a container makes its parent current, as Container::close() does. The firmware itself
+ * closes a container with a parent on Exit (Space+E), on its key thread, unless a text field in
+ * it is being edited (Exit then cancels the edit). Answering or dismissing a dialog closes it the
+ * same way, and the firmware puts the cursor back on the first row. Closing does not destroy: the
+ * app may show the container again, or destroy it. In a
+ * container without a parent, the firmware leaves Exit to the app (BRT_EVENT_EXIT).
+ *
+ * A shown container becomes current at the next brt_poll / brt_poll_event / brt_poll_input, so
+ * the rows and widgets added in the same turn are in place when it is first drawn and spoken. A
+ * message's timeout starts, and a dialog's sound plays, when it is shown. Container ids, and row
+ * and widget ids within a container, are the app's; destroying a container frees its id. */
+/* TEXT AND TRANSLATION. The firmware looks up every label, message and question it shows or
+ * speaks in its message catalog (gettext domain "br", in the device's language), as it does for
+ * its own apps: text that is one of its message ids comes out translated ("Mess_Confirm" is "ok"
+ * in English, "Mess_Cancel" "cancel"), and anything else as is. Its ids all look like
+ * "Mess_EndOfFile", so ordinary text is not affected. Which ids exist depends on the firmware
+ * version (the Bread SDK's app.h names general-purpose ones found on both as BREAD_TEXT_*);
+ * brt_translate looks one up. */
+#define BRT_NO_PARENT UINT32_MAX
+/* NAME is the firmware's internal name for the container, seen only in its logs: the firmware
+ * shows and speaks rows, never a container title. */
+int brt_create_container(BrtRuntime *, uint32_t container, uint32_t parent, const char *name);
+/* TIMEOUT_MS 0 = until a key. FEEDBACK is a firmware FeedbackType sound played when it is shown,
+ * as the firmware's own messages do: 0 none, 6 error beep, 8 invalid key, 21 boundary, 22 default,
+ * 23 chapter. The NLS eReader's firmware plays none. */
+int brt_create_message(BrtRuntime *, uint32_t container, uint32_t parent, const char *text,
+                       unsigned timeout_ms, int feedback);
+/* Enter on the confirm row answers 1; Enter on the cancel row or Exit answers 0. The firmware's
+ * own apps label the rows "Mess_Confirm" and "Mess_Cancel" (see TEXT AND TRANSLATION). */
+int brt_create_question(BrtRuntime *, uint32_t container, uint32_t parent, const char *question,
+                        const char *confirm, const char *cancel, int feedback);
+/* ROWS are the choices (row id, label); the cursor starts on INITIAL < COUNT. */
+int brt_create_ask_choice(BrtRuntime *, uint32_t container, uint32_t parent, const char *name,
+                          const BrtRow *rows, size_t count, size_t initial);
+/* The firmware's DocumentReaderContainer: TEXT to read through, read-only. Its lines are the
+ * paragraphs (blank lines only separate them). The firmware's reading cursor moves through the
+ * whole text with the device keymap's keys: by paragraph (also the Next / Previous thumb keys),
+ * to the top or bottom, and by word or character where the keymap binds those (the NLS eReader's
+ * does not). The paragraph at the cursor is spoken when it shows and after each paragraph move.
+ * Exit closes it to its PARENT (required), reported as CLOSED. NAME is only a silent label. */
+int brt_create_document(BrtRuntime *, uint32_t container, uint32_t parent, const char *name, const char *text);
+/* Replace a document's text. Its setters take no lock, so this fails (when applied) while it is
+ * showing: set the text before showing it. */
+int brt_set_document(BrtRuntime *, uint32_t container, const char *text);
+/* The firmware's PleaseWaitContainer: MESSAGE in one row (a LoadingPrompt) with the firmware's
+ * waiting animation (dots), spoken when shown and again from time to time and on Enter, while
+ * the app works; the app closes it (brt_close_container) when done. Exit closes it to its PARENT
+ * (required) too, reported as CLOSED: the app may treat that as cancelling the work. FLAGS:
+ *   BRT_WAIT_PERCENT  the row starts with the percentage done ("30% Copying"), from
+ *                     brt_set_progress (none done until then, which the firmware shows as 1%)
+ *   BRT_WAIT_STEP     the row starts with the current step, from brt_set_step ("Book 2 Copying")
+ * With both, the step comes first. */
+enum BrtWaitFlags { BRT_WAIT_PERCENT = 1, BRT_WAIT_STEP = 2 };
+int brt_create_wait(BrtRuntime *, uint32_t container, uint32_t parent, const char *message, unsigned flags);
+/* Replace a wait screen's message (PleaseWaitContainer::setMessage); it is spoken. */
+int brt_set_wait(BrtRuntime *, uint32_t container, const char *message);
+/* DONE of TOTAL units of work (0 < TOTAL, DONE <= TOTAL), shown as a percentage with
+ * BRT_WAIT_PERCENT (LoadingPrompt::setTotalWorkToDo / setTotalWorkDone). */
+int brt_set_progress(BrtRuntime *, uint32_t container, unsigned done, unsigned total);
+/* The current step, shown with BRT_WAIT_STEP (LoadingPrompt::setCurrentStepLabel). */
+int brt_set_step(BrtRuntime *, uint32_t container, const char *text);
+/* The firmware's EnterValueContainer: a text field labelled LABEL holding INITIAL, then a CONFIRM
+ * row and a CANCEL row. It opens editing the field, with INITIAL selected (typing replaces it).
+ * Confirming (Enter in the field, or the confirm row) answers 1; the cancel row or Exit (also
+ * while editing) answers 0; either returns to its PARENT (required). FLAGS as for brt_add_text. Its field is the device's own text input
+ * (EditPromptBuilder), so it is also typed with arrow keys or multitap where the device has no
+ * braille keyboard. */
+int brt_create_value(BrtRuntime *, uint32_t container, uint32_t parent, const char *label, const char *initial,
+                     const char *confirm, const char *cancel, unsigned flags);
+/* The text a value dialog was last confirmed with (INITIAL until then), into BUFFER (SIZE bytes,
+ * NUL-terminated, truncated to fit); returns its full length, like snprintf. Cancelling puts the
+ * field back to it. */
+int brt_value_text(BrtRuntime *, uint32_t container, char *buffer, size_t size);
+/* The firmware's full-screen text editor (MultilineEditPrompt): it opens editing INITIAL, with
+ * LABEL as its heading, and the user types freely over several lines (Enter inserts a line break;
+ * the editing keys move, select, find and replace within the text). It needs a PARENT: Exit
+ * (Space+E) finishes, reading the text and closing to the parent, reported as CLOSED. The text is
+ * the device's own input (braille, arrow keys or multitap), as for a text field. */
+int brt_create_editor(BrtRuntime *, uint32_t container, uint32_t parent, const char *label, const char *initial);
+/* The editor's text as of when it was last left (INITIAL before that), into BUFFER (SIZE bytes,
+ * NUL-terminated, truncated to fit); returns its full length, like snprintf. */
+int brt_editor_text(BrtRuntime *, uint32_t container, char *buffer, size_t size);
+/* The firmware's FormDialog: the widgets the app adds to it (brt_add_text, brt_add_toggle,
+ * brt_add_choice, brt_add_status with its id, in order; not action rows), then a CONFIRM row and a
+ * CANCEL row. Shown with a text field first, it opens editing it. Committing a field reports it and moves to
+ * the next, as in any list. The confirm row answers 1; the cancel row or Exit answers 0; either
+ * returns to its PARENT (required). Cancelling does not undo values already committed (each was
+ * reported as it was): the app keeps what it needs to restore. TITLE is only a silent name. */
+int brt_create_form(BrtRuntime *, uint32_t container, uint32_t parent, const char *title, const char *confirm, const char *cancel);
+int brt_show_container(BrtRuntime *, uint32_t container);
+/* Close a container with a parent, as Container::close() does: if it is showing, its parent
+ * becomes current. Nothing is reported (the app closed it); it can be shown again or destroyed. */
+int brt_close_container(BrtRuntime *, uint32_t container);
+/* Fails for the root and for a container with children (destroy those first). The container
+ * that is showing can be destroyed once another has been shown (brt_show_container before it):
+ * that one becomes current at once. Otherwise, applying it fails. */
+int brt_destroy_container(BrtRuntime *, uint32_t container);
+/* EVENTS (brt_poll_event):
+ *   ACTIVATED  container, row: an action row, a toggle flip, a text-field commit, a choice change
+ *   CLOSED     container, value BRT_CLOSED_BY_USER / BRT_CLOSED_BY_TIMEOUT: it closed to its parent
+ *              by Exit, a dismissed message, or a message's timeout
+ *   EXIT       container: Exit in a container without a parent (the firmware leaves it unhandled)
+ *   ANSWERED   container, row, value: an askChoice dialog's chosen row id and its index, or a
+ *              question's, value dialog's or form's answer (1 confirm, 0 cancel or Exit; row 0);
+ *              it has closed to its parent
+ *   FOCUSED    container, row, value: the row (an action row's or widget's id) now focused on the
+ *              display, and its display index; reported when the focused row changes, whether by
+ *              the user (moving, first-letter navigation) or a container becoming current
+ *              (Prompt::onFocus). Rows the firmware makes itself (a choice row's list, a
+ *              question's rows) are not reported.
+ *   MENU       container, row, value: the device's context-menu key in a list container (Space+M;
+ *              Space+H on the NLS eReader, where Space+M is the main menu; Ctrl+M on a QWERTY
+ *              keyboard), with the focused row's id and display index (row 0 and -1 when it has
+ *              no rows); not while a text field is being edited. The firmware has no general
+ *              context menu of its own (its apps each build theirs): answer it with a menu, such
+ *              as brt_create_ask_choice
+ *   KEY        container, row, value: a key the container takes (brt_set_keys), with the focused
+ *              row's id (0 when none, or not a list), and the key's code as value
+ *   SYSTEM     BRT_NO_PARENT, row, value: a system question's answer (brt_system_dialog), its id
+ *              as row, value 1, 0 or -1 (refused)
+ * brt_poll returns only ACTIVATED rows and discards the other kinds; use one or the other. */
+enum BrtEventKind { BRT_EVENT_ACTIVATED = 1, BRT_EVENT_CLOSED, BRT_EVENT_EXIT, BRT_EVENT_ANSWERED,
+    BRT_EVENT_FOCUSED, BRT_EVENT_MENU, BRT_EVENT_KEY, BRT_EVENT_SYSTEM };
+enum BrtCloseReason { BRT_CLOSED_BY_USER = 0, BRT_CLOSED_BY_TIMEOUT = 1 };
+typedef struct { enum BrtEventKind kind; uint32_t container; uint32_t row; int32_t value; } BrtEvent;
+int brt_poll_event(BrtRuntime *, int milliseconds, BrtEvent *);
+/* A TOAST: the firmware's notification centre (com.humanware.app.notification, the service that
+ * BaseApp::displayToast calls over D-Bus) shows TEXT over whatever is current, this app's
+ * screens or another app's, so it works while the app is in the background too. It shows for
+ * the user's toast display time (a System Settings setting; the centre takes no time from the
+ * app), or until the user dismisses it. FEEDBACK is a FeedbackType sound (see brt_create_message).
+ * The flags are the service's own: BRT_TOAST_FLUSH sets flushAppQueue (this app's notifications
+ * still queued there are dropped), BRT_TOAST_LOG sets logged. Applied at once (not queued). */
+enum BrtToastFlags { BRT_TOAST_FLUSH = 1, BRT_TOAST_LOG = 2 };
+int brt_toast(BrtRuntime *, const char *text, int feedback, unsigned flags);
+/* ID (a firmware message id, see TEXT AND TRANSLATION) as the firmware shows it in braille
+ * (SPEECH 0) or speaks it (SPEECH 1: a few ids have spoken wording, "U S B" for "usb"), in the
+ * device's language, into BUFFER (SIZE bytes, NUL-terminated, truncated to fit). Returns the
+ * text's full length in bytes, like snprintf. Text that is not a message id on this firmware
+ * comes back unchanged, so an unchanged result means the id is not available. */
+int brt_translate(BrtRuntime *, const char *id, int speech, char *buffer, size_t size);
+/* ROWS AND WIDGETS of a list container (the root, or one from brt_create_container) or, widgets
+ * only, appended, of a form (brt_create_form). Rows are
+ * addressed by display index: action rows and widgets together, in the order shown. */
+/* Replace every row; toggles, text fields and choices are removed too. The cursor keeps its
+ * position, clamped. */
+int brt_set_rows(BrtRuntime *, uint32_t container, const BrtRow *, size_t);
+/* Relabel the action row at display index ROW. */
+int brt_set_label(BrtRuntime *, uint32_t container, size_t row, const char *);
+/* Insert an action row at display INDEX (0 to the number of rows) or remove the row (an action
+ * row or a widget) at INDEX: Container::addPrompt(prompt, index) / removePrompt. The cursor stays
+ * on the row it was on (the firmware would leave its index unchanged, silently moving it to
+ * another row); removing the focused row shows the row the cursor lands on. */
+int brt_insert_row(BrtRuntime *, uint32_t container, size_t index, uint32_t id, const char *label);
+int brt_remove_row(BrtRuntime *, uint32_t container, size_t index);
+/* Append a native ToggleValuePrompt row after the existing rows (a fresh brt_set_rows clears it
+ * too); widget ids must be unique within the container. on_label/off_label are the
+ * value text for the two states; initial != 0 starts in the first (on) state. Activating the
+ * row (Enter) flips the state, refreshes the native display, and reports the row id like an
+ * action row; read the new state with brt_toggle_state. Returns -1 and sets brt_error on a
+ * firmware profile whose ToggleValuePrompt ABI is not yet characterized. */
+int brt_add_toggle(BrtRuntime *, uint32_t container, uint32_t id, const char *label,
+                   const char *on_label, const char *off_label, int initial);
+/* Set a toggle row's state from the application (1 = first/on). Not reported. */
+int brt_set_toggle(BrtRuntime *, uint32_t container, uint32_t id, int state);
+/* Text field: a native EditPrompt row, "label: value", appended like a toggle. Enter starts
+ * editing (typing goes straight to the firmware's editor); Enter again commits, leaves edit
+ * mode, reports the row id and moves to the next row (the firmware's form behavior); Exit while
+ * editing cancels and restores the last committed value. It is built by the firmware's
+ * EditPromptBuilder, so it is the device's own text input: typed on a braille or QWERTY
+ * keyboard, or entered with arrow-key character wheels or multitap on a device without one. */
+enum BrtTextFlags {
+    BRT_TEXT_SILENT = 1,  /* no speech echo of typing or the value (braille still shows it) */
+    BRT_TEXT_NUMERIC = 2, /* the firmware refuses to commit anything but digits 0-9 */
+    /* At most one: while the field is edited the firmware forces this braille grade, and says so
+     * (ForcedBrailleEditPrompt), e.g. computer braille for a password or an address. */
+    BRT_TEXT_COMPUTER_BRAILLE = 4, BRT_TEXT_UNCONTRACTED = 8, BRT_TEXT_CONTRACTED = 16
+};
+int brt_add_text(BrtRuntime *, uint32_t container, uint32_t id, const char *label, const char *initial,
+                 unsigned flags);
+/* A multi-line text field (the firmware's MultilineEditPrompt), for notes and longer text: like
+ * brt_add_text, but while editing Enter inserts a line break, so the value may span lines. */
+int brt_add_multiline(BrtRuntime *, uint32_t container, uint32_t id, const char *label, const char *initial);
+/* Replace the value. Fails (through the poll if queued) while the user is editing the field. */
+int brt_set_text(BrtRuntime *, uint32_t container, uint32_t id, const char *value);
+/* The last committed value (UTF-8): copies up to SIZE-1 bytes and a NUL into BUFFER (which may
+ * be NULL when SIZE is 0) and returns the full length, or -1. Uncommitted typing is not seen. */
+int brt_text_value(BrtRuntime *, uint32_t container, uint32_t id, char *buffer, size_t size);
+/* Choice row: a native MultipleValuePrompt, "label: option". Enter opens the firmware's list
+ * of the COUNT options with the current one focused; choosing one closes it and reports the
+ * row id (Exit closes it unchanged). INITIAL < COUNT. */
+int brt_add_choice(BrtRuntime *, uint32_t container, uint32_t id, const char *label,
+                   const char *const *options, size_t count, size_t initial);
+/* Select option INDEX from the application. Not reported. */
+int brt_set_choice(BrtRuntime *, uint32_t container, uint32_t id, size_t index);
+/* The selected option index, or -1. Reflects applied updates only. */
+int brt_choice_value(BrtRuntime *, uint32_t container, uint32_t id);
+/* Status row: a native Prompt that shows and speaks TEXT and does nothing on Enter, for live
+ * status (progress, counts, state). Ids share the widget id space. BRT_STATUS_DIFF uses the
+ * firmware's DiffPrompt (3.1 only; refused elsewhere): an update speaks and shows only the part
+ * from the first changed word on ("46%" after "Downloading 45%"); focusing the row again speaks
+ * it whole. It starts doing so once the row's speech has finished playing after it was shown. */
+enum BrtStatusFlags { BRT_STATUS_DIFF = 1 };
+/* A progress row (the firmware's LoadingPrompt) in a list, for a background task: LABEL with, by
+ * FLAGS (BRT_WAIT_PERCENT, BRT_WAIT_STEP as for brt_create_wait), a percentage and current step.
+ * Update it with brt_update_progress; it does not take Enter. */
+int brt_add_progress(BrtRuntime *, uint32_t container, uint32_t id, const char *label, unsigned flags);
+int brt_update_progress(BrtRuntime *, uint32_t container, uint32_t id, unsigned done, unsigned total, const char *step);
+int brt_add_status(BrtRuntime *, uint32_t container, uint32_t id, const char *text, unsigned flags);
+/* ANNOUNCE != 0: if the row is focused it redraws and speaks the new text now (every time: the
+ * firmware's 5 s limit on re-speaking a row is reset first). 0: a focused row redraws silently. */
+int brt_set_status(BrtRuntime *, uint32_t container, uint32_t id, const char *text, int announce);
+/* Put the cursor on row INDEX (0-based in display order: the action rows, then appended
+ * widgets in the order added). When the container is showing, the row is shown and announced. */
+int brt_set_cursor(BrtRuntime *, uint32_t container, size_t index);
+/* SYSTEM DIALOGS, from the firmware's notification centre (com.humanware.app.notification), as
+ * the firmware's own services show them: over whatever is current, this app's screens or another
+ * app's, so they work while the app is in the background too. KIND:
+ *   BRT_SYSTEM_MESSAGE    TEXT, which takes the user's keys until dismissed (a routing key),
+ *                         unlike a toast; no answer
+ *   BRT_SYSTEM_QUESTION   TEXT with two answers: the firmware's own, or OPTION1 (answers 1) and
+ *                         OPTION2 (answers 0); with TITLE and EXTRA, a row named TITLE that
+ *                         opens EXTRA, to read and close, comes before them
+ * (The centre's confirmation dialog, confirmed by a pound or Play key it names only in speech,
+ * and its text input, which braille typing does not reach, are for other HumanWare devices.)
+ * FEEDBACK is a sound (see brt_create_message). PRIORITY is the centre's: 1, as the firmware's
+ * apps pass, goes ahead of the notifications waiting there at 0 (toasts are 0), behind those
+ * already at 1; 0 waits in turn. Its 2 is refused: the power manager's fatal level, whose
+ * question, answered with its first option, keeps the centre in focus for good. FLAGS: BRT_SYSTEM_FLUSH drops this app's dialogs
+ * and toasts still queued there; BRT_SYSTEM_LOG keeps it in the centre's log; BRT_SYSTEM_FORCED
+ * is a question's "forced". Texts may be firmware message ids, shown in the device's language.
+ * 1 with the dialog's id (the runtime's) in UID, or -1. Sent at once; nothing waits on the centre.
+ * A question's answer arrives as BRT_EVENT_SYSTEM (container BRT_NO_PARENT, row the id, value 1
+ * the first answer, 0 the second, -1 the centre refused it). The centre names the app, not the
+ * dialog, in its answers: they are matched to questions in the order asked, as the centre shows
+ * them in turn. brt_system_close closes the one showing, which answers
+ * it 0; on 3.1 one still waiting behind another dialog is not taken away, and shows in its turn. */
+enum BrtSystemKind { BRT_SYSTEM_MESSAGE = 1, BRT_SYSTEM_QUESTION };
+enum BrtSystemFlags { BRT_SYSTEM_FLUSH = 1, BRT_SYSTEM_LOG = 2, BRT_SYSTEM_FORCED = 4 };
+typedef struct { const char *text, *option1, *option2, *title, *extra; int feedback, priority; unsigned flags; } BrtSystemDialog;
+int brt_system_dialog(BrtRuntime *, int kind, const BrtSystemDialog *, uint32_t *uid);
+int brt_system_close(BrtRuntime *, uint32_t uid);
+/* KEYS, as the firmware gives them: the code of a KeyCombinationEvent. A typed braille character is
+ * U+2800 plus its dots (bit n-1 for dot n; 0x10000 may be set as well). A combination with Space is
+ * 0xF800 plus its dots: Backspace is dot 7 (0x40) and Enter dot 8 (0x80), together or alone, so
+ * Space+Enter+T is 0xF89E. Without Space, in computer braille, Backspace or Enter with dots is a
+ * typed character; in contracted braille it is the same combination, and on the NLS eReader it
+ * also has bit 25 (0x2000000, the firmware's "fake space"). Thumb keys are bits 20 to 23
+ * (Previous 0x100000, Back 0x200000, Advance 0x400000, Next 0x800000).
+ *
+ * brt_set_keys: the keys CONTAINER takes from the firmware, replacing what it took before. A key
+ * press whose code is in CODES goes to the app before the firmware sees it, even one the firmware
+ * binds (the app chooses); with BRT_KEYS_UNHANDLED, every other key press that nothing in the
+ * firmware handles (no command of the container's, not Exit, none of the firmware's global
+ * commands) goes to the app too, instead of the firmware's invalid-key sound. Each arrives as
+ * BRT_EVENT_KEY. Not while a text field is being edited (its keys are typing). Lists, forms,
+ * dialogs, documents and wait screens; not surfaces (brt_poll_input), editors or value dialogs.
+ * brt_key_command: what CODE means in the firmware's keymap CONTEXT ("Container", "BasicAction",
+ * "EditPrompt", "BaseBookshelf", "PlatformBaseApp", "BaseApp", "baker"...): 1 with the command's
+ * name in OUT, 0 none, -1 error. */
+enum BrtKeyFlags { BRT_KEYS_UNHANDLED = 1 };
+int brt_set_keys(BrtRuntime *, uint32_t container, const uint32_t *codes, size_t count, unsigned flags);
+int brt_key_command(BrtRuntime *, uint32_t code, const char *context, char *out, size_t size);
+/* A root (parentless) list that handles Exit itself (BRT_EVENT_EXIT, app stays) vs lets the app close. */
+int brt_set_can_back(BrtRuntime *, uint32_t container, int can_back);
+/* Current state of a toggle row by id: 1 = first/on, 0 = second/off, -1 unknown/error.
+ * Reflects applied updates only. */
+int brt_toggle_state(BrtRuntime *, uint32_t container, uint32_t id);
 int brt_state(BrtRuntime *, BrtState *);
 /* Baker's launch argument, as the firmware's own ArgumentParser split it
  * (key=value items, quotes stripped). It belongs to the focus_epoch at the end
@@ -53,6 +346,23 @@ int brt_poll_input(BrtRuntime *, int milliseconds, BrtInput *);
 /* 1 applied, 0 deferred/stale, -1 invalid/error. No native RPC holds a state lock. */
 int brt_surface_write(BrtRuntime *, uint64_t lease, const uint8_t *cells, size_t width);
 int brt_speak(BrtRuntime *, uint64_t lease, const char *text);
+/* Speak TEXT now, interrupting the firmware's speech, while any of the app's containers is current
+ * in the foreground (not only a surface): 1 spoken, 0 not now (in the background, during a
+ * transition or a native callback), -1 error. Silent on a model without text-to-speech. */
+int brt_say(BrtRuntime *, const char *text);
+/* As brt_say, but after what the firmware is saying rather than interrupting it (the audio
+ * server's queue), as the firmware speaks a row's hint after its label. Speech that interrupts
+ * (a row the user moves to, brt_say) still cuts it off. */
+int brt_say_after(BrtRuntime *, const char *text);
+/* A firmware FeedbackType sound now (6 error, 8 invalid key, 21 boundary; see brt_create_message),
+ * as dialogs play them, while any of the app's containers is current in the foreground: 1 played,
+ * 0 not now, -1 error. 0 plays nothing. */
+int brt_feedback(BrtRuntime *, int feedback);
+/* A surface pushed over PARENT (see brt_set_surface): an empty Container whose keys arrive from
+ * brt_poll_input and whose display brt_surface_write draws while it is current, as for the root in
+ * surface mode. FLAGS are BrtSurfaceFlags. Exit closes it to PARENT (reported CLOSED) unless
+ * BRT_CAN_BACK makes Exit a BRT_COMMAND_BACK input; it holds no rows or widgets. */
+int brt_create_surface(BrtRuntime *, uint32_t id, uint32_t parent, unsigned flags);
 int brt_home(BrtRuntime *);
 int brt_focus(BrtRuntime *, int activity);
 int brt_poll(BrtRuntime *, int milliseconds, uint32_t *activated_row);
