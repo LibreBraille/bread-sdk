@@ -108,9 +108,11 @@ uint32_t bread_app_top(BreadApp *);
  *   MENU       screen, row, value: the context-menu key (Space+M; Space+H on the NLS eReader;
  *              Ctrl+M on a QWERTY keyboard) on a list screen, with the
  *              focused row's id and index (0 and -1 on an empty screen); answer it with a menu
- *              such as bread_app_ask_choice */
+ *              such as bread_app_ask_choice
+ *   KEY        screen, row, value: a key the screen takes (bread_app_keys), with the focused
+ *              row's id, and the key code as value */
 enum BreadEventKind{BREAD_EVENT_ACTIVATED=1,BREAD_EVENT_BACK,BREAD_EVENT_CLOSED,BREAD_EVENT_ANSWERED,BREAD_EVENT_FOCUSED,
- BREAD_EVENT_MENU};
+ BREAD_EVENT_MENU,BREAD_EVENT_KEY};
 typedef struct {enum BreadEventKind kind;uint32_t screen,row;int32_t value;} BreadEvent;
 /* 1 an event, 0 none. */
 int bread_app_event(BreadApp *,BreadEvent *);
@@ -124,6 +126,12 @@ int bread_app_cursor(BreadApp *,uint32_t screen,size_t row);
 /* Whether Exit on the ROOT list goes back (app handles it, stays open) or leaves the app (default
  * on the top page). An app rendering its own pages on the root list sets this per page. */
 int bread_app_can_back(BreadApp *,uint32_t screen,int can_back);
+/* The keys SCREEN takes from the firmware, as key codes (see KEYS in native_runtime.h), each
+ * arriving as BREAD_EVENT_KEY: listed keys before the firmware sees them; with
+ * BRT_KEYS_UNHANDLED, also every key press the firmware leaves unhandled. */
+int bread_app_keys(BreadApp *,uint32_t screen,const uint32_t *codes,size_t count,unsigned flags);
+/* What CODE means in the firmware's keymap CONTEXT: 1 with its command name, 0 none, -1 error. */
+int bread_app_key_command(BreadApp *,uint32_t code,const char *context,char *buffer,size_t size);
 int bread_app_add_toggle(BreadApp *,uint32_t screen,uint32_t id,const char *label,const char *on,const char *off,int initial);
 int bread_app_set_toggle(BreadApp *,uint32_t screen,uint32_t id,int state);
 int bread_app_toggle_state(BreadApp *,uint32_t screen,uint32_t id);

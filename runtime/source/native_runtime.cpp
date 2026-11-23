@@ -167,7 +167,10 @@ struct BrtRuntime {
         bool can_back = false;          // a parentless (root) list that handles Exit itself (reports
                                         // BACK and stays open) instead of letting the app close
         unsigned surface_flags = 0;     // a Surface: its BrtSurfaceFlags (it draws and keys like the
-    };                                  // root in surface mode while it is current)
+                                        // root in surface mode while it is current)
+        std::vector<uint32_t> keys;     // brt_set_keys: key codes taken before the firmware
+        unsigned key_flags = 0;         // brt_set_keys: BrtKeyFlags
+    };
     /* shared_ptr(new ...) not make_shared: the fused make_shared control block pulls in
      * std::_Sp_make_shared_tag::_S_eq@GLIBCXX_3.4.26, a symbol the device's libstdc++ 6.0.24 lacks
      * (check-target-abi caps GLIBCXX at 3.4.21). A separate control block keeps the ABI in range. */
@@ -420,11 +423,13 @@ struct BrtRuntime {
                     self->after_native_key(node, container, handled, event);
                 }
             } else {
-                try { handled = node && self->message_key(node, event); } catch (...) { handled = false; }
+                handled = node && self->app_key(node, event, false);
+                if (!handled) try { handled = node && self->message_key(node, event); } catch (...) { handled = false; }
                 if (!handled) {
                     handled = self->original_root_key(container, event);
                     if (node) self->after_native_key(node, container, handled, event);
                     if (!handled && node) handled = self->menu_key(node, event);
+                    if (!handled && node) handled = self->app_key(node, event, true);
                     /* A can_back root keeps its own Exit (reported as BACK by after_native_key): mark
                      * it handled so the firmware does not close the app to the device menu. */
                     if (!handled && node && !node->parent && node->can_back && self->is_exit(event))
@@ -509,10 +514,13 @@ struct BrtRuntime {
             ++native_depth; ++generation; ++key_serial;
             node = node_of_native(container);
         }
-        bool handled = false;
+        bool handled = node && app_key(node, event, false);
         try {
-            handled = original(container, event);
-            if (node) after_native_key(node, container, handled, event);
+            if (!handled) {
+                handled = original(container, event);
+                if (node) after_native_key(node, container, handled, event);
+                if (!handled && node) handled = app_key(node, event, true);
+            }
         }
         catch (...) { finish_native(); throw; }
         finish_native(); return handled;
@@ -912,6 +920,40 @@ struct BrtRuntime {
                 index = static_cast<int32_t>(at - node->order.begin());
             }
             report({BRT_EVENT_MENU, node->id, id, index});
+            return true;
+        } catch (...) { return false; }
+    }
+    /* A key the app takes (brt_set_keys), on the key thread: a key press (a typed character or a
+     * combination) whose code NODE lists, before the firmware sees it (UNHANDLED false); or, with
+     * BRT_KEYS_UNHANDLED, one that nothing in the firmware handled (UNHANDLED true): not the
+     * container's own keys, not Exit, and not bound in the firmware's global contexts, which act
+     * on keys the container leaves (Enter+T shows the time, Space+M opens the main menu). Reported
+     * as KEY with the focused row; not while a text field is being edited, whose keys are typing. */
+    bool app_key(const std::shared_ptr<Container> &node, const void *event, bool unhandled) noexcept {
+        try {
+            if (!event) return false;
+            std::array<uint32_t,5> raw{}; std::memcpy(raw.data(), event, 20);
+            if ((raw[0] != 1 && raw[0] != 2) || (raw[1] != 1 && raw[1] != 255)) return false;
+            uint32_t code = raw[3];
+            {
+                std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+                if (closing) return false;
+                if (unhandled ? !(node->key_flags & BRT_KEYS_UNHANDLED)
+                              : std::find(node->keys.begin(), node->keys.end(), code) == node->keys.end()) return false;
+            }
+            if (unhandled) {    // keymap lookups are vendor calls: outside ui_mutex
+                char name[96]{};
+                if (raw[0] == 2 && is_exit(event)) return false;
+                for (const char *context : {"PlatformBaseApp", "BaseApp", "baker"})
+                    if (resolve(event, context, name, sizeof name) != 0) return false;   // bound, or unknown: theirs
+            }
+            void *focus = node->kind == ContainerKind::List || node->kind == ContainerKind::Form ? focused_prompt(*node) : nullptr;
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            for (const auto &text : node->texts)
+                if (text.prompt == focus && static_cast<unsigned char*>(focus)[profile->edit_mode]) return false;
+            uint32_t id = 0;
+            if (focus) row_of(*node, focus, id);
+            report({BRT_EVENT_KEY, node->id, id, static_cast<int32_t>(code)});
             return true;
         } catch (...) { return false; }
     }
@@ -2284,6 +2326,40 @@ extern "C" int brt_set_can_back(BrtRuntime *self, uint32_t container, int can_ba
         return self->enqueue_on(serial, [self, on = can_back != 0](const std::shared_ptr<Container> &node) {
             node->can_back = on;
         });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_set_keys(BrtRuntime *self, uint32_t container, const uint32_t *codes, size_t count, unsigned flags) {
+    try {
+        error.clear(); if (!self || (!codes && count) || count > 1024 || (flags & ~1u)) throw std::runtime_error("invalid keys");
+        self->check();
+        std::vector<uint32_t> keys(codes, codes + count);
+        uint64_t serial;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            auto node = self->find_projected_container(container);
+            if (!node) throw std::runtime_error("unknown container id");
+            using Kind = BrtRuntime::ContainerKind;
+            if (node->kind == Kind::Surface || node->kind == Kind::Editor || node->kind == Kind::Value)
+                throw std::runtime_error("a surface, editor or value dialog takes no keys");
+            serial = node->serial;
+        }
+        return self->enqueue_on(serial, [keys = std::move(keys), flags](const std::shared_ptr<Container> &node) {
+            node->keys = keys; node->key_flags = flags;
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_key_command(BrtRuntime *self, uint32_t code, const char *context, char *out, size_t size) {
+    try {
+        error.clear(); if (!self || !context || !*context || !out || !size) throw std::runtime_error("invalid key lookup");
+        self->check();
+        *out = 0;
+        /* A Keys::Event as the input service sends it: a braille character (U+28xx, the 0x10000 bit
+         * as the firmware sets it) is a character press, anything else a combination. */
+        uint32_t type = (code & ~0x100ffu) == 0x2800 ? 1 : 2;
+        uint32_t event[5] = {type, type == 1 ? 1u : 255u, 0, code, 1};
+        int result = self->resolve(event, context, out, size);
+        if (result < 0) throw std::runtime_error("key lookup unavailable");
+        return result;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_set_cursor(BrtRuntime *self, uint32_t container, size_t index) {

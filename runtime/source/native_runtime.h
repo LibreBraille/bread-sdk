@@ -174,9 +174,11 @@ int brt_destroy_container(BrtRuntime *, uint32_t container);
  *              no rows); not while a text field is being edited. The firmware has no general
  *              context menu of its own (its apps each build theirs): answer it with a menu, such
  *              as brt_create_ask_choice
+ *   KEY        container, row, value: a key the container takes (brt_set_keys), with the focused
+ *              row's id (0 when none, or not a list), and the key's code as value
  * brt_poll returns only ACTIVATED rows and discards the other kinds; use one or the other. */
 enum BrtEventKind { BRT_EVENT_ACTIVATED = 1, BRT_EVENT_CLOSED, BRT_EVENT_EXIT, BRT_EVENT_ANSWERED,
-    BRT_EVENT_FOCUSED, BRT_EVENT_MENU };
+    BRT_EVENT_FOCUSED, BRT_EVENT_MENU, BRT_EVENT_KEY };
 enum BrtCloseReason { BRT_CLOSED_BY_USER = 0, BRT_CLOSED_BY_TIMEOUT = 1 };
 typedef struct { enum BrtEventKind kind; uint32_t container; uint32_t row; int32_t value; } BrtEvent;
 int brt_poll_event(BrtRuntime *, int milliseconds, BrtEvent *);
@@ -268,6 +270,27 @@ int brt_set_status(BrtRuntime *, uint32_t container, uint32_t id, const char *te
 /* Put the cursor on row INDEX (0-based in display order: the action rows, then appended
  * widgets in the order added). When the container is showing, the row is shown and announced. */
 int brt_set_cursor(BrtRuntime *, uint32_t container, size_t index);
+/* KEYS, as the firmware gives them: the code of a KeyCombinationEvent. A typed braille character is
+ * U+2800 plus its dots (bit n-1 for dot n; 0x10000 may be set as well). A combination with Space is
+ * 0xF800 plus its dots: Backspace is dot 7 (0x40) and Enter dot 8 (0x80), together or alone, so
+ * Space+Enter+T is 0xF89E. Without Space, in computer braille, Backspace or Enter with dots is a
+ * typed character; in contracted braille it is the same combination, and on the NLS eReader it
+ * also has bit 25 (0x2000000, the firmware's "fake space"). Thumb keys are bits 20 to 23
+ * (Previous 0x100000, Back 0x200000, Advance 0x400000, Next 0x800000).
+ *
+ * brt_set_keys: the keys CONTAINER takes from the firmware, replacing what it took before. A key
+ * press whose code is in CODES goes to the app before the firmware sees it, even one the firmware
+ * binds (the app chooses); with BRT_KEYS_UNHANDLED, every other key press that nothing in the
+ * firmware handles (no command of the container's, not Exit, none of the firmware's global
+ * commands) goes to the app too, instead of the firmware's invalid-key sound. Each arrives as
+ * BRT_EVENT_KEY. Not while a text field is being edited (its keys are typing). Lists, forms,
+ * dialogs, documents and wait screens; not surfaces (brt_poll_input), editors or value dialogs.
+ * brt_key_command: what CODE means in the firmware's keymap CONTEXT ("Container", "BasicAction",
+ * "EditPrompt", "BaseBookshelf", "PlatformBaseApp", "BaseApp", "baker"...): 1 with the command's
+ * name in OUT, 0 none, -1 error. */
+enum BrtKeyFlags { BRT_KEYS_UNHANDLED = 1 };
+int brt_set_keys(BrtRuntime *, uint32_t container, const uint32_t *codes, size_t count, unsigned flags);
+int brt_key_command(BrtRuntime *, uint32_t code, const char *context, char *out, size_t size);
 /* A root (parentless) list that handles Exit itself (BRT_EVENT_EXIT, app stays) vs lets the app close. */
 int brt_set_can_back(BrtRuntime *, uint32_t container, int can_back);
 /* Current state of a toggle row by id: 1 = first/on, 0 = second/off, -1 unknown/error.

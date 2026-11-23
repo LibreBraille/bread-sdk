@@ -234,6 +234,12 @@ int main() {
     assert(brt_toast(&rt, "x", 0, 4) == -1 && brt_toast(&rt, "x", -1, 0) == -1);
     assert(brt_feedback(&rt, -1) == -1 && brt_feedback(&rt, 256) == -1);
     assert(brt_say_after(&rt, nullptr) == -1);
+    const uint32_t key_codes[] = {0xf817, 0xf89e};
+    assert(brt_set_keys(&rt, 5, nullptr, 1, 0) == -1 && brt_set_keys(&rt, 5, key_codes, 2, 2) == -1);
+    assert(brt_set_keys(&rt, 99, key_codes, 2, 0) == -1 && std::string(brt_error()) == "unknown container id");
+    assert(brt_set_keys(&rt, 5, key_codes, 2, BRT_KEYS_UNHANDLED) >= 0 && brt_set_keys(&rt, 5, nullptr, 0, 0) >= 0);
+    char key_name[8];
+    assert(brt_key_command(&rt, 0xf817, "", key_name, sizeof key_name) == -1);
     // Value dialogs, forms, text flags: validation (the native work needs the firmware).
     char text[8];
     assert(nls31->value_bytes == 304 && nls31->value_confirm == 256 && nls31->value_cancel == 288 &&
