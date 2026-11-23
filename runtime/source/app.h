@@ -7,8 +7,8 @@ extern "C" {
 typedef struct BreadApp BreadApp;
 #define BREAD_APP_ABI_VERSION 2
 unsigned bread_app_abi_version(void);
-/* BREAD_APP_WIDGETS: the root screen (0) is a list of native rows and widgets instead of the
- * braille surface; bread_app_surface does not apply to it. Either kind of app can push surface
+/* With BREAD_APP_WIDGETS the root screen (0) is a list of native rows and widgets instead of the
+ * braille surface, and bread_app_surface does not apply to it. Either kind of app can push surface
  * screens (bread_app_push_surface). */
 enum {BREAD_APP_WIDGETS=1};
 typedef struct {const char *name,*service_name;int activity;size_t width;unsigned flags;} BreadAppOptions;
@@ -31,23 +31,23 @@ int bread_app_poll(BreadApp *,int milliseconds,BrtInput *);
 int bread_app_state(BreadApp *,BrtState *);
 /* Launch argument from the firmware's own argument parser, exactly as stock apps
  * receive it. Baker's file-manager launches use key "content" with the file's
- * path. Read it once when bread_app_poll reports the BRT_INPUT_STATE focus
- * change that follows the launch, whichever of the app's screens is on top (the
- * root, or a screen, dialog or surface it pushed); only if a firmware screen that
- * is not the app's was showing does it wait for the change when that returns to
- * one of the app's. Later focus changes, such as popping back to the root or
+ * path. Read it once, when bread_app_poll reports the BRT_INPUT_STATE focus
+ * change that follows the launch. This works whichever of the app's screens is on top (the
+ * root, or a screen, dialog or surface it pushed). Only if a firmware screen that
+ * is not the app's was showing does the argument wait for the change when focus returns to
+ * one of the app's screens. Later focus changes, such as popping back to the root or
  * returning from a native dialog, report no argument. A relaunch, even with the same argument,
- * is a new focus change with the argument again. 1 copied the NUL-terminated
- * value; 0 no such key for this focus change (or not focused); -1 error, see
- * bread_app_error (a capacity below the value length + 1 names the size needed).
+ * is a new focus change with the argument again. Returns 1 if it copied the NUL-terminated
+ * value, 0 if there is no such key for this focus change (or the app is not focused), and -1 on
+ * error (see bread_app_error; a capacity below the value length + 1 names the size needed).
  * ABI 1 runtimes have it from bread-app-runtime 0.2-6; ABI 2 runtimes from 0.3-2. */
 int bread_app_argument(BreadApp *,const char *key,char *value,size_t capacity);
 /* Draw the top screen when it is a surface (the root of a surface app, or a pushed surface) and
  * the app is in the foreground: 1 shown, 0 not now (draw again after the next state change). */
 int bread_app_present(BreadApp *,const BreadAppFrame *,size_t *extent,size_t *occupied);
 /* Speak TEXT now, interrupting other speech, from any screen while the app is in the foreground:
- * 1 spoken, 0 not now, -1 error. For what a screen's own text does not say ("selected"); a
- * surface's frame speech and the native widgets' speech are automatic. */
+ * 1 spoken, 0 not now, -1 error. Use it for what a screen's own text does not say ("selected").
+ * A surface's frame speech and the native widgets' speech are automatic. */
 int bread_app_speak(BreadApp *,const char *text);
 /* As bread_app_speak, but after what is being said (a row the user moved to) instead of
  * interrupting it; speech that interrupts still cuts it off. */
@@ -62,14 +62,15 @@ int bread_app_backtranslate(BreadApp *,unsigned dots,uint32_t *,size_t);
 int bread_app_home(BreadApp *);
 /* Move focus to another running menu activity, such as a packaged application. */
 int bread_app_focus(BreadApp *,int activity);
-/* SCREENS (ABI 2). The app's UI is a stack: screen 0 is the root (the surface, or a widget list
+/* SCREENS (ABI 2). The app's UI is a stack. Screen 0 is the root (the surface, or a widget list
  * with BREAD_APP_WIDGETS), and the app pushes screens of native widgets and the firmware's
  * dialogs over it with ids of its choosing (unique among open screens). The top one shows from
  * the next bread_app_poll, with whatever was added to it in the same turn.
- * Exit (Space+E) closes the top screen, unless it was pushed with BREAD_SCREEN_MANUAL_BACK:
- * then the app gets BREAD_EVENT_BACK and decides (bread_app_pop), and the app stays in front. Exit while a text field is
- * being edited cancels the edit instead. A closed, answered or dismissed screen is popped and
- * reported; bread_app_pop closes a screen, and every screen above it, without a report.
+ * Exit (Space+E) closes the top screen, unless it was pushed with BREAD_SCREEN_MANUAL_BACK, in
+ * which case the app gets BREAD_EVENT_BACK and decides (bread_app_pop), and the app stays in
+ * front. Exit while a text field is being edited cancels the edit instead. A closed, answered or
+ * dismissed screen is popped and reported; bread_app_pop closes a screen, and every screen above
+ * it, without a report.
  * While a widget screen shows, a surface root is covered: bread_app_poll reports a state change
  * when it is uncovered, as for any focus change. */
 enum {BREAD_SCREEN_MANUAL_BACK=1};
@@ -122,9 +123,9 @@ uint32_t bread_app_top(BreadApp *);
  *              popped
  *   FOCUSED    screen, row, value: the row (id) now focused on the display, and its index
  *   MENU       screen, row, value: the context-menu key (Space+M; Space+H on the NLS eReader;
- *              Ctrl+M on a QWERTY keyboard) on a list screen, with the
- *              focused row's id and index (0 and -1 on an empty screen); answer it with a menu
- *              such as bread_app_ask_choice
+ *              Ctrl+M on a QWERTY keyboard) on a list screen, with the focused row's id and
+ *              index (0 and -1 on an empty screen); answer it with a menu such as
+ *              bread_app_ask_choice
  *   KEY        screen, row, value: a key the screen takes (bread_app_keys), with the focused
  *              row's id, and the key code as value
  *   SYSTEM     -, row, value: a system question's answer (bread_app_system): its id as row,
@@ -176,8 +177,8 @@ int bread_app_set_status(BreadApp *,uint32_t screen,uint32_t id,const char *text
  * the app is in the background (see brt_toast): FLAGS BRT_TOAST_FLUSH, BRT_TOAST_LOG. */
 int bread_app_toast(BreadApp *,const char *text,int feedback,unsigned flags);
 /* TEXT. The firmware translates any label that is one of its message ids into the device's
- * language (see TEXT AND TRANSLATION in native_runtime.h). These general-purpose ids are in
- * Braille Reader 2.6 and NLS eReader 3.1, with their English text; for example
+ * language (see TEXT AND TRANSLATION in native_runtime.h). These general-purpose ids exist in
+ * Braille Reader 2.6 and NLS eReader 3.1, and each is shown with its English text. For example,
  * bread_app_ask(app, 5, "Delete this note?", BREAD_TEXT_DELETE, BREAD_TEXT_CANCEL, 0). Generated
  * by bread-uitest's scripts/message-ids.py sdk, which also lists all of a firmware's ids. */
 /* Answers */

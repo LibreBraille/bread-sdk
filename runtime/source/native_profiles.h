@@ -27,7 +27,7 @@ inline constexpr const char *input_file = "libInputHandler.so";
  * whose two patches touch only AppConfig::parse / App::parse) equals 2.6 in every
  * widget size, offset and vtable slot except MultipleValuePrompt (192), and has no
  * DiffPrompt. Each 3.0.1 size has a D0 sized delete plus a new/make_shared site;
- * the per-field 3.0.1 evidence is noted below. Static findings only. */
+ * the per-field 3.0.1 evidence is given with each field. Static findings only. */
 struct Profile { const char *name; size_t app_bytes; const char *hash[4]; const char *input; size_t ui,baker;
     bool hwlabel; size_t container_bytes, prompt_bytes; int action_words, activate_slot;
     /* ToggleValuePrompt ABI (all zero = profile not yet characterized, so toggles are refused).

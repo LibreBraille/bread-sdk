@@ -12,12 +12,13 @@ struct BreadApp {
  unsigned flags;int has_view,started,has_frame,seen_focused,seen_root,seen_surface,cursor_visible,home_requested,has_dots;
  size_t cursor;uint32_t seen_current;
  uint8_t frame[40],dots[40];BrtInput pending[32],queued;size_t pending_read,pending_count;int has_queued;
- /* Screens: stack[0] is the root (container 0); SURFACE_SCREEN marks the ones the app draws (the
-  * root of a surface app, pushed surfaces). Events: a ring filled by bread_app_poll. */
+ /* stack[0] is the root (container 0), and SURFACE_SCREEN marks the screens the app draws (the
+  * root of a surface app, pushed surfaces). events is a ring filled by bread_app_poll. */
  int widgets;struct {uint32_t id;unsigned flags;} stack[32];size_t depth;
  BreadEvent events[64];size_t event_read,event_count,events_dropped;
- /* Value dialogs and forms answered by the last poll: kept until the next, to be read, with the
-  * screen they returned to (a child keeps the native runtime from destroying its parent). */
+ /* Value dialogs and forms answered by the last poll. They are kept until the next poll so the app
+  * can read them, together with the screen they returned to (a child keeps the native runtime from
+  * destroying its parent). */
  struct {uint32_t id,parent;} answered[32];size_t answered_count;
 };
 enum{SURFACE_SCREEN=1u<<30}; /* internal screen flag: the app draws it (bread_app_present) */
@@ -105,7 +106,7 @@ static int stacked(BreadApp *self,uint32_t screen){
  for(size_t i=0;i<self->depth;i++)if(self->stack[i].id==screen)return (int)i;
  return -1;
 }
-/* Destroy screen ID, first releasing any answered dialog still kept over it: the native runtime
+/* Destroy screen ID after releasing any answered dialog still kept over it. The native runtime
  * refuses to destroy a container with children, and a screen left behind keeps its id taken. */
 static int destroy(BreadApp *self,uint32_t id){
  int result=0;
@@ -118,8 +119,9 @@ static int destroy(BreadApp *self,uint32_t id){
  return result;
 }
 /* Destroy screens from the top down to index I (the firmware or bread_app_pop has already shown
- * the one below). ANSWERED: screen I was answered (not popped), and a value dialog, form or editor
- * there is kept until the next poll for the app to read; anything popped goes at once. */
+ * the one below). ANSWERED is set when screen I was answered rather than popped. A value dialog,
+ * form or editor there is kept until the next poll for the app to read, and anything popped is
+ * destroyed at once. */
 enum{KEEP_ANSWERED=1u<<31}; /* internal screen flag: kept to the next poll once answered */
 static int unstack(BreadApp *self,size_t i,int answered){
  int result=0;
@@ -154,15 +156,16 @@ static void take(BreadApp *self,const BrtEvent *e){
    break;
   default:return;
  }
- /* Full (the app has not read events for a while): drop the oldest, so the newest -- what the
-  * user did last -- still arrive and the app keeps responding. Logged once per burst. */
+ /* When the queue is full (the app has not read events for a while), drop the oldest so the
+  * newest, which is what the user did last, still arrive and the app keeps responding. Logged once
+  * per burst. */
  if(self->event_count==64){
   if(!self->events_dropped++)fprintf(stderr,"bread app: widget event queue full; dropping the oldest events\n");
   self->event_read=(self->event_read+1)%64;self->event_count--;
  }
  self->events[(self->event_read+self->event_count++)%64]=out;
 }
-/* Runtime events (activations, closes, answers): the first poll may wait MS. */
+/* Gather runtime events (activations, closes, answers). The first poll may wait MS. */
 static int gather(BreadApp *self,int ms){
  BrtEvent e;int r;
  while((r=brt_poll_event(self->native,ms,&e))==1){take(self,&e);ms=0;}
@@ -200,8 +203,9 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
  int changed=state.focus_epoch!=self->seen_epoch||state.focused!=self->seen_focused||state.root_current!=self->seen_root||
     state.surface_current!=self->seen_surface||state.current!=self->seen_current;
  /* Report a state change only once the firmware has settled (no native callback in flight, no focus
-  * transition), when the app can draw: reported earlier, an app that draws on STATE would be refused
-  * by bread_app_present and never told again. Until then keep the change, and any key, for later. */
+  * transition), which is when the app can draw. Reported earlier, an app that draws on STATE would
+  * be refused by bread_app_present and never told again. Until then, keep the change and any key
+  * for later. */
  if(changed&&(state.native_depth||state.focus_transition)){
   if(ready){self->queued=*input;self->queued_epoch=input->focus_epoch;self->has_queued=1;}
   return 0;
@@ -278,7 +282,7 @@ int bread_app_push(BreadApp *self,uint32_t screen,unsigned flags){
  if(flags&~(unsigned)BREAD_SCREEN_MANUAL_BACK){error("invalid screen flags");return -1;}
  /* With a parent, the firmware itself closes the screen to it on Exit. Without one it is a root
   * like screen 0, whose Exit the firmware takes as leaving the app unless the list keeps it
-  * (can_back): kept, it arrives as BREAD_EVENT_BACK. The setting dies with the screen. */
+  * (can_back), in which case it arrives as BREAD_EVENT_BACK. The setting dies with the screen. */
  uint32_t parent=flags&BREAD_SCREEN_MANUAL_BACK?BRT_NO_PARENT:top(self);
  int created=brt_create_container(self->native,screen,parent,"bread screen");
  if(created>=0&&(flags&BREAD_SCREEN_MANUAL_BACK)&&brt_set_can_back(self->native,screen,1)<0){

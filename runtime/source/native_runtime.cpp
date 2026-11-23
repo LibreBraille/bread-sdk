@@ -85,11 +85,12 @@ struct Action { void *prompt; uint32_t id; std::string text; Shared ref; };
 
 /* The notification centre's system dialogs (com.humanware.app.notification, /notification,
  * hwcommon.notification) over libdbus, loaded at run time as translation.c does, on a private
- * system bus connection of the runtime's own. Nothing waits on the centre: the firmware's
- * Notifier waits for a dialog's answer, and the centre answers an input dialog's call only once it
- * is done with it, so calls are sent with their replies (the centre's ids) collected later, and the
- * answers come as signals. No libdbus headers: its handles are opaque, its iterator a buffer larger
- * than DBusMessageIter. Opening thread only. */
+ * system bus connection of the runtime's own. The runtime never blocks on the centre. The
+ * firmware's Notifier waits for a dialog's answer, but the centre answers an input dialog's call
+ * only once it is done with the dialog, so calls are sent without waiting, their replies (the
+ * centre's ids) are collected later, and the answers arrive as signals. There are no libdbus
+ * headers: its handles are opaque, and Iter is a buffer larger than DBusMessageIter. Opening
+ * thread only. */
 struct SystemBus {
     struct Iter { alignas(8) unsigned char bytes[160]; };
     using Bool = uint32_t;
@@ -175,9 +176,9 @@ struct SystemBus {
         bus->answers.push_back(a);
         return 0;                                                          // DBUS_HANDLER_RESULT_HANDLED
     }
-    /* One argument of a call: 's' text, 'M' a message (a label on 3.1, LABELS: one segment of
-     * literal text, as the runtime's own labels; plain text on 2.6), 'b' a flag, 'i' a number,
-     * 'u' an unsigned number. */
+    /* The argument types of a call. 's' is text, 'M' a message (a label on 3.1, LABELS: one
+     * segment of literal text, as the runtime's own labels; plain text on 2.6), 'b' a flag, 'i' a
+     * number, 'u' an unsigned number. */
     struct Arg { char type; std::string text; int number; };
     void *message(const char *method, const std::vector<Arg> &args, bool labels) {
         if (!open()) throw std::runtime_error("notification centre unavailable: no system bus");
@@ -300,12 +301,13 @@ struct BrtRuntime {
      *             of text that any key but panning dismisses, or a timeout
      *   AskChoice askChoice's dialog: a Container whose rows each answer and close it
      *   Question  the firmware's QuestionDialog (the question, a confirm row and a cancel row)
- *   Document  the firmware's DocumentReaderContainer: long read-only text to read through
+     *   Document  the firmware's DocumentReaderContainer: long read-only text to read through
      *   Wait      the firmware's PleaseWaitContainer: a message and progress while the app works
      *   Value     the firmware's EnterValueContainer: one text field, a confirm row and a cancel row
      *   Editor    the firmware's MultilineEditPrompt full-screen: free multi-line text editing
      *   Form      the firmware's FormDialog: the app's rows and widgets, then confirm and cancel rows
-     * Closing returns to the parent, as Container::close() does: the firmware itself does that on
+     *   Surface   an empty Container whose keys and display the app takes while it is current
+     * Closing returns to the parent, as Container::close() does. The firmware does that itself on
      * Exit for a Container with a parent; the runtime does it when a dialog is answered or
      * dismissed. Closing does not destroy; the app does (brt_destroy_container). Every kind but
      * questions is a plain Container sharing root_table, so keys, focus and text-field commits
@@ -445,7 +447,7 @@ struct BrtRuntime {
     static BrtRuntime *instance;
     void check() { if (!pthread_equal(creator_thread, pthread_self())) throw std::runtime_error("runtime called from another thread"); }
     bool lease_current(uint64_t lease) const {
-        /* The root (as before surfaces could be pushed), or a pushed surface, is current. */
+        /* The root or a pushed surface is current. */
         return !closing && focused && (root_current || surface_current) && !native_depth && !focus_transition && generation==lease;
     }
     /* Whether CONTAINER is one of the app's surfaces (the root in surface mode, or a Surface
@@ -606,7 +608,7 @@ struct BrtRuntime {
                 handled = self->surface_key(event, flags);
                 /* A pushed surface leaves what it does not take (Exit without BRT_CAN_BACK, system
                  * keys) to the firmware, which closes it to its parent on Exit (reported CLOSED).
-                 * The root surface keeps those keys from its native list, as it always has. */
+                 * The root surface keeps those keys from its native list. */
                 if (!handled && node && node->parent) {
                     handled = self->original_root_key(container, event);
                     self->after_native_key(node, container, handled, event);
@@ -716,10 +718,10 @@ struct BrtRuntime {
     }
     /* The editor's MultilineEditPrompt::handleKeyCombination (vtable word 17), which receives the
      * key as a KeyCombinationEvent (what getCommand resolves). The editor is a full-screen text
-     * editor that swallows every key, with no key of its own that leaves; so Exit (Space+E), which
-     * the firmware editor ignores, is taken here to finish: the text is read and the container is
-     * closed to its parent (CLOSED), as a document reader's Exit does. Other keys go to the firmware
-     * editor. On the key thread. */
+     * editor that swallows every key and has no key of its own that leaves. Exit (Space+E), which
+     * the firmware editor ignores, is therefore taken here to finish. The text is read and the
+     * container is closed to its parent (CLOSED), as a document reader's Exit does. Other keys go
+     * to the firmware editor. On the key thread. */
     static bool editor_key(void *prompt, const void *combo) {
         auto self = instance; if (!self) return false;
         std::shared_ptr<Container> node;
@@ -876,7 +878,7 @@ struct BrtRuntime {
     /* 3.1's EditPrompt::onContainerFocusLost leaves edit mode without committing (e.g. when a
      * firmware message or another app takes the node mid-edit), leaving typed text displayed
      * that was never committed. When a node regains focus, put the committed value back into
-     * any of its fields that is no longer editing but shows something else. */
+     * any of its fields that is not editing but shows something else. */
     void restore_uncommitted(void *container) noexcept {
         std::vector<std::pair<void*,std::string>> fields;
         try {
@@ -1097,12 +1099,13 @@ struct BrtRuntime {
         }
     }
     /* A standalone progress row's LoadingPrompt animates on a std::thread it starts when focused
-     * (LoadingPrompt::onFocus). It has no destructor that joins the thread -- the wait screen's
-     * PleaseWaitContainer stops it in its own destructor instead -- so the runtime must call
-     * stopAnimation (which joins the thread) before the prompt or its Container is destroyed, or
-     * the still-joinable std::thread calls std::terminate at teardown. It must run while the
-     * Container is still alive, because the animation reaches the display through it. stopAnimation
-     * guards on the prompt's own "animating" flag, so it is safe on a row that never got focus. */
+     * (LoadingPrompt::onFocus). It has no destructor that joins the thread (the wait screen's
+     * PleaseWaitContainer stops it in its own destructor instead), so the runtime must call
+     * stopAnimation (which joins the thread) before the prompt or its Container is destroyed.
+     * Otherwise the still-joinable std::thread calls std::terminate at teardown. The call must run
+     * while the Container is still alive, because the animation reaches the display through it.
+     * stopAnimation guards on the prompt's own "animating" flag, so it is safe on a row that never
+     * got focus. */
     void stop_progress(void *loading) {
         symbol<void(*)(void*)>(libraries[0], "_ZN13LoadingPrompt13stopAnimationEv")(loading);
     }
@@ -1349,10 +1352,10 @@ struct BrtRuntime {
     void refresh(void *prompt) {
         symbol<void(*)(void*)>(libraries[0], "_ZN6Prompt14refreshDisplayEv")(prompt);
     }
-    /* addPrompt; a node that is showing with no rows yet shows its new first row, unless the
-     * caller draws the node itself afterwards (a row rebuild), which would say it twice. */
-    /* RECORD adds the prompt to the node's own list (under ui_mutex, with the display order), before
-     * anything can draw it: a row drawn as focused must already be known to report_focus. */
+    /* addPrompt. A node that is showing with no rows yet shows its new first row, unless the
+     * caller draws the node itself afterwards (a row rebuild), which would say it twice. RECORD
+     * adds the prompt to the node's own list (under ui_mutex, with the display order) before
+     * anything can draw it, because a row drawn as focused must already be known to report_focus. */
     void add_prompt(Container &node, const Shared &prompt, const std::function<void()> &record,
                     bool show_first = true, size_t index = SIZE_MAX) {
         bool first = show_first && row_count(node) == 0;
@@ -1485,12 +1488,6 @@ struct BrtRuntime {
         toggle_content(p);
         if (visible(node)) refresh(p);
     }
-    /* EditPrompt(label, string initial, Container*, bool silent, bool numbersOnly, bool clearOnFocus).
-     * Label and string are by value, so passed by invisible reference; the caller (here) destroys
-     * them. The firmware's own vtable is kept: commit/cancel arrive at root_validate/root_discard,
-     * because the plain constructor makes the parent Container (a node, sharing root_table) the
-     * validator. silent suppresses speech echo of the field (not the braille display); numbersOnly
-     * makes the firmware reject a commit containing anything but 0-9 with its own message. */
     /* The vtable copy for OBJECT's class (see TextClass), its slot for the object's vptr. The class
      * is found from the vptr: the _ZTV symbol it points into, and that symbol's size. */
     void **text_table(void *object) {
@@ -1521,12 +1518,20 @@ struct BrtRuntime {
         if (grade < 0) return;
         std::memcpy(out, &grade, sizeof grade); out[8] = 1;
     }
-    /* EditPromptBuilder::createEditPrompt(container, label, value, forced braille, numeric, ?, silent,
-     * ?, int, string, ?, select on edit: EditPrompt byte +170), as EnterValueContainer builds its field: the device's
-     * own text input (the plain EditPrompt with a braille or QWERTY keyboard, arrow-key wheels or
-     * multitap without one), forcing a braille grade while editing if asked. Its plain EditPrompt
-     * is the one the runtime built before: EditPrompt(label, value, 0, length, container, silent,
-     * numeric, false). */
+    /* EditPromptBuilder::createEditPrompt(container, label, value, forced braille, numeric, ?,
+     * silent, ?, int, string, ?, select on edit: EditPrompt byte +170), as EnterValueContainer
+     * builds its field. It makes the device's own text input (the plain EditPrompt with a braille
+     * or QWERTY keyboard, arrow-key wheels or multitap without one), forcing a braille grade while
+     * editing if asked. Its plain EditPrompt is EditPrompt(label, value, 0, length, container,
+     * silent, numeric, false).
+     *
+     * The plain constructor is EditPrompt(label, string initial, Container*, bool silent, bool
+     * numbersOnly, bool clearOnFocus). Label and string are by value, so passed by invisible
+     * reference; the caller (here) destroys them. The firmware's own vtable is kept, and commit and
+     * cancel arrive at root_validate / root_discard, because the plain constructor makes the parent
+     * Container (a node, sharing root_table) the validator. silent suppresses speech echo of the
+     * field (not the braille display); numbersOnly makes the firmware reject a commit containing
+     * anything but 0-9 with its own message. */
     void add_text_now(Container &node, uint32_t id, const std::string &label_text, const std::string &initial, unsigned flags) {
         if (!profile->edit_bytes) throw std::runtime_error("text field unavailable for this firmware profile");
         bool silent = flags & BRT_TEXT_SILENT, numeric = flags & BRT_TEXT_NUMERIC;
@@ -1622,12 +1627,12 @@ struct BrtRuntime {
         }
         if (visible(node)) refresh(p);
     }
-    /* A status row. Plain: Prompt(label, Container*), a row that shows and speaks its label and
-     * does nothing on Enter. DIFF (3.1): DiffPrompt, whose label updates speak, and show, only
-     * the part from the first changed label segment on (until the row is next focused); its labels
-     * are built with one segment per word, so that is from the first changed word. Its diff mode starts
-     * once its completed-callback thread has run, so it gets a no-op callback (an empty one would
-     * throw on that thread); its destructor joins the thread. */
+    /* A status row. The plain kind is Prompt(label, Container*), a row that shows and speaks its
+     * label and does nothing on Enter. With DIFF (3.1) it is a DiffPrompt, whose label updates
+     * speak, and show, only the part from the first changed label segment on (until the row is
+     * next focused). Its labels are built with one segment per word, so that is from the first
+     * changed word. Its diff mode starts once its completed-callback thread has run, so it gets a
+     * no-op callback (an empty one would throw on that thread); its destructor joins the thread. */
     void add_status_now(Container &node, uint32_t id, const std::string &text, bool diff) {
         if (diff && !profile->diff_bytes) throw std::runtime_error("diff status rows unavailable for this firmware profile");
         if (!profile->status_bytes) throw std::runtime_error("status rows unavailable for this firmware profile");
@@ -1877,14 +1882,6 @@ struct BrtRuntime {
         symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi")(node->native.get(), static_cast<int>(initial));
         add_node(node);
     }
-    /* EnterValueContainer(parent, app, label, initial, confirm, cancel, forced braille, the
-     * EditPromptBuilder's options...): a Container whose rows are the field (built by
-     * EditPromptBuilder, so the device's own text input), a confirm row and a cancel row. Confirming
-     * (the confirm row, or committing the field) calls its confirm std::function with the value;
-     * cancelling (the cancel row, Exit, Exit while editing) calls its cancel one. Neither closes
-     * the dialog by itself (Exit while editing only leaves edit mode): both functions answer and
-     * return to the parent, as for questions. It opens with the field in edit mode, its value
-     * selected. Its vtable is kept. */
     /* A full-screen multi-line text editor: a Container (sharing root_table, so its keys and focus
      * reach the runtime's hooks) holding one MultilineEditPrompt, which is put into edit mode when
      * the container is focused. The prompt's key handler is replaced with editor_key so that Exit
@@ -1918,6 +1915,14 @@ struct BrtRuntime {
         add_prompt(*node, node->editor_ref, []{});   // the sole row; nothing else recorded
         add_node(node);
     }
+    /* EnterValueContainer(parent, app, label, initial, confirm, cancel, forced braille, the
+     * EditPromptBuilder's options...). A Container whose rows are the field (built by
+     * EditPromptBuilder, so the device's own text input), a confirm row and a cancel row. Confirming
+     * (the confirm row, or committing the field) calls its confirm std::function with the value;
+     * cancelling (the cancel row, Exit, Exit while editing) calls its cancel one. Neither closes
+     * the dialog by itself (Exit while editing only leaves edit mode), so both functions answer and
+     * return to the parent, as for questions. It opens with the field in edit mode, its value
+     * selected. Its vtable is kept. */
     void create_value_now(uint64_t serial, uint32_t id, uint32_t parent, const std::string &label_text,
                           const std::string &initial, const std::string &confirm, const std::string &cancel, unsigned flags) {
         if (!profile->value_bytes) throw std::runtime_error("value dialog unavailable for this firmware profile");
@@ -2301,9 +2306,9 @@ struct BrtRuntime {
      * empty. Expired retired objects are destroyed here, outside ui_mutex, and only while one of
      * the runtime's own nodes is current: a choice's selection list (a firmware sub-Container)
      * holds a raw pointer back to its prompt until it closes. Once the queue is empty, a container
-     * shown meanwhile is made current, when MAKE_CURRENT is set: by the polls, not by each request,
-     * so rows and widgets an app adds in the same turn are in place before it is first drawn and
-     * spoken. */
+     * shown meanwhile is made current, when MAKE_CURRENT is set. The polls do this, not each
+     * request, so rows and widgets an app adds in the same turn are in place before it is first
+     * drawn and spoken. */
     bool flush(bool make_current = true) {
         expire_messages();
         for (;;) {
@@ -2599,9 +2604,9 @@ extern "C" int brt_set_toggle(BrtRuntime *self, uint32_t container, uint32_t id,
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-/* Whether this list, when it is the root (parentless), handles Exit itself -- reported as
- * BRT_EVENT_EXIT (-> BREAD_EVENT_BACK) while the app stays open, instead of the firmware closing the
- * app to the device menu. An app that renders its own pages on the root list sets this on the pages
+/* Whether this list, when it is the root (parentless), handles Exit itself. Exit is then reported
+ * as BRT_EVENT_EXIT (-> BREAD_EVENT_BACK) while the app stays open, instead of the firmware closing
+ * the app to the device menu. An app that renders its own pages on the root list sets this on the pages
  * it can go back from, and clears it on its top page (where Exit should leave the app). */
 extern "C" int brt_set_can_back(BrtRuntime *self, uint32_t container, int can_back) {
     try {
@@ -3088,9 +3093,9 @@ extern "C" int brt_system_close(BrtRuntime *self, uint32_t uid) {
     try {
         error.clear(); if (!self) throw std::runtime_error("invalid system dialog");
         self->check();
-        /* The centre answers a closed dialog that is showing with "no", in its turn: its place in
-         * the order of dialogs waiting stays. (One still waiting behind another is not taken away:
-         * it shows in its turn.) */
+        /* The centre answers a closed dialog that is showing with "no", in its turn, so its place
+         * in the order of dialogs waiting stays. One still waiting behind another is not taken
+         * away; it shows in its turn. */
         if (!self->system_bus.close(uid)) throw std::runtime_error("unknown system dialog");
         return 1;
     } catch (const std::exception &e) { error = e.what(); return -1; }
@@ -3360,8 +3365,8 @@ extern "C" int brt_surface_write(BrtRuntime *self, uint64_t lease, const uint8_t
     } catch (const std::exception &e) { error=e.what(); return -1; }
 }
 /* Speak TEXT with the firmware's own speech, interrupting what it is saying (INTERRUPT) or after it,
- * if GATE (checked under ui_mutex, and again right before speaking) holds: 1 spoken, 0 not. On the
- * opening thread. */
+ * if GATE (checked under ui_mutex, and again right before speaking) holds. Returns 1 if spoken, 0
+ * if not. On the opening thread. */
 static int speak_if(BrtRuntime *self, const char *text, const std::function<bool()> &gate, bool interrupt = true) {
     try {
         error.clear(); if (!self || !text) throw std::runtime_error("invalid native speech");
@@ -3375,7 +3380,7 @@ static int speak_if(BrtRuntime *self, const char *text, const std::function<bool
         /* 2.6 speaks a phrase with speakPhrase; 3.1 has no speakPhrase and speaks labels with
          * playAudioLabel(const HWLabel&, bool), as Prompt::refreshDisplay does. Either way the
          * firmware stays silent on a model without text-to-speech (the NLS eReader). The flag is the
-         * audio server's interrupt (playTTS / playMixed's boolean): the firmware's own phrases that
+         * audio server's interrupt (playTTS / playMixed's boolean). The firmware's own phrases that
          * follow another pass false, as DateTimeValuePrompt::announceContent does for its second
          * phrase, and a row's hint after its label (SelectableActionPrompt::onRefreshed). */
         if (self->profile->hwlabel) {
