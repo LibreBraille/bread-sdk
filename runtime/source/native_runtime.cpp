@@ -398,6 +398,7 @@ struct BrtRuntime {
     void (*toggle_audio_timer)(void*) = nullptr;
     void (*toggle_refresh)(void*) = nullptr;
     std::vector<BrtEvent> events;
+    size_t events_dropped = 0;  // since the queue was last empty (activated_mutex)
     void *current = nullptr;    // BaseApp's current Container, as of the last native callback or switch
     uint64_t show = 0;          // container to make current once the queue is applied (serial)
     std::vector<BrtInput> inputs;
@@ -959,9 +960,21 @@ struct BrtRuntime {
         for (const auto &node : nodes) if (node->native.get() == current) return true;
         return false;
     }
+    /* Queue EVENT for brt_poll_event. A cursor move replaces the one still queued for the same
+     * container. Past 256 queued, the oldest cursor move or key is dropped (or this one, if it is
+     * either and there is none); other events are kept, up to a hard 4096. Drops are logged. */
     void report(const BrtEvent &event) {
         std::lock_guard<std::mutex> lock(activated_mutex);
-        if (events.size() < 256) events.push_back(event);
+        auto droppable = [](const BrtEvent &e) { return e.kind == BRT_EVENT_FOCUSED || e.kind == BRT_EVENT_KEY; };
+        if (event.kind == BRT_EVENT_FOCUSED && !events.empty() && events.back().kind == BRT_EVENT_FOCUSED &&
+            events.back().container == event.container) { events.back() = event; return; }
+        if (events.size() >= 256) {
+            auto old = std::find_if(events.begin(), events.end(), droppable);
+            if (!events_dropped++) std::fputs("native host: event queue full; dropping cursor moves and keys\n", stderr);
+            if (old != events.end()) events.erase(old);
+            else if (droppable(event) || events.size() >= 4096) return;
+        }
+        events.push_back(event);
     }
     /* An action row (any container). On a list it is reported; choosing a row of an askChoice
      * dialog answers and closes it; Enter on a message dismisses it like any other key. */
@@ -3312,6 +3325,10 @@ extern "C" int brt_poll_event(BrtRuntime *self, int milliseconds, BrtEvent *even
             std::lock_guard<std::mutex> lock(self->activated_mutex);
             if (!self->events.empty()) {
                 *event = self->events.front(); self->events.erase(self->events.begin()); return 1;
+            }
+            if (self->events_dropped) {
+                std::fprintf(stderr, "native host: %zu events dropped\n", self->events_dropped);
+                self->events_dropped = 0;
             }
         }
         if (milliseconds) usleep(static_cast<useconds_t>(milliseconds) * 1000);

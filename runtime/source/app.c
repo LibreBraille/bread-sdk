@@ -140,6 +140,8 @@ static void forget_answered(BreadApp *self){
   if(brt_destroy_container(self->native,id)<0)fprintf(stderr,"bread app: screen %u: %s\n",(unsigned)id,brt_error());
  }
 }
+/* The K-th queued event, oldest first. */
+static BreadEvent *queued(BreadApp *self,size_t k){return &self->events[(self->event_read+k)%64];}
 static void take(BreadApp *self,const BrtEvent *e){
  int i=e->kind==BRT_EVENT_SYSTEM?0:stacked(self,e->container);if(i<0)return; /* popped by the app meanwhile */
  BreadEvent out={BREAD_EVENT_ACTIVATED,e->container,e->row,e->value};
@@ -156,20 +158,41 @@ static void take(BreadApp *self,const BrtEvent *e){
    break;
   default:return;
  }
- /* When the queue is full (the app has not read events for a while), drop the oldest so the
-  * newest, which is what the user did last, still arrive and the app keeps responding. Logged once
-  * per burst. */
- if(self->event_count==64){
-  if(!self->events_dropped++)fprintf(stderr,"bread app: widget event queue full; dropping the oldest events\n");
-  self->event_read=(self->event_read+1)%64;self->event_count--;
+ /* The cursor moving again on the same screen replaces the move still queued. */
+ if(out.kind==BREAD_EVENT_FOCUSED&&self->event_count){
+  BreadEvent *last=queued(self,self->event_count-1);
+  if(last->kind==BREAD_EVENT_FOCUSED&&last->screen==out.screen){*last=out;return;}
  }
- self->events[(self->event_read+self->event_count++)%64]=out;
+ if(self->event_count==64){
+  /* Full: make room by dropping the oldest cursor move or key (gather stops before a queue full
+   * of anything else), never a close, answer, Exit or activation. Logged once per burst. */
+  long drop=-1;
+  for(int pass=0;pass<2&&drop<0;pass++){
+   enum BreadEventKind kind=pass?BREAD_EVENT_KEY:BREAD_EVENT_FOCUSED;
+   for(size_t k=0;k<self->event_count&&drop<0;k++)if(queued(self,k)->kind==kind)drop=(long)k;
+  }
+  if(!self->events_dropped++)fprintf(stderr,"bread app: widget event queue full; dropping cursor moves and keys\n");
+  if(drop<0)return;
+  for(size_t k=(size_t)drop;k+1<self->event_count;k++)*queued(self,k)=*queued(self,k+1);
+  self->event_count--;
+ }
+ *queued(self,self->event_count++)=out;
+}
+/* Whether the queue can take another event: it has a free slot, or a cursor move or key to drop. */
+static int queue_room(BreadApp *self){
+ if(self->event_count<64)return 1;
+ for(size_t k=0;k<self->event_count;k++){
+  enum BreadEventKind kind=queued(self,k)->kind;
+  if(kind==BREAD_EVENT_FOCUSED||kind==BREAD_EVENT_KEY)return 1;
+ }
+ return 0;
 }
 /* Gather runtime events (activations, closes, answers). The first poll may wait MS. */
 static int gather(BreadApp *self,int ms){
- BrtEvent e;int r;
- while((r=brt_poll_event(self->native,ms,&e))==1){take(self,&e);ms=0;}
- return r;
+ /* A queue full of events the app must see leaves the rest in the runtime for the next poll. */
+ BrtEvent e;int r=0;
+ while(queue_room(self)&&(r=brt_poll_event(self->native,ms,&e))==1){take(self,&e);ms=0;}
+ return r<0?r:0;
 }
 static int decode_text(BreadApp *self,BrtInput *input,const BrtState *state){
  if(input->kind!=BRT_INPUT_TEXT||input->value<0x2800||input->value>0x28ff)return 1;

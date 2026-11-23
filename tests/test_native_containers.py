@@ -192,12 +192,13 @@ int main() {
     rt.report_focus(&r1); rt.report_focus(&r1);
     assert(rt.events.size() == 1 && rt.events[0].kind == BRT_EVENT_FOCUSED && rt.events[0].container == 5 &&
            rt.events[0].row == 70 && rt.events[0].value == 1);
+    rt.events.clear();                                                        // (read by the app)
     rt.report_focus(&r2);
-    assert(rt.events.size() == 2 && rt.events[1].row == 53 && rt.events[1].value == 2);
+    assert(rt.events.size() == 1 && rt.events[0].row == 53 && rt.events[0].value == 2);
     rt.report_focus(&pending_row); rt.report_focus(&foreign);
-    assert(rt.events.size() == 2);
-    rt.report_focus(&r1);                                                     // back again: reported
-    assert(rt.events.size() == 3 && rt.events[2].row == 70);
+    assert(rt.events.size() == 1);
+    rt.report_focus(&r1);                       // back again: reported, replacing the unread move
+    assert(rt.events.size() == 1 && rt.events[0].row == 70 && rt.events[0].value == 1);
     rt.retire_widgets(*list);                                                 // retiring forgets it
     assert(list->order.empty() && rt.last_focus == nullptr);
     rt.events.clear(); rt.retired.clear();
@@ -303,6 +304,23 @@ int main() {
     // The editor moves by paragraph between line breaks, and blank lines only separate them.
     assert(BrtRuntime::document_text("One.\r\n\n  \nTwo.\nThree.\n") == "One.\nTwo.\nThree.");
     assert(BrtRuntime::document_text("").empty() && BrtRuntime::document_text("\n\n").empty());
+
+    // The event queue: an answer survives a flood of keys, cursor moves on one container are
+    // one event, and events other than cursor moves and keys are kept past 256.
+    rt.events.clear();
+    rt.report({BRT_EVENT_ANSWERED, 9, 2, 1});
+    for (uint32_t i = 0; i < 300; ++i) rt.report({BRT_EVENT_KEY, 0, i, 0});
+    assert(rt.events.size() == 256 && rt.events[0].kind == BRT_EVENT_ANSWERED && rt.events[1].row == 45 &&
+           rt.events.back().row == 299);
+    rt.events.clear();
+    for (uint32_t i = 0; i < 300; ++i) rt.report({BRT_EVENT_FOCUSED, 5, i, static_cast<int32_t>(i)});
+    rt.report({BRT_EVENT_FOCUSED, 6, 1, 1});
+    assert(rt.events.size() == 2 && rt.events[0].row == 299 && rt.events[1].container == 6);
+    rt.events.clear();
+    for (uint32_t i = 0; i < 300; ++i) rt.report({BRT_EVENT_ACTIVATED, 0, i, 0});
+    rt.report({BRT_EVENT_KEY, 0, 1, 0});                           // full of must-keep: the key goes
+    assert(rt.events.size() == 300 && rt.events.back().row == 299);
+    rt.events.clear();
 
     // An uncharacterized firmware refuses questions.
     rt.profile = unknown;

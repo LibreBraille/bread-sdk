@@ -48,7 +48,10 @@ int brt_set_can_back(BrtRuntime *r, uint32_t id, int on) {
 }
 /* bread_app_poll's calls: no input, no native events, a settled focused state. */
 int brt_poll_input(BrtRuntime *r, int ms, BrtInput *in) { (void)r; (void)ms; (void)in; return 0; }
-static BrtEvent queued_events[8]; static size_t queued_count;
+static BrtEvent queued_events[256]; static size_t queued_count;
+static void native(enum BrtEventKind kind, uint32_t container, uint32_t row) {
+    assert(queued_count < 256); queued_events[queued_count++] = (BrtEvent){ kind, container, row, (int32_t)row };
+}
 int brt_poll_event(BrtRuntime *r, int ms, BrtEvent *e) {
     (void)r; (void)ms; if (!queued_count) return 0;
     *e = queued_events[0]; memmove(queued_events, queued_events + 1, --queued_count * sizeof *e); return 1;
@@ -67,21 +70,48 @@ static BreadApp *fresh(void) {
 int main(void) {
     BreadEvent e;
 
-    /* Events past the 64-event queue drop the oldest; the app keeps getting the newest, and new
-       events keep arriving after it catches up, so reads do not fail from then on. */
+    BrtInput input;
+    /* More events than the 64-event queue holds, none of them droppable: the rest wait in the
+       runtime and arrive, in order, at the next poll. Nothing is lost and reads never fail. */
     BreadApp *app = fresh();
-    for (uint32_t row = 0; row < 70; row++) {
-        BrtEvent in = { BRT_EVENT_ACTIVATED, 0, row, 0 };
-        take(app, &in);
-    }
-    for (uint32_t row = 6; row < 70; row++) {
+    for (uint32_t row = 0; row < 70; row++) native(BRT_EVENT_ACTIVATED, 0, row);
+    assert(bread_app_poll(app, 0, &input) == 0 && queued_count == 6);
+    for (uint32_t row = 0; row < 64; row++) {
         assert(bread_app_event(app, &e) == 1);
         assert(e.kind == BREAD_EVENT_ACTIVATED && e.screen == 0 && e.row == row);
     }
     assert(bread_app_event(app, &e) == 0);
-    { BrtEvent in = { BRT_EVENT_ACTIVATED, 0, 99, 0 }; take(app, &in); }
-    assert(bread_app_event(app, &e) == 1 && e.row == 99);
+    assert(bread_app_poll(app, 0, &input) == 0 && queued_count == 0);
+    for (uint32_t row = 64; row < 70; row++) assert(bread_app_event(app, &e) == 1 && e.row == row);
     assert(bread_app_event(app, &e) == 0);
+
+    /* An autorepeat flood of keys after an answer: the oldest keys go, the answer stays (an app
+       waiting for it would otherwise wait for good, its dialog already popped). */
+    app = fresh();
+    assert(bread_app_value(app, 11, "Name", "", "OK", "Cancel", 0) == 0);
+    native(BRT_EVENT_ANSWERED, 11, 0);
+    for (uint32_t i = 0; i < 100; i++) native(BRT_EVENT_KEY, 0, 1000 + i);
+    assert(bread_app_poll(app, 0, &input) == 0 && queued_count == 0);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_ANSWERED && e.screen == 11);
+    for (uint32_t i = 37; i < 100; i++) assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_KEY && e.row == 1000 + i);
+    assert(bread_app_event(app, &e) == 0);
+    assert(bread_app_poll(app, 0, &input) == 0);    /* releases the answered dialog */
+
+    /* A flood of cursor moves on one screen is one event: where the cursor is now. A move on
+       another screen, or after another event, is its own. */
+    app = fresh();
+    assert(bread_app_push(app, 10, 0) == 0);
+    for (uint32_t i = 0; i < 100; i++) native(BRT_EVENT_FOCUSED, 0, i);
+    native(BRT_EVENT_FOCUSED, 10, 5);
+    native(BRT_EVENT_ACTIVATED, 10, 5);
+    native(BRT_EVENT_FOCUSED, 10, 6);
+    assert(bread_app_poll(app, 0, &input) == 0);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_FOCUSED && e.screen == 0 && e.row == 99);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_FOCUSED && e.screen == 10 && e.row == 5);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_ACTIVATED);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_FOCUSED && e.row == 6);
+    assert(bread_app_event(app, &e) == 0);
+    assert(bread_app_pop(app, 10) == 0);
 
     /* A BREAD_SCREEN_MANUAL_BACK screen is parentless, so it must keep its Exit (can_back) for the
        app to get BACK; otherwise the firmware takes Exit there as leaving the app. A plain screen
@@ -110,7 +140,6 @@ int main(void) {
     assert(bread_app_push(app, 10, 0) == 0);
     assert(bread_app_value(app, 11, "Name", "", "OK", "Cancel", 0) == 0);
     queued_events[queued_count++] = (BrtEvent){ BRT_EVENT_ANSWERED, 11, 0, 1 };
-    BrtInput input;
     assert(bread_app_poll(app, 0, &input) == 0);
     assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_ANSWERED && e.screen == 11);
     assert(bread_app_top(app) == 10 && find(11) >= 0 && app->answered_count == 1);
@@ -160,7 +189,8 @@ class AppScreens(unittest.TestCase):
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('app screen tests passed', result.stdout)
-            self.assertIn('dropping the oldest events', result.stderr)
+            self.assertIn('dropping cursor moves and keys', result.stderr)
+            self.assertIn('37 widget events dropped', result.stderr)
 
 
 if __name__ == '__main__':
