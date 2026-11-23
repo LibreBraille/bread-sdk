@@ -965,18 +965,29 @@ struct BrtRuntime {
         return false;
     }
     /* Queue EVENT for brt_poll_event. A cursor move replaces the one still queued for the same
-     * container. Past 256 queued, the oldest cursor move or key is dropped (or this one, if it is
-     * either and there is none); other events are kept, up to a hard 4096. Drops are logged. */
+     * container. Past 256 queued, the oldest superseded cursor move, else the oldest key, else this
+     * event if it is a key, is dropped (and counted and logged); anything else is kept, up to a
+     * hard 4096. */
     void report(const BrtEvent &event) {
         std::lock_guard<std::mutex> lock(activated_mutex);
-        auto droppable = [](const BrtEvent &e) { return e.kind == BRT_EVENT_FOCUSED || e.kind == BRT_EVENT_KEY; };
         if (event.kind == BRT_EVENT_FOCUSED && !events.empty() && events.back().kind == BRT_EVENT_FOCUSED &&
             events.back().container == event.container) { events.back() = event; return; }
         if (events.size() >= 256) {
-            auto old = std::find_if(events.begin(), events.end(), droppable);
-            if (!events_dropped++) std::fputs("native host: event queue full; dropping cursor moves and keys\n", stderr);
+            auto stale = [&](std::vector<BrtEvent>::iterator at) {
+                if (at->kind != BRT_EVENT_FOCUSED) return false;
+                if (event.kind == BRT_EVENT_FOCUSED && event.container == at->container) return true;
+                return std::any_of(at + 1, events.end(), [&](const BrtEvent &later) {
+                    return later.kind == BRT_EVENT_FOCUSED && later.container == at->container; });
+            };
+            auto old = events.end();
+            for (auto at = events.begin(); at != events.end() && old == events.end(); ++at) if (stale(at)) old = at;
+            if (old == events.end())
+                old = std::find_if(events.begin(), events.end(), [](const BrtEvent &e) { return e.kind == BRT_EVENT_KEY; });
+            bool drop = old != events.end() || event.kind == BRT_EVENT_KEY || events.size() >= 4096;
+            if (drop && !events_dropped++)
+                std::fputs("native host: event queue full; dropping cursor moves and keys\n", stderr);
             if (old != events.end()) events.erase(old);
-            else if (droppable(event) || events.size() >= 4096) return;
+            else if (drop) return;
         }
         events.push_back(event);
     }

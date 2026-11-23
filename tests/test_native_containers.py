@@ -317,10 +317,17 @@ int main() {
     rt.report({BRT_EVENT_FOCUSED, 6, 1, 1});
     assert(rt.events.size() == 2 && rt.events[0].row == 299 && rt.events[1].container == 6);
     rt.events.clear();
+    rt.events_dropped = 0;
     for (uint32_t i = 0; i < 300; ++i) rt.report({BRT_EVENT_ACTIVATED, 0, i, 0});
+    assert(rt.events.size() == 300 && rt.events_dropped == 0);      // kept, and nothing counted
     rt.report({BRT_EVENT_KEY, 0, 1, 0});                           // full of must-keep: the key goes
-    assert(rt.events.size() == 300 && rt.events.back().row == 299);
+    assert(rt.events.size() == 300 && rt.events.back().row == 299 && rt.events_dropped == 1);
     rt.events.clear();
+    // A container's only cursor position outlives a flood of keys; the keys go first.
+    rt.report({BRT_EVENT_FOCUSED, 5, 3, 3});
+    for (uint32_t i = 0; i < 300; ++i) rt.report({BRT_EVENT_KEY, 0, i, 0});
+    assert(rt.events.size() == 256 && rt.events[0].kind == BRT_EVENT_FOCUSED && rt.events[0].row == 3);
+    rt.events.clear(); rt.events_dropped = 0;
 
     // An uncharacterized firmware refuses questions.
     rt.profile = unknown;
