@@ -35,7 +35,8 @@ class NativeWidgets(unittest.TestCase):
 /* 3.0.1's EnterValueContainer::setValue is non-const: only the _ZN name exists here. */
 extern "C" void fake_set_value(const void *, const std::string &, bool)
     __asm__("_ZN19EnterValueContainer8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb");
-extern "C" void fake_set_value(const void *, const std::string &, bool) {}
+static bool set_value_throws;
+extern "C" void fake_set_value(const void *, const std::string &, bool) { if (set_value_throws) throw std::bad_alloc(); }
 static int validated, discarded;
 static void *seen_container, *seen_prompt;
 static const std::wstring *seen_value;
@@ -146,6 +147,27 @@ int main() {
     assert(std::string(brt_error()) == "choice row unavailable for this firmware profile");
 
     runtime.root_node().texts.clear(); runtime.root_node().choices.clear();
+
+    // A value dialog's confirm keeps the value and answers 1; its cancel answers 0 even when
+    // putting the field back throws (it runs inside the firmware's close on the key thread).
+    runtime.libraries[0] = dlopen(nullptr, RTLD_NOW);
+    auto value = std::make_shared<BrtRuntime::Container>();
+    value->kind = BrtRuntime::ContainerKind::Value; value->id = 33; value->serial = 77;
+    value->parent = runtime.nodes.front();
+    value->native = Shared(new int(0), [](void *p) { delete static_cast<int*>(p); });
+    runtime.nodes.push_back(value);
+    runtime.events.clear();
+    runtime.value_confirmed(value, "kept");
+    assert(value->answer == "kept" && runtime.events.size() == 1 &&
+           runtime.events[0].kind == BRT_EVENT_ANSWERED && runtime.events[0].container == 33 && runtime.events[0].value == 1);
+    runtime.events.clear();
+    set_value_throws = true;
+    runtime.value_cancelled(value);
+    set_value_throws = false;
+    assert(runtime.events.size() == 1 && runtime.events[0].kind == BRT_EVENT_ANSWERED && runtime.events[0].value == 0);
+    runtime.events.clear();
+    runtime.nodes.pop_back();
+    runtime.libraries[0] = nullptr;
     BrtRuntime::instance = nullptr;
     // The value dialog's setter falls back to the non-const name (exported with -rdynamic).
     assert(BrtRuntime::value_setter(dlopen(nullptr, RTLD_NOW)) == fake_set_value);

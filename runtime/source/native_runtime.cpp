@@ -1963,6 +1963,31 @@ struct BrtRuntime {
             "_ZN19EnterValueContainer8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb"));
         return set;
     }
+    /* A value dialog's confirm and cancel std::functions. Both run inside the firmware's dialog
+     * code on the key thread, so nothing but thread cancellation may escape them, and both answer.
+     * Confirming keeps VALUE (a value that cannot be kept answers as a cancel). Cancelling puts the
+     * last confirmed value back in the field, which keeps what was typed, as text fields do. */
+    void value_confirmed(const std::weak_ptr<Container> &owner, const std::string &value) {
+        int32_t confirmed = 1;
+        try {
+            auto node = owner.lock();
+            if (!node) return;
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex); node->answer = value;
+        } catch (abi::__forced_unwind &) { throw; }
+        catch (...) { std::fputs("native host: value dialog answer lost\n", stderr); confirmed = 0; }
+        answer(owner, confirmed);
+    }
+    void value_cancelled(const std::weak_ptr<Container> &owner) {
+        try {
+            if (auto node = owner.lock()) {
+                std::string value;
+                { std::lock_guard<std::recursive_mutex> lock(ui_mutex); value = node->answer; }
+                if (auto set = value_setter(libraries[0])) set(node->native.get(), value, true);
+            }
+        } catch (abi::__forced_unwind &) { throw; }
+        catch (...) { std::fputs("native host: value dialog field not restored\n", stderr); }
+        answer(owner, 0);
+    }
     void create_value_now(uint64_t serial, uint32_t id, uint32_t parent, const std::string &label_text,
                           const std::string &initial, const std::string &confirm, const std::string &cancel, unsigned flags) {
         if (!profile->value_bytes) throw std::runtime_error("value dialog unavailable for this firmware profile");
@@ -1990,25 +2015,8 @@ struct BrtRuntime {
         std::weak_ptr<Container> owner = node;
         auto base = static_cast<char*>(p);
         *reinterpret_cast<std::function<void(const std::string&)>*>(base + profile->value_confirm) =
-            [this, owner](const std::string &value) {
-                auto node = owner.lock();
-                if (!node) return;
-                { std::lock_guard<std::recursive_mutex> lock(ui_mutex); node->answer = value; }
-                answer(owner, 1);
-            };
-        *reinterpret_cast<std::function<void()>*>(base + profile->value_cancel) = [this, owner] {
-            /* The field keeps what was typed: put back the last confirmed value, as text fields do.
-             * This runs inside the firmware's close() on the key thread, so nothing may escape it,
-             * and the dialog is answered whether or not the value could be put back. */
-            try {
-                if (auto node = owner.lock()) {
-                    std::string value;
-                    { std::lock_guard<std::recursive_mutex> lock(ui_mutex); value = node->answer; }
-                    if (auto set = value_setter(libraries[0])) set(node->native.get(), value, true);
-                }
-            } catch (...) {}
-            answer(owner, 0);
-        };
+            [this, owner](const std::string &value) { value_confirmed(owner, value); };
+        *reinterpret_cast<std::function<void()>*>(base + profile->value_cancel) = [this, owner] { value_cancelled(owner); };
         node->answer = initial;
         add_node(node);
     }
