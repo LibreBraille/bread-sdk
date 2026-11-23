@@ -15,7 +15,7 @@ struct BreadApp {
  /* Screens: stack[0] is the root (container 0); SURFACE_SCREEN marks the ones the app draws (the
   * root of a surface app, pushed surfaces). Events: a ring filled by bread_app_poll. */
  int widgets;struct {uint32_t id;unsigned flags;} stack[32];size_t depth;
- BreadEvent events[64];size_t event_read,event_count;int event_overflow;
+ BreadEvent events[64];size_t event_read,event_count,events_dropped;
  /* Value dialogs and forms answered by the last poll: kept until the next, to be read. */
  uint32_t answered[32];size_t answered_count;
 };
@@ -133,7 +133,12 @@ static void take(BreadApp *self,const BrtEvent *e){
    break;
   default:return;
  }
- if(self->event_count==64){self->event_overflow=1;return;}
+ /* Full (the app has not read events for a while): drop the oldest, so the newest -- what the
+  * user did last -- still arrive and the app keeps responding. Logged once per burst. */
+ if(self->event_count==64){
+  if(!self->events_dropped++)fprintf(stderr,"bread app: widget event queue full; dropping the oldest events\n");
+  self->event_read=(self->event_read+1)%64;self->event_count--;
+ }
  self->events[(self->event_read+self->event_count++)%64]=out;
 }
 /* Runtime events (activations, closes, answers): the first poll may wait MS. */
@@ -308,7 +313,9 @@ int bread_app_pop(BreadApp *self,uint32_t screen){
 uint32_t bread_app_top(BreadApp *self){return self?top(self):0;}
 int bread_app_event(BreadApp *self,BreadEvent *event){
  if(!self||!event)return -1;
- if(self->event_overflow){error("widget event queue overflow; restart application");return -1;}
+ if(self->events_dropped){
+  fprintf(stderr,"bread app: %zu widget events dropped\n",self->events_dropped);self->events_dropped=0;
+ }
  if(!self->event_count)return 0;
  *event=self->events[self->event_read];self->event_read=(self->event_read+1)%64;self->event_count--;return 1;
 }

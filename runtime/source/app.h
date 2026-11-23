@@ -130,7 +130,8 @@ uint32_t bread_app_top(BreadApp *);
 enum BreadEventKind{BREAD_EVENT_ACTIVATED=1,BREAD_EVENT_BACK,BREAD_EVENT_CLOSED,BREAD_EVENT_ANSWERED,BREAD_EVENT_FOCUSED,
  BREAD_EVENT_MENU,BREAD_EVENT_KEY,BREAD_EVENT_SYSTEM};
 typedef struct {enum BreadEventKind kind;uint32_t screen,row;int32_t value;} BreadEvent;
-/* 1 an event, 0 none. */
+/* 1 an event, 0 none. The queue holds 64 events: past that the oldest are dropped (and logged), so
+ * read them all after each poll. */
 int bread_app_event(BreadApp *,BreadEvent *);
 /* ROWS AND WIDGETS of a list screen (the widget root, or one from bread_app_push); see the
  * matching brt_* calls in native_runtime.h. Live: they apply to a showing screen at once. */
