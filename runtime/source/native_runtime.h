@@ -260,7 +260,8 @@ int brt_choice_value(BrtRuntime *, uint32_t container, uint32_t id);
  * status (progress, counts, state). Ids share the widget id space. BRT_STATUS_DIFF uses the
  * firmware's DiffPrompt (3.1 only; refused elsewhere): an update speaks and shows only the part
  * from the first changed word on ("46%" after "Downloading 45%"); focusing the row again speaks
- * it whole. It starts doing so once the row's speech has finished playing after it was shown. */
+ * it whole. Speaking only the changed part starts once the full text, spoken when the row was
+ * shown, has finished playing. */
 enum BrtStatusFlags { BRT_STATUS_DIFF = 1 };
 /* A progress row (the firmware's LoadingPrompt) in a list, for a background task: LABEL with, by
  * FLAGS (BRT_WAIT_PERCENT, BRT_WAIT_STEP as for brt_create_wait), a percentage and current step.

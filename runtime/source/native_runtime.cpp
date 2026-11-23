@@ -309,9 +309,13 @@ struct BrtRuntime {
      *   Surface   an empty Container whose keys and display the app takes while it is current
      * Closing returns to the parent, as Container::close() does. The firmware does that itself on
      * Exit for a Container with a parent; the runtime does it when a dialog is answered or
-     * dismissed. Closing does not destroy; the app does (brt_destroy_container). Every kind but
-     * questions is a plain Container sharing root_table, so keys, focus and text-field commits
-     * reach the same hooks. serial names one instance (applications may reuse ids). */
+     * dismissed. Closing does not destroy; the app does (brt_destroy_container). List, Surface,
+     * Message, AskChoice and Editor are plain Containers sharing root_table, so keys, focus and
+     * text-field commits reach the same hooks (the editor's MultilineEditPrompt has editor_table).
+     * Document and Wait have copies of their firmware vtables with the runtime's key hook (and,
+     * for Document, focus and paragraph hooks); Form has FormDialog's with root_table's hooks.
+     * Question and Value keep the firmware's vtables. serial names one instance (applications
+     * may reuse ids). */
     enum class ContainerKind { List, Message, AskChoice, Question, Document, Wait, Value, Form, Editor, Surface };
     struct Container {
         uint64_t serial = 0; uint32_t id = 0; ContainerKind kind = ContainerKind::List;
@@ -1342,7 +1346,8 @@ struct BrtRuntime {
         return p;
     }
     /* Clone the live, relocated ToggleValuePrompt vtable and override its activatePrompt slot
-     * (profile->activate_slot) with toggle_activate, the same technique install over BasicAction.
+     * (profile->activate_slot) with toggle_activate, as brt_open does for action rows with
+     * BasicAction's vtable (action_table).
      * Keep the class's own destructor slots so dispose(_,2) runs its real sized delete. Built once,
      * lazily, so apps that use no toggles never require the symbol. */
     void ensure_toggle() {
