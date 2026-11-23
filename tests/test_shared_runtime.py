@@ -44,6 +44,11 @@ class LockedDependency(unittest.TestCase):
                                      for p in destination.rglob('*') if p.is_file()})
             self.assertEqual((destination / 'source-lock.json').read_bytes(),
                              (DEPENDENCY / 'source-lock.json').read_bytes())
+            # The notice names the ABI app.h defines, as the lock does.
+            abi = importer.sdk_abi((DEPENDENCY / 'bread-app-runtime/source/app.h').read_bytes())
+            self.assertEqual(json.loads((destination / 'source-lock.json').read_text())['abi'], abi)
+            self.assertIn(f'runtime (ABI {abi}),', (destination / 'UPSTREAM.txt').read_text())
+            self.assertEqual((destination / 'UPSTREAM.txt').read_bytes(), (DEPENDENCY / 'UPSTREAM.txt').read_bytes())
 
     @unittest.skipUnless(os.name == 'posix', 'requires POSIX symlink fixtures')
     def test_refresh_rejects_symlinked_destination_and_children_before_deletion(self):
