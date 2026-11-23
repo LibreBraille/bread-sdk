@@ -15,7 +15,7 @@ struct BreadApp {
  /* stack[0] is the root (container 0), and SURFACE_SCREEN marks the screens the app draws (the
   * root of a surface app, pushed surfaces). events is a ring filled by bread_app_poll. */
  int widgets;struct {uint32_t id;unsigned flags;} stack[32];size_t depth;
- BreadEvent events[64];size_t event_read,event_count,events_dropped;
+ BreadEvent *events;size_t event_count,event_cap,events_dropped;
  /* Value dialogs and forms answered by the last poll. They are kept until the next poll so the app
   * can read them, together with the screen they returned to (a child keeps the native runtime from
   * destroying its parent). */
@@ -153,7 +153,17 @@ static void forget_answered(BreadApp *self){
  }
 }
 /* The K-th queued event, oldest first. */
-static BreadEvent *queued(BreadApp *self,size_t k){return &self->events[(self->event_read+k)%64];}
+static BreadEvent *queued(BreadApp *self,size_t k){return &self->events[k];}
+/* Whether queued event K is a cursor move that a later one for the same screen supersedes (OUT,
+ * the event being queued, included). */
+static int stale_focus(BreadApp *self,size_t k,const BreadEvent *out){
+ const BreadEvent *e=queued(self,k);
+ if(e->kind!=BREAD_EVENT_FOCUSED)return 0;
+ if(out->kind==BREAD_EVENT_FOCUSED&&out->screen==e->screen)return 1;
+ for(size_t j=k+1;j<self->event_count;j++)
+  if(queued(self,j)->kind==BREAD_EVENT_FOCUSED&&queued(self,j)->screen==e->screen)return 1;
+ return 0;
+}
 static void take(BreadApp *self,const BrtEvent *e){
  int i=e->kind==BRT_EVENT_SYSTEM?0:stacked(self,e->container);if(i<0)return; /* popped by the app meanwhile */
  BreadEvent out={BREAD_EVENT_ACTIVATED,e->container,e->row,e->value};
@@ -175,36 +185,34 @@ static void take(BreadApp *self,const BrtEvent *e){
   BreadEvent *last=queued(self,self->event_count-1);
   if(last->kind==BREAD_EVENT_FOCUSED&&last->screen==out.screen){*last=out;return;}
  }
- if(self->event_count==64){
-  /* Full: make room by dropping the oldest cursor move or key (gather stops before a queue full
-   * of anything else), never a close, answer, Exit or activation. Logged once per burst. */
+ if(self->event_count>=64){
+  /* 64 queued: drop the oldest superseded cursor move, else the oldest key, else this event if it
+   * is a key. Anything else is queued past 64 (closes, answers, Exit, activations, and each
+   * screen's latest cursor position), so nothing that changes what the app knows is lost. */
   long drop=-1;
-  for(int pass=0;pass<2&&drop<0;pass++){
-   enum BreadEventKind kind=pass?BREAD_EVENT_KEY:BREAD_EVENT_FOCUSED;
-   for(size_t k=0;k<self->event_count&&drop<0;k++)if(queued(self,k)->kind==kind)drop=(long)k;
+  for(size_t k=0;k<self->event_count&&drop<0;k++)if(stale_focus(self,k,&out))drop=(long)k;
+  for(size_t k=0;k<self->event_count&&drop<0;k++)if(queued(self,k)->kind==BREAD_EVENT_KEY)drop=(long)k;
+  if(drop>=0||out.kind==BREAD_EVENT_KEY){
+   if(!self->events_dropped++)fprintf(stderr,"bread app: widget event queue full; dropping cursor moves and keys\n");
+   if(drop<0)return;
+   memmove(queued(self,(size_t)drop),queued(self,(size_t)drop+1),(self->event_count-(size_t)drop-1)*sizeof *self->events);
+   self->event_count--;
   }
-  if(!self->events_dropped++)fprintf(stderr,"bread app: widget event queue full; dropping cursor moves and keys\n");
-  if(drop<0)return;
-  for(size_t k=(size_t)drop;k+1<self->event_count;k++)*queued(self,k)=*queued(self,k+1);
-  self->event_count--;
+ }
+ if(self->event_count==self->event_cap){
+  size_t cap=self->event_cap?self->event_cap*2:64;
+  BreadEvent *grown=realloc(self->events,cap*sizeof *grown);
+  if(!grown){fprintf(stderr,"bread app: out of memory; widget event lost\n");return;}
+  self->events=grown;self->event_cap=cap;
  }
  *queued(self,self->event_count++)=out;
 }
-/* Whether the queue can take another event: it has a free slot, or a cursor move or key to drop. */
-static int queue_room(BreadApp *self){
- if(self->event_count<64)return 1;
- for(size_t k=0;k<self->event_count;k++){
-  enum BreadEventKind kind=queued(self,k)->kind;
-  if(kind==BREAD_EVENT_FOCUSED||kind==BREAD_EVENT_KEY)return 1;
- }
- return 0;
-}
 /* Gather runtime events (activations, closes, answers). The first poll may wait MS. */
 static int gather(BreadApp *self,int ms){
- /* A queue full of events the app must see leaves the rest in the runtime for the next poll. */
- BrtEvent e;int r=0;
- while(queue_room(self)&&(r=brt_poll_event(self->native,ms,&e))==1){take(self,&e);ms=0;}
- return r<0?r:0;
+ /* Every event is taken now, so the screen stack never lags behind a close or an answer. */
+ BrtEvent e;int r;
+ while((r=brt_poll_event(self->native,ms,&e))==1){take(self,&e);ms=0;}
+ return r;
 }
 static int decode_text(BreadApp *self,BrtInput *input,const BrtState *state){
  if(input->kind!=BRT_INPUT_TEXT||input->value<0x2800||input->value>0x28ff)return 1;
@@ -377,7 +385,8 @@ int bread_app_event(BreadApp *self,BreadEvent *event){
   fprintf(stderr,"bread app: %zu widget events dropped\n",self->events_dropped);self->events_dropped=0;
  }
  if(!self->event_count)return 0;
- *event=self->events[self->event_read];self->event_read=(self->event_read+1)%64;self->event_count--;return 1;
+ *event=self->events[0];
+ memmove(self->events,self->events+1,--self->event_count*sizeof *self->events);return 1;
 }
 #define NATIVE(call) return self?failed(call):-1
 int bread_app_rows(BreadApp *self,uint32_t screen,const BrtRow *rows,size_t count){NATIVE(brt_set_rows(self->native,screen,rows,count));}
@@ -424,5 +433,5 @@ int bread_app_close(BreadApp *self){
   }
   int closed=brt_try_close(self->native);if(closed)return closed;
  }
- bread_view_free(self->view);bread_translation_close(self->translation);free(self);return 0;
+ bread_view_free(self->view);bread_translation_close(self->translation);free(self->events);free(self);return 0;
 }

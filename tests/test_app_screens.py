@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import unittest
 
+import sanitizers
+
 ROOT = Path(__file__).resolve().parents[1]
 
 PROGRAM = r'''
@@ -60,6 +62,7 @@ int brt_state(BrtRuntime *r, BrtState *s) { (void)r; memset(s, 0, sizeof *s); s-
 
 static BreadApp *fresh(void) {
     static BreadApp app;
+    free(app.events);
     memset(&app, 0, sizeof app);
     app.native = (BrtRuntime *)1; app.widgets = 1; app.depth = 1;
     app.seen_focused = app.seen_root = 1;          /* matches brt_state: polls report no change */
@@ -71,18 +74,39 @@ int main(void) {
     BreadEvent e;
 
     BrtInput input;
-    /* More events than the 64-event queue holds, none of them droppable: the rest wait in the
-       runtime and arrive, in order, at the next poll. Nothing is lost and reads never fail. */
+    /* More events than 64, none of them droppable: all are taken in one poll and arrive in order.
+       Nothing is lost and reads never fail. */
     BreadApp *app = fresh();
     for (uint32_t row = 0; row < 70; row++) native(BRT_EVENT_ACTIVATED, 0, row);
-    assert(bread_app_poll(app, 0, &input) == 0 && queued_count == 6);
-    for (uint32_t row = 0; row < 64; row++) {
+    assert(bread_app_poll(app, 0, &input) == 0 && queued_count == 0);
+    for (uint32_t row = 0; row < 70; row++) {
         assert(bread_app_event(app, &e) == 1);
         assert(e.kind == BREAD_EVENT_ACTIVATED && e.screen == 0 && e.row == row);
     }
     assert(bread_app_event(app, &e) == 0);
+
+    /* 64 unread activations, then an answer: the answer is taken at once, so the answered dialog
+       is off the stack and a screen pushed next goes over the root, not over the dead dialog. */
+    app = fresh();
+    assert(bread_app_value(app, 11, "Name", "", "OK", "Cancel", 0) == 0);
+    for (uint32_t row = 0; row < 64; row++) native(BRT_EVENT_ACTIVATED, 0, row);
+    native(BRT_EVENT_ANSWERED, 11, 1);
     assert(bread_app_poll(app, 0, &input) == 0 && queued_count == 0);
-    for (uint32_t row = 64; row < 70; row++) assert(bread_app_event(app, &e) == 1 && e.row == row);
+    assert(bread_app_top(app) == 0);
+    assert(bread_app_push(app, 12, 0) == 0 && live[find(12)].parent == 0);
+    for (uint32_t row = 0; row < 64; row++) assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_ACTIVATED);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_ANSWERED && e.screen == 11);
+    assert(bread_app_pop(app, 12) == 0 && destroy_failures == 0);
+    assert(bread_app_poll(app, 0, &input) == 0 && live_count == 0);
+
+    /* A screen's only cursor position survives a flood of keys: keys go first, and a cursor move
+       is dropped only when a later one for the same screen is queued. */
+    app = fresh();
+    native(BRT_EVENT_FOCUSED, 0, 7);
+    for (uint32_t i = 0; i < 100; i++) native(BRT_EVENT_KEY, 0, 1000 + i);
+    assert(bread_app_poll(app, 0, &input) == 0);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_FOCUSED && e.row == 7);
+    for (uint32_t i = 37; i < 100; i++) assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_KEY && e.row == 1000 + i);
     assert(bread_app_event(app, &e) == 0);
 
     /* An autorepeat flood of keys after an answer: the oldest keys go, the answer stays (an app
@@ -204,7 +228,7 @@ class AppScreens(unittest.TestCase):
             binary = Path(temporary) / 'screens'
             source.write_text(PROGRAM)
             program = Path(temporary) / 'screens.o'
-            subprocess.run(['gcc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I' + str(sdk), '-c',
+            subprocess.run(['gcc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', *sanitizers.flags(), '-I' + str(sdk), '-c',
                             str(source), '-o', str(program)], check=True)
             # Every other native, view or translator call app.c makes aborts if a case reaches it.
             undefined = subprocess.run(['nm', '-u', str(program)], capture_output=True, text=True,
@@ -213,8 +237,9 @@ class AppScreens(unittest.TestCase):
             stubs.write_text('#include <stdlib.h>\n' + ''.join(
                 f'void {name}(void) {{ abort(); }}\n' for name in undefined
                 if name.startswith(('brt_', 'bread_view_', 'bread_translation_'))))
-            subprocess.run(['gcc', str(program), str(stubs), '-o', str(binary)], check=True)
-            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            subprocess.run(['gcc', *sanitizers.flags(), str(program), str(stubs), '-o', str(binary)], check=True)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60,
+                                    env=sanitizers.ENVIRONMENT)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('app screen tests passed', result.stdout)
             self.assertIn('dropping cursor moves and keys', result.stderr)
