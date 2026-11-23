@@ -29,6 +29,9 @@ extern "C" void fake_unset_container(void *) __asm__("_ZN7BaseApp21unsetCurrentC
 extern "C" bool fake_focus_get(void *) { ++focus_get_calls; return true; }
 extern "C" bool fake_focus_args(void *, Args &) { ++focus_args_calls; return true; }
 extern "C" void fake_unset_container(void *) {}
+/* BaseApp::setCurrentContainer: the container becomes current and gets onFocus (slot 28), as the
+ * firmware's callOnFocus does. Defined after FakeApp. */
+extern "C" void fake_set_current(void *, void *, bool, bool) __asm__("_ZN7BaseApp19setCurrentContainerEP9Containerbb");
 extern "C" int app_argument(BrtRuntime *, const char *, char *, size_t);
 extern "C" const char *app_error(void);
 /* bread_app_poll on a BreadApp bound to runtime: -2 if it reported no
@@ -56,6 +59,7 @@ struct FakeApp {
     alignas(8) unsigned char root[256]{};
     alignas(8) unsigned char dialog_container[8]{};
     alignas(8) unsigned char screen_container[8]{};
+    alignas(8) unsigned char plain_container[8]{};   // an app dialog on the firmware's own vtable
     bool dialog = false;
     void *screen = nullptr;
     std::string nested; // delivered reentrantly inside the next resume, before its focus call
@@ -126,6 +130,12 @@ struct FakeApp {
     }
 };
 FakeApp *FakeApp::current;
+extern "C" void fake_set_current(void *, void *container, bool, bool) {
+    auto *fake = FakeApp::current;
+    fake->screen = container == fake->root ? nullptr : container;
+    void **vptr; std::memcpy(&vptr, container, sizeof vptr);
+    reinterpret_cast<void(*)(void*)>(vptr[28])(container);
+}
 
 static BrtRuntime *open_fixture(FakeApp &fake, const Profile *profile) {
     auto *runtime = new BrtRuntime;
@@ -246,12 +256,16 @@ static void screens(const Profile *profile) {
     char value[64];
     FakeApp fake(profile);
     BrtRuntime *runtime = open_fixture(fake, profile);
+    /* The app's screens share the root's vtable copy, so showing one (the runtime's set_current,
+     * as for a pushed screen) reaches the runtime's focus hook through BaseApp::setCurrentContainer. */
+    std::memcpy(fake.screen_container, fake.root, sizeof(void *));
     auto push = [&](BrtRuntime::ContainerKind kind) {
         auto node = std::make_shared<BrtRuntime::Container>();
         node->kind = kind; node->id = 7; node->serial = 100;
         node->native = Shared(fake.screen_container, [](void *) {});
-        runtime->nodes.push_back(node); fake.screen = fake.screen_container;
-        fake.refocus();                      // the pushed screen takes focus
+        runtime->nodes.push_back(node);
+        runtime->set_current(*node);
+        CHECK(fake.screen == fake.screen_container);
     };
     auto pop = [&] { runtime->nodes.pop_back(); fake.screen = nullptr; fake.refocus(); };
     fake.deliver("");
@@ -285,6 +299,25 @@ static void screens(const Profile *profile) {
     pop();
     CHECK(app_state_argument(runtime, "content", value, sizeof value) == 0);
     CHECK(get(runtime, "content", 0).empty());
+    /* Held, then the app shows its own dialog whose vtable is the firmware's (a question, a value
+     * dialog): no focus hook runs, and showing it delivers the argument. */
+    static std::array<void*, 32> plain{};
+    for (auto &slot : plain) slot = reinterpret_cast<void*>(other_slot);
+    void **plain_vptr = plain.data() + 2; std::memcpy(fake.plain_container, &plain_vptr, sizeof plain_vptr);
+    fake.dialog = true;
+    fake.deliver("content=/question.brf");
+    CHECK(app_state_argument(runtime, "content", value, sizeof value) == 0);
+    fake.dialog = false;
+    auto question = std::make_shared<BrtRuntime::Container>();
+    question->kind = BrtRuntime::ContainerKind::Question; question->id = 9; question->serial = 101;
+    question->native = Shared(fake.plain_container, [](void *) {});
+    runtime->nodes.push_back(question);
+    int hooked = root_focus_calls;
+    runtime->set_current(*question);
+    CHECK(root_focus_calls == hooked && fake.screen == fake.plain_container);
+    CHECK(app_state_argument(runtime, "content", value, sizeof value) == 1 && !std::strcmp(value, "/question.brf"));
+    pop();
+    CHECK(app_state_argument(runtime, "content", value, sizeof value) == 0);
     close_fixture(runtime);
 }
 

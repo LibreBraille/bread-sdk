@@ -1264,6 +1264,7 @@ struct BrtRuntime {
         void *now = current_container ? current_container(app) : nullptr;
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
         note_current(now);
+        deliver_argument();
     }
     /* What Container::close() does: make the parent current (the container stays, for the app to
      * show again or destroy), and report EVENT. The firmware does this itself on Exit in a

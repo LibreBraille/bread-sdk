@@ -35,7 +35,9 @@ int bread_app_state(BreadApp *,BrtState *);
  * change that follows the launch. This works whichever of the app's screens is on top (the
  * root, or a screen, dialog or surface it pushed). Only if a firmware screen that
  * is not the app's was showing does the argument wait for the change when focus returns to
- * one of the app's screens. Later focus changes, such as popping back to the root or
+ * one of the app's screens. The runtime sees that return at the next key or focus callback, or
+ * the app's next screen change; a firmware screen that closes itself on a timer is noticed at
+ * the next of those, as the state change is. Later focus changes, such as popping back to the root or
  * returning from a native dialog, report no argument. A relaunch, even with the same argument,
  * is a new focus change with the argument again. Returns 1 if it copied the NUL-terminated
  * value, 0 if there is no such key for this focus change (or the app is not focused), and -1 on
