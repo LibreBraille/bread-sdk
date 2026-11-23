@@ -82,6 +82,18 @@ int main(void) {
     assert(bread_app_event(app, &e) == 1 && e.row == 99);
     assert(bread_app_event(app, &e) == 0);
 
+    /* A BREAD_SCREEN_MANUAL_BACK screen is parentless, so it must keep its Exit (can_back) for the
+       app to get BACK; otherwise the firmware takes Exit there as leaving the app. A plain screen
+       closes to its parent and needs no such setting; the root's own setting is left alone. */
+    app = fresh();
+    assert(bread_app_push(app, 10, 0) == 0);
+    assert(live[find(10)].parent == 0 && !live[find(10)].can_back);
+    assert(bread_app_push(app, 11, BREAD_SCREEN_MANUAL_BACK) == 0);
+    assert(live[find(11)].parent == BRT_NO_PARENT && live[find(11)].can_back);
+    assert(bread_app_top(app) == 11);
+    assert(bread_app_pop(app, 11) == 0 && find(11) < 0 && bread_app_top(app) == 10);
+    assert(bread_app_pop(app, 10) == 0 && live_count == 0 && destroy_failures == 0);
+
     puts("app screen tests passed");
     return 0;
 }

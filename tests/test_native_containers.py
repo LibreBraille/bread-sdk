@@ -81,6 +81,7 @@ int main() {
     // Requests are validated when made; while a key is in flight they queue.
     rt.native_depth = 1;
     assert(brt_create_container(&rt, 5, BRT_NO_PARENT, "Settings") == 1);
+    assert(brt_set_can_back(&rt, 5, 1) == 1);                              // a just-requested root keeps Exit
     assert(brt_create_container(&rt, 5, 0, "Again") == -1);
     assert(std::string(brt_error()) == "duplicate container id");
     assert(brt_create_container(&rt, 6, 42, "Orphan") == -1);

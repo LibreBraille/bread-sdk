@@ -255,13 +255,13 @@ static uint32_t top(BreadApp *self){return self->stack[self->depth-1].id;}
 int bread_app_push(BreadApp *self,uint32_t screen,unsigned flags){
  if(!room(self))return -1;
  if(flags&~(unsigned)BREAD_SCREEN_MANUAL_BACK){error("invalid screen flags");return -1;}
- /* With a parent, the firmware itself closes the screen to it on Exit. Without, its Exit is the
-  * app's (BREAD_EVENT_BACK), and can_back keeps the firmware from also leaving the app for the
-  * device's main menu, as it would from a root that can't go back. */
+ /* With a parent, the firmware itself closes the screen to it on Exit. Without one it is a root
+  * like screen 0, whose Exit the firmware takes as leaving the app unless the list keeps it
+  * (can_back): kept, it arrives as BREAD_EVENT_BACK. The setting dies with the screen. */
  uint32_t parent=flags&BREAD_SCREEN_MANUAL_BACK?BRT_NO_PARENT:top(self);
  int created=brt_create_container(self->native,screen,parent,"bread screen");
- if(created>=0&&parent==BRT_NO_PARENT&&brt_set_can_back(self->native,screen,1)<0){
-  (void)brt_destroy_container(self->native,screen);created=-1;
+ if(created>=0&&(flags&BREAD_SCREEN_MANUAL_BACK)&&brt_set_can_back(self->native,screen,1)<0){
+  error(brt_error());(void)brt_destroy_container(self->native,screen);return -1;
  }
  return over(self,screen,flags,created);
 }
