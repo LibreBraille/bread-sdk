@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import tarfile
 
 BASE = Path(__file__).resolve().parent
-VERSION = '0.2-2'
+VERSION = '0.3-1'
 INIT = b'''#!/bin/sh
 # Bread menu extension: managed startup dispatcher.
 [ -f /opt/lib/bread-menuext/boot-hook ] || exit 0
@@ -37,17 +37,6 @@ def payload_files(library):
         prefix + 'bread-menu': ((BASE / 'package/bread-menu').read_bytes().replace(b'\r\n', b'\n'), 0o755),
         'etc/init.d/S61bread-menuext': (INIT, 0o755),
     }
-    for directory in sorted((BASE / 'package/patches').iterdir()):
-        manifest = (directory / 'manifest').read_text()
-        files[prefix + 'patches/' + directory.name + '/manifest'] = (manifest.encode(), 0o644)
-        for line in manifest.splitlines():
-            if not line or line.startswith('#'):
-                continue
-            for patch in line.split()[5:]:
-                name = patch.split(':', 1)[1]
-                # Hex is the source representation of our ARM instructions.
-                data = bytes.fromhex((directory / (name + '.hex')).read_text())
-                files[prefix + 'patches/' + directory.name + '/' + name] = (data, 0o644)
     return files
 
 
@@ -55,6 +44,7 @@ def build_ipk(library, output):
     files = payload_files(library)
     control = f'''Package: bread-menuext
 Version: {VERSION}
+Depends: bread-app-runtime (>= 0.3-4)
 Architecture: armv7-3.2
 Section: libs
 Priority: optional

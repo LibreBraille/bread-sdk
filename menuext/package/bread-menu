@@ -21,6 +21,8 @@
 #        error: the result is 0, 1, 2, 3 or 5.
 #
 # State (/opt/var/lib/bread-menu, mode 700):
+#   ids                         "<id> <app_id>": activity numbers allocated to entries without id=;
+#                               bread-menuext reads them
 #   env                         runtime, model and menu version the apps were built for
 #   apps/<service>/             activity app_id row files managed.1-3 conf installed
 #                               (without menu=: no row, files lines 1-2 empty, managed.3 only)
@@ -36,7 +38,8 @@
 # BREAD_MENU_TEST_PATH is put in front of PATH, only with --root or check, so
 # tests can run against BusyBox applets.
 # BREAD_MENU_FAIL_AFTER=N / BREAD_MENU_CRASH_AFTER=N inject a failure or a
-# kill -9 after N transaction steps, for tests.
+# kill -9 after N transaction steps, for tests. BREAD_MENU_ID_MAX lowers the
+# last allocated activity number, only with --root.
 set -u
 set -f
 umask 022
@@ -105,29 +108,27 @@ function number(s,   i, v) {
     return v
 }
 function label_ok(s) { return s != "" && length(s) <= 64 && s ~ /^[A-Za-z0-9 ._+()-]+$/ }
-function check(   v, list, rest, bar, item, n, seen, digits) {
+function check(   v, list, rest, bar, item, n, seen) {
     # parse_text: menu needs service, empty values, then check_entry, then extensions.
     if (hmenu && !hsvc) return "menu without service"
     if (hmenu && menu == "") return "bad menu"
     if (hsvc && svc == "") return "bad service"
-    v = number(id)
-    if (v < 100) return "id must be 100..65535"
-    idn = v ""
-    if (length(app) < 3 || length(app) > 96 || app !~ /^[A-Za-z0-9._-]+$/ || index(app, "com.humanware.") == 1) return "bad app_id"
-    # An org.bread. app_id ends in its canonical activity id.
-    if (index(app, "org.bread.") == 1) {
-        digits = ""
-        if (match(app, /[0-9]+$/)) digits = substr(app, RSTART)
-        if (digits != idn) return "org.bread. app_id must end in id"
+    # Without id= bread-menu sync allocates the activity number.
+    idn = ""
+    if ("id" in got) {
+        v = number(id)
+        if (v < 100) return "id must be 100..65535"
+        idn = v ""
+    }
+    if (length(app) > 96 || app !~ /^[A-Za-z0-9._-]+$/ || index(app, "com.humanware.") == 1) return "bad app_id"
+    if (idn != "" && idn + 0 >= 1000 && idn + 0 <= 1999) {
+        if (!(idn in reserved)) return "ids 1000-1999 are reserved for system apps"
+        if (app != reserved[idn]) return "id " idn " is reserved for " reserved[idn]
     }
     if (!label_ok(name)) return "bad name"
     if (hsvc) {
         if (hmenu && !label_ok(menu)) return "bad menu"
         if (length(svc) > 48 || svc !~ /^[a-z][a-z0-9_]*$/) return "bad service"
-        if (app != "org.bread.menutest." idn) {
-            if (hmenu) return "menu requires app_id org.bread.menutest.<id>"
-            return "service requires app_id org.bread.menutest.<id>"
-        }
     }
     if (ex == "" || length(ex) > 400 || substr(ex, 1, 1) != "/" || ex !~ "^[A-Za-z0-9 _./=:+,@%-]+$") return "bad exec"
     if (hmode) {
@@ -151,7 +152,15 @@ function check(   v, list, rest, bar, item, n, seen, digits) {
     }
     return ""
 }
-BEGIN { why = "" }
+BEGIN {
+    why = ""
+    # Activity numbers 1000-1999 belong to these system applications only (menuext.h reserved_ids).
+    reserved["1000"] = "org.librebraille.DevelopmentTools"
+    reserved["1001"] = "org.librebraille.PackageManager"
+    reserved["1002"] = "org.bread.menutest.1002"
+    reserved["1003"] = "org.bread.menutest.1003"
+    reserved["1004"] = "org.librebraille.BrailleShell"
+}
 why != "" { next }
 $0 == "" || substr($0, 1, 1) == "#" { next }
 {
@@ -327,7 +336,7 @@ swap_point() {
 recovering=0
 swap_state() {
     mkdir -p "$journal/prev" || return 1
-    for sw_part in apps menus env; do
+    for sw_part in apps menus env ids; do
         if [ ! -e "$journal/$sw_part.out" ]; then
             if [ -e "$state/$sw_part" ]; then mv "$state/$sw_part" "$journal/prev/$sw_part" || return 1; swap_point; fi
             : >"$journal/$sw_part.out" || return 1
@@ -536,6 +545,35 @@ if ! recover_journal; then
     report "journal discarded"
 fi
 
+# --- Cellshock's applications had org.bread. app_ids before 0.3-1.
+# Their registry files, both menus (also rows recovery wrote), activity
+# configurations and the tracked state are renamed in place, exactly those
+# values, menus first: then an interrupted run leaves no row sync would duplicate.
+rename_sed=
+for rn_pair in 1000:DevelopmentTools 1001:PackageManager 1004:BrailleShell; do
+    for rn_space in menutest app; do
+        rn_old="org[.]bread[.]$rn_space[.]${rn_pair%%:*}" rn_new=org.librebraille.${rn_pair#*:}
+        rename_sed="${rename_sed}s/^app_id=$rn_old\$/app_id=$rn_new/;s/^$rn_old\$/$rn_new/;s/<app id=\"$rn_old\"/<app id=\"$rn_new\"/g;"
+    done
+done
+rename_ids() {
+    # rename_ids FILE: 0 when unchanged or renamed.
+    [ -f "$1" ] && [ ! -L "$1" ] && grep -Eq 'org[.]bread[.](menutest|app)[.]100[014]' "$1" || return 0
+    rm -f "$1.bread-menu-new" && cp -p "$1" "$1.bread-menu-new" && sed "$rename_sed" "$1" >"$1.bread-menu-new" || { rm -f "$1.bread-menu-new"; return 1; }
+    if cmp -s "$1" "$1.bread-menu-new"; then rm -f "$1.bread-menu-new"; return 0; fi
+    mv -f "$1.bread-menu-new" "$1" || return 1
+    report "renamed app_id ${1#"$root"}"
+}
+if [ "$command" = sync ]; then
+    set +f
+    for rn_file in "$root/$root_menu" "$root/$user_menu" "$root"/mnt/profile/appsConfigs/*.xml \
+        "$state"/apps/*/app_id "$state"/apps/*/row "$state"/apps/*/managed.2 "$optreg"/*.conf "$etcreg"/*.conf; do
+        case "$rn_file" in "$optreg"/*|"$etcreg"/*) secure_path "$rn_file" || continue ;; "$root"/*) path_safe "${rn_file#"$root"/}" || continue ;; esac
+        rename_ids "$rn_file" || { say "cannot rename the app_ids in $rn_file"; break; }
+    done
+    set -f
+fi
+
 # --- Registry: kind|file|valid|why|id|app_id|exec|menu|service
 registry=$work/registry
 : >"$registry"
@@ -565,18 +603,73 @@ load_dir() {
             ld_valid=yes
             # load_registry keeps the first of two entries sharing an id or app_id.
             if awk -F'|' -v k="$ld_kind" -v id="$c_id" -v app="$c_app_id" \
-                '$1 == k && $3 == "yes" && ($5 == id || $6 == app) { f = 1 } END { exit !f }' "$registry"; then
+                '$1 == k && $3 == "yes" && (($5 != "" && $5 == id) || $6 == app) { f = 1 } END { exit !f }' "$registry"; then
                 ld_valid=dup
             fi
             printf '%s|%s|%s||%s|%s|%s|%s|%s\n' "$ld_kind" "$ld_name" "$ld_valid" "$c_id" "$c_app_id" "$c_exec" "$c_menu" "$c_service" >>"$registry"
         else
-            printf '%s|%s|no|%s||||||\n' "$ld_kind" "$ld_name" "$(printf %s "$c_why" | tr -d '|\n')" >>"$registry"
+            # Its app_id, if it names one, still holds its activity number.
+            ld_app=
+            [ -L "$ld_dir/$ld_name" ] || ld_app=$(sed -n 's/^app_id=\([A-Za-z0-9_.]*\)$/\1/p' "$ld_dir/$ld_name" 2>/dev/null | head -n 1)
+            printf '%s|%s|no|%s||%s||||\n' "$ld_kind" "$ld_name" "$(printf %s "$c_why" | tr -d '|\n')" "$ld_app" >>"$registry"
         fi
     done <"$work/names.sorted"
 }
+# Activity numbers: an entry without id= keeps the number it was allocated
+# until its registry file is gone (an unreadable registry keeps them all), else
+# gets the lowest free one in 2000..65535. An id= that another app holds is
+# refused, and /etc entries must have one: /opt may be missing in recovery.
+ids_awk='
+# Only well-formed table lines count, each number and app_id once, in the range.
+FILENAME == table {
+    if ($0 ~ /^[0-9][0-9]?[0-9]?[0-9]?[0-9]? [A-Za-z0-9._-]+$/) {
+        split($0, f, " "); v = f[1] + 0
+        if (v >= 2000 && v <= 65535 && !(v in seen) && !(f[2] in old)) { seen[v] = 1; old[f[2]] = v }
+    }
+    next
+}
+{ n++; for (i = 1; i <= 9; i++) r[n, i] = $i }
+END {
+    for (i = 1; i <= n; i++) {
+        if (r[i, 1] == "etc" && r[i, 3] == "yes" && r[i, 5] == "") { r[i, 3] = "no"; r[i, 4] = "system registry entries need id=" }
+        if (r[i, 3] == "dir") for (a in old) held[old[a]] = a
+    }
+    for (i = 1; i <= n; i++) if ((r[i, 6] in old) && (r[i, 3] != "yes" || r[i, 5] == "")) {
+        held[old[r[i, 6]]] = r[i, 6]
+        if (r[i, 3] == "yes") id[i] = old[r[i, 6]]
+    }
+    for (i = 1; i <= n; i++) if (r[i, 3] == "yes" && r[i, 5] != "") {
+        if ((r[i, 5] in held) && held[r[i, 5]] != r[i, 6]) { r[i, 3] = "no"; r[i, 4] = "id " r[i, 5] " is allocated to " held[r[i, 5]] }
+        else explicit[r[i, 5]] = 1
+    }
+    next_id = 2000
+    for (i = 1; i <= n; i++) if (r[i, 3] == "yes" && r[i, 5] == "" && !(i in id)) {
+        while (next_id <= last && ((next_id in held) || (next_id in explicit))) next_id++
+        if (next_id > last) { r[i, 3] = "no"; r[i, 4] = "no free activity number"; continue }
+        held[next_id] = r[i, 6]; id[i] = next_id
+    }
+    for (k in held) print k " " held[k] > ids
+    for (i = 1; i <= n; i++) {
+        if (i in id) r[i, 5] = id[i]
+        # Managed /opt entries are reported with the other invalid ones.
+        if (r[i, 3] == "no" && r[i, 4] ~ /^(id [0-9]+ is allocated|no free activity number|system registry)/ && !(r[i, 1] == "opt" && r[i, 9] != ""))
+            print "conf " r[i, 2] " invalid " r[i, 4] > refused
+        s = r[i, 1]; for (j = 2; j <= 9; j++) s = s "|" r[i, j]; print s
+    }
+}'
+: >"$work/ids"
+[ "$command" != purge ] || [ ! -f "$state/ids" ] || cp "$state/ids" "$work/ids" || fail 'cannot read the activity numbers'
 if [ "$command" = sync ]; then
     load_dir opt "$optreg"
     load_dir etc "$etcreg"
+    id_max=65535
+    [ -z "$root" ] || id_max=${BREAD_MENU_ID_MAX:-65535}
+    : >"$work/old-ids"
+    [ ! -f "$state/ids" ] || [ -L "$state/ids" ] || cp "$state/ids" "$work/old-ids" || fail 'cannot read the activity numbers'
+    awk -F'|' -v table="$work/old-ids" -v last="$id_max" -v ids="$work/ids.unsorted" -v refused="$work/refused" "$ids_awk" \
+        "$work/old-ids" "$registry" >"$registry.ids" && mv -f "$registry.ids" "$registry" || fail 'cannot allocate activity numbers'
+    if [ -f "$work/ids.unsorted" ]; then sort -n "$work/ids.unsorted" >"$work/ids"; fi
+    if [ -s "$work/refused" ]; then cat "$work/refused" >>"$work/report"; skipped=1; fi
     # The preload rejects the whole registry when /opt and /etc share an activity.
     if awk -F'|' '$3 == "yes" && $1 == "opt" { id[$5] = 1; app[$6] = 1 }
                  $3 == "yes" && $1 == "etc" { e_id[$5] = 1; e_app[$6] = 1 }
@@ -693,8 +786,10 @@ final_code() {
     fi
 }
 
+ids_same() { if [ -s "$work/ids" ] || [ -s "$state/ids" ]; then cmp -s "$work/ids" "$state/ids"; fi; }
+
 # Nothing managed and nothing to manage: the normal boot without apps.
-if [ ! -s "$work/desired" ] && [ ! -s "$work/tracked" ]; then
+if [ ! -s "$work/desired" ] && [ ! -s "$work/tracked" ] && ids_same; then
     code=$(final_code)
     if [ "$code" = 0 ]; then write_status 0 ok; elif [ "$code" = 5 ]; then write_status 5 require-unmet; else write_status "$code" skipped; fi
     exit "$code"
@@ -766,8 +861,9 @@ fi
 # --- Generation.
 
 gen_files() {
-    # gen_files DIR SERVICE DASH APP_ID EXEC
-    printf '#!/bin/sh\nexec %s\n' "$5" >"$1/1"
+    # gen_files DIR SERVICE DASH APP_ID EXEC [ACTIVITY]; integrate.sh's launcher had no ACTIVITY.
+    if [ -n "${6:-}" ]; then printf '#!/bin/sh\nexport BREAD_ACTIVITY=%s\nexec %s\n' "$6" "$5"
+    else printf '#!/bin/sh\nexec %s\n' "$5"; fi >"$1/1"
     printf '<version>%s</version>\n<app id="%s"><type>app</type><exec>bread-%s</exec></app>\n' "$env_menu" "$4" "$3" >"$1/2"
     cat >"$1/3" <<EOF
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
@@ -854,7 +950,7 @@ legacy_dir() {
 legacy_activity() { case "$1" in package_manager) echo 1001 ;; esac; }
 first_line() { la_value=; [ -f "$1" ] && [ ! -L "$1" ] && read -r la_value <"$1"; printf '%s' "$la_value"; }
 
-# adopt_legacy SERVICE DASH GENDIR ROW: 0 adopted (T set), 1 nothing legacy,
+# adopt_legacy SERVICE DASH ROW: 0 adopted (T set), 1 nothing legacy,
 # 2 not adoptable (a_why set). integrate.sh always wrote a row, so a conf
 # without menu= (empty ROW) is not adoptable.
 adopt_legacy() {
@@ -865,20 +961,24 @@ adopt_legacy() {
         || { a_why='unsafe legacy state'; a_word=conflict; return 2; }
     if [ ! -f "$al_dir/activity" ]; then a_why='legacy stock-slot integration; run its legacy-integrate.sh remove first'; a_word=legacy-pending; return 2; fi
     a_word=conflict
-    [ -n "$4" ] || { a_why='legacy integration has a menu row; the conf has no menu='; return 2; }
+    [ -n "$3" ] || { a_why='legacy integration has a menu row; the conf has no menu='; return 2; }
     [ "$(first_line "$al_dir/activity")" = "$(legacy_activity "$1")" ] && [ "$r_id" = "$(legacy_activity "$1")" ] \
         || { a_why='legacy activity differs'; return 2; }
     [ "$(first_line "$al_dir/runtime")" = "$env_runtime" ] && [ "$(first_line "$al_dir/model")" = "$env_model" ] \
         && [ "$(first_line "$al_dir/menu_version")" = "$env_menu" ] || { a_why='legacy integration was made for another firmware or model'; return 2; }
     [ "$(first_line "$al_dir/launcher")" = "bread-$2" ] || { a_why='legacy launcher differs'; return 2; }
+    # integrate.sh used the old app_id; a conf with the new one adopts it and then renames it.
+    al_app=org.bread.menutest.$r_id al_gen=$work/legacy-gen.$1
+    mkdir -p "$al_gen" || fail 'cannot prepare legacy adoption'
+    gen_files "$al_gen" "$1" "$2" "$al_app" "$r_exec"
     for al_n in 1 2 3; do
-        cmp -s "$al_dir/managed.$al_n" "$3/$al_n" || { a_why='legacy integration differs from the generated files'; return 2; }
+        cmp -s "$al_dir/managed.$al_n" "$al_gen/$al_n" || { a_why='legacy integration differs from the generated files'; return 2; }
     done
     T=$work/legacy.$1
     mkdir -p "$T" || fail 'cannot prepare legacy adoption'
     for al_n in 1 2 3; do cp "$al_dir/managed.$al_n" "$T/managed.$al_n" || fail 'cannot read legacy state'; done
-    printf '%s\n' "$4" >"$T/row"
-    printf '%s\n' "$r_app_id" >"$T/app_id"
+    printf '%s\n' "$(row_for "$al_app" "$1" "$r_menu")" >"$T/row"
+    printf '%s\n' "$al_app" >"$T/app_id"
     al_synth=0
     [ ! -f "$al_dir/absent.6" ] || al_synth=1
     a_legacy=$al_rel
@@ -913,12 +1013,12 @@ plan_app() {
     [ -n "$r_menu" ] || a_rows=0
     g=$work/gen/$S
     mkdir -p "$g" || fail 'cannot prepare generation'
-    gen_files "$g" "$S" "$dash" "$r_app_id" "$r_exec"
+    gen_files "$g" "$S" "$dash" "$r_app_id" "$r_exec" "$r_id"
     [ "$a_rows" = 0 ] || R=$(row_for "$r_app_id" "$S" "$r_menu")
     if is_tracked "$S"; then
         a_tracked=1; T=$state/apps/$S
     else
-        adopt_legacy "$S" "$dash" "$g" "$R"
+        adopt_legacy "$S" "$dash" "$R"
         case $? in
             0) a_tracked=1 ;;
             2) if [ "$a_word" = legacy-pending ]; then report "app $S legacy-pending $a_why"
@@ -1149,8 +1249,8 @@ fi
 # --- Decide.
 
 state_same() {
-    ss_a=$(cd "$state" && find apps menus env -type f 2>/dev/null | sort)
-    ss_b=$(cd "$work/next" && find apps menus env -type f 2>/dev/null | sort)
+    ss_a=$(cd "$state" && find apps menus env ids -type f 2>/dev/null | sort)
+    ss_b=$(cd "$work/next" && find apps menus env ids -type f 2>/dev/null | sort)
     [ "$ss_a" = "$ss_b" ] || return 1
     old_ifs=$IFS
     IFS='
@@ -1161,6 +1261,7 @@ state_same() {
     IFS=$old_ifs
 }
 
+[ ! -s "$work/ids" ] || cp "$work/ids" "$work/next/ids" || fail 'cannot stage the activity numbers'
 code=$(final_code)
 word=ok
 [ "$code" = 0 ] || word=${env_word:-skipped}

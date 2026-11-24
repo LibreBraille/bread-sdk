@@ -4,55 +4,20 @@
 # Brings up baker and appmenu with the unlimited-menu changes WITHOUT modifying
 # the firmware on disk. Everything is assembled in /run (tmpfs) and bind-mounted
 # over the stock paths, so booting without this hook — or after `stop` — is fully
-# stock. Two mechanisms are combined:
-#
-#   * Binary patches (per-firmware, from patches/<product>_<version>/manifest):
-#     a stock copy is taken, our patch bytes are applied at fixed offsets, the
-#     result hash is verified, and the copy is bind-mounted. libBaseApp resolves
-#     our org.bread.menutest.* app_ids -> numeric ids; appmenu delegates those
-#     ids to baker at launch. Only our bytes ship; vendor binaries stay on-device.
-#   * LD_PRELOAD (bread-menuext.so): injects baker's activity exec map so baker
-#     can launch our ids. baker and appmenu run through a preload wrapper.
-#     The stock file manager is wrapped too (never patched), but only when its
-#     hash is one the preload pins; it then opens registry-claimed file types.
-#
-# If anything does not match (unknown firmware, wrong hash, copy/patch failure),
-# that piece falls back to stock and the device still boots.
+# stock. baker and appmenu run through an LD_PRELOAD wrapper (bread-menuext.so),
+# which adds the registry's activities to their maps. The stock file manager is
+# wrapped too, but only when its hash is one the preload pins; it then opens
+# registry-claimed file types. The preload stays inert in executables it does
+# not pin, so unknown firmware stays stock.
 lib=/opt/lib/bread-menuext/bread-menuext.so
 run=/run/bread-menuext
-patches=/opt/lib/bread-menuext/patches
 # Stock /usr/bin/filemanager builds pinned in menuext.cpp (NLS 3.0.1, NLS 3.1.0, 2.6).
 filemanager_sha='03afe62d19eda785807ae716c45e43629a93c327c816713fc826c073d33554f4
 2e1ac52c67d789e5f789af281dc1b4da0b18edcd12386856df1c68fb033148f1
 654f7090728f71162d962fe68bcaaee24b200239dbd1738fb0f23d2e6351e189'
 log() { logger -t bread-menuext "$*" 2>/dev/null || :; }
 
-fw_dir() {
-    read -r product version _ < /etc/sw-versions 2>/dev/null || return 1
-    d=$patches/${product}_${version}
-    [ -f "$d/manifest" ] && echo "$d"
-}
-
 is_bound() { grep -q " $1 " /proc/mounts 2>/dev/null; }
-
-# apply_one PDIR NAME TARGET KIND SRCSHA RESSHA SPEC...   -> echoes patched copy
-apply_one() {
-    pdir=$1 name=$2 target=$3 kind=$4 srcsha=$5 ressha=$6; shift 6
-    [ -f "$target" ] || { log "$name: target missing"; return 1; }
-    got=$(sha256sum "$target" 2>/dev/null | cut -d' ' -f1)
-    [ "$got" = "$srcsha" ] || { log "$name: hash $got != expected; stock"; return 1; }
-    out=$run/patched/$name
-    cp "$target" "$out.tmp" || return 1
-    for spec in "$@"; do
-        spec=$(printf %s "$spec" | tr -d '\r')   # tolerate CRLF manifests
-        off=${spec%%:*}; file=${spec#*:}
-        dd if="$pdir/$file" of="$out.tmp" bs=1 seek="$((off))" conv=notrunc 2>/dev/null \
-            || { rm -f "$out.tmp"; log "$name: dd failed"; return 1; }
-    done
-    res=$(sha256sum "$out.tmp" 2>/dev/null | cut -d' ' -f1)
-    [ "$res" = "$ressha" ] || { log "$name: result $res != $ressha; stock"; rm -f "$out.tmp"; return 1; }
-    chmod 755 "$out.tmp"; mv -f "$out.tmp" "$out"; echo "$out"
-}
 
 case "$1" in
     start)
@@ -85,29 +50,11 @@ case "$1" in
             /bin/sh /opt/lib/bread-menuext/bread-menu sync --boot </dev/null >/dev/null 2>&1 \
                 || log "menu sync exited $?; see /tmp/bread-menuext.sync.status"
         fi
-        mkdir -p "$run/bin" "$run/patched" || exit 0
-        chmod 755 "$run" "$run/bin" "$run/patched"
+        mkdir -p "$run/bin" || exit 0
+        chmod 755 "$run" "$run/bin"
 
-        patched_appmenu=''
-        pdir=$(fw_dir) || log 'no patch set for this firmware; menu resolution stays stock'
-        if [ -n "${pdir:-}" ]; then
-            while read -r name target kind srcsha ressha rest; do
-                case "$name" in ''|\#*) continue ;; esac
-                out=$(apply_one "$pdir" "$name" "$target" "$kind" "$srcsha" "$ressha" $rest) || continue
-                case "$kind" in
-                    lib)
-                        is_bound "$target" || mount --bind "$out" "$target" \
-                            || log "cannot bind $target; stays stock"
-                        ;;
-                    exec)
-                        [ "$name" = appmenu ] && patched_appmenu=$out
-                        ;;
-                esac
-            done < "$pdir/manifest"
-        fi
-
-        # Preload-wrap baker and appmenu; appmenu execs its patched copy if built.
-        # filemanager is wrapped only when the stock binary is a pinned build.
+        # Preload-wrap baker and appmenu; filemanager only when the stock binary
+        # is a pinned build.
         for name in baker appmenu filemanager; do
             target=/usr/bin/$name wrapper=$run/wrap-$name copy=$run/bin/$name
             if [ -f "$wrapper" ] && cmp -s "$target" "$wrapper"; then continue; fi
@@ -118,12 +65,8 @@ case "$1" in
                     *) log "filemanager ${got:-missing} not pinned; stays stock"; continue ;;
                 esac
             fi
-            if [ "$name" = appmenu ] && [ -n "$patched_appmenu" ]; then
-                copy=$patched_appmenu
-            else
-                cp -p "$target" "$copy.new" && cmp -s "$target" "$copy.new" && mv -f "$copy.new" "$copy" \
-                    || { rm -f "$copy.new"; log "cannot copy $target; $name stays stock"; continue; }
-            fi
+            cp -p "$target" "$copy.new" && cmp -s "$target" "$copy.new" && mv -f "$copy.new" "$copy" \
+                || { rm -f "$copy.new"; log "cannot copy $target; $name stays stock"; continue; }
             printf '#!/bin/sh\nLD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}%s"\nexport LD_PRELOAD\nexec %s "$@"\n' \
                 "$lib" "$copy" >"$wrapper"
             chmod 755 "$wrapper"
@@ -136,9 +79,8 @@ case "$1" in
                 umount "/usr/bin/$name" 2>/dev/null || :
             fi
         done
-        for t in /usr/lib/libBaseApp.so; do
-            is_bound "$t" && umount "$t" 2>/dev/null || :
-        done
+        # Earlier versions bound a patched libBaseApp.
+        is_bound /usr/lib/libBaseApp.so && umount /usr/lib/libBaseApp.so 2>/dev/null || :
         ;;
 esac
 exit 0

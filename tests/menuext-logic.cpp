@@ -168,10 +168,10 @@ static std::string why_of(const std::string &text) {
 }
 
 static void registry() {
-    const std::string base = "id=1100\napp_id=org.example.app\nname=app\nexec=/opt/bin/app\n",
-                      managed = "id=1100\napp_id=org.bread.menutest.1100\nname=app\nexec=/opt/bin/app --x\n";
+    const std::string base = "id=2100\napp_id=org.example.app\nname=app\nexec=/opt/bin/app\n",
+                      managed = "id=2100\napp_id=com.example.notes\nname=app\nexec=/opt/bin/app --x\n";
     Entry e; std::string why;
-    CHECK(parse_text("# c\n\n" + base + "extensions=.MD\n", e, why) && e.id == 1100 && e.app_id == "org.example.app" &&
+    CHECK(parse_text("# c\n\n" + base + "extensions=.MD\n", e, why) && e.id == 2100 && e.app_id == "org.example.app" &&
           e.name == "app" && e.exec == "/opt/bin/app " && e.extensions == std::vector<std::string>{".md"} && e.menu.empty());
     CHECK(parse_text(managed + "menu=My App (2)\nservice=my_app2", e, why) && e.menu == "My App (2)" && e.service == "my_app2");
     CHECK(why_of(managed + "service=a\nmenu=a\n") == "ok");                                   // any order
@@ -184,37 +184,42 @@ static void registry() {
     CHECK(why_of(managed + "service=\n") == "bad service");
     CHECK(why_of(managed + "service=A\n") == "bad service");
     CHECK(why_of(managed + "service=a\nservice=a\n") == "duplicate key service");
-    CHECK(why_of(base + "service=a\n") == "service requires app_id org.bread.menutest.<id>");
-    CHECK(why_of("id=1100\napp_id=org.bread.x.1100\nname=a\nexec=/a\nservice=a\n") ==
-          "service requires app_id org.bread.menutest.<id>");
     CHECK(why_of(managed + "menu=\nservice=a\n") == "bad menu");
     CHECK(why_of(managed + "menu=a;b\nservice=a\n") == "bad menu");
     for (const char *bad : {"", "A", "1a", "_a", "a-b", "a.b", "a b", "aB", "a\r"})
         CHECK(why_of(managed + "menu=a\nservice=" + bad + "\n") == "bad service");
     CHECK(why_of(managed + "menu=a\nservice=" + std::string(49, 'a') + "\n") == "bad service");
-    for (const char *key : {"id=1100", "app_id=org.example.app", "name=x", "exec=/x", "extensions=.a", "extensions_mode=override"})
+    for (const char *key : {"id=2100", "app_id=org.example.app", "name=x", "exec=/x", "extensions=.a", "extensions_mode=override"})
         CHECK(why_of(base + "extensions=.b\nextensions_mode=fallback\n" + key + "\n") == "duplicate key " + std::string(key).substr(0, std::string(key).find('=')));
     CHECK(why_of(managed + "menu=a\nservice=a\nmenu=a\n") == "duplicate key menu");
     CHECK(why_of(managed + "menu=a\nservice=a\nservice=a\n") == "duplicate key service");
     CHECK(why_of(base + "bogus=1\n") == "unknown key bogus");
     CHECK(why_of(base + "no equals\n") == "malformed line");
     CHECK(why_of(base + std::string("name=a\0b\n", 9)) == "NUL byte");
-    // org.bread. app_ids end in the canonical id; other prefixes are free.
-    CHECK(why_of("id=01100\napp_id=org.bread.menutest.1100\nname=a\nexec=/a\n") == "ok");
-    CHECK(why_of("id=1100\napp_id=org.bread.x1100\nname=a\nexec=/a\n") == "ok");
-    CHECK(why_of("id=1100\napp_id=org.bread.menutest.1101\nname=a\nexec=/a\n") == "org.bread. app_id must end in id");
-    CHECK(why_of("id=1100\napp_id=org.bread.menutest.01100\nname=a\nexec=/a\n") == "org.bread. app_id must end in id");
-    CHECK(why_of("id=1100\napp_id=org.bread.menutest.11100\nname=a\nexec=/a\n") == "org.bread. app_id must end in id");
-    CHECK(why_of("id=1100\napp_id=org.bread.menutest\nname=a\nexec=/a\n") == "org.bread. app_id must end in id");
-    CHECK(why_of("id=1100\napp_id=org.bread.\nname=a\nexec=/a\n") == "org.bread. app_id must end in id");
-    CHECK(why_of("id=1100\napp_id=org.example.menutest.1101\nname=a\nexec=/a\n") == "ok");
-    CHECK(why_of("id=1100\napp_id=org.breadx.1101\nname=a\nexec=/a\n") == "ok");
-    CHECK(why_of("id=1100\napp_id=org.example.01\nname=a\nexec=/a\n") == "ok");
-    // A menu entry's app_id is exactly org.bread.menutest.<id>.
-    CHECK(why_of(base + "menu=a\nservice=a\n") == "menu requires app_id org.bread.menutest.<id>");
-    CHECK(why_of("id=1100\napp_id=org.bread.x.1100\nname=a\nexec=/a\nmenu=a\nservice=a\n") ==
-          "menu requires app_id org.bread.menutest.<id>");
-    CHECK(why_of("id=01100\napp_id=org.bread.menutest.1100\nname=a\nexec=/a\nmenu=a\nservice=a\n") == "ok");
+    // app_id: 1-96 of letters, digits and ._-, outside com.humanware.; any one may have a menu.
+    CHECK(why_of(base + "menu=a\nservice=a\n") == "ok");
+    for (const std::string &good : std::initializer_list<std::string>{"org.example.app", "com.example.Notes", "a", "ab", "org.ex-ample.a",
+                                                                      "org.bread.menutest.1002", "org.bread.app.2100", "com.humanwarex", std::string(96, 'c')})
+        CHECK(why_of("id=2100\napp_id=" + good + "\nname=a\nexec=/a\nmenu=a\nservice=a\n") == "ok");
+    for (const std::string &bad : std::initializer_list<std::string>{"", "org.example.a b", "org/example", "org.example;x", "com.humanware.clock",
+                                                                     "com.humanware.", std::string(97, 'c')})
+        CHECK(why_of("id=2100\napp_id=" + bad + "\nname=a\nexec=/a\n") == "bad app_id");
+    // 1000-1999 belong to the system applications in reserved_ids.
+    for (auto &r : reserved_ids)
+        CHECK(why_of("id=" + std::to_string(r.id) + "\napp_id=" + r.app_id + "\nname=a\nexec=/a\nmenu=a\nservice=a\n") == "ok");
+    CHECK(why_of("id=1001\napp_id=com.example.pm\nname=a\nexec=/a\n") == "id 1001 is reserved for org.librebraille.PackageManager");
+    CHECK(why_of("id=1500\napp_id=com.example.x\nname=a\nexec=/a\n") == "ids 1000-1999 are reserved for system apps");
+    CHECK(why_of("id=1999\napp_id=com.example.x\nname=a\nexec=/a\n") == "ids 1000-1999 are reserved for system apps");
+    CHECK(why_of("id=999\napp_id=com.example.x\nname=a\nexec=/a\n") == "ok");
+    CHECK(why_of("id=2000\napp_id=com.example.x\nname=a\nexec=/a\n") == "ok");
+    // Without id= the number is the one bread-menu sync allocated (0 until looked up).
+    CHECK(parse_text("app_id=com.example.notes\nname=a\nexec=/a\nmenu=a\nservice=a\n", e, why) && e.id == 0);
+    CHECK(why_of("id=02100\napp_id=com.example.notes\nname=a\nexec=/a\n") == "ok");
+    for (const char *id : {"", "99", "65536", "x"})
+        CHECK(why_of(std::string("id=") + id + "\napp_id=com.example.notes\nname=a\nexec=/a\n") == "id must be 100..65535");
+    // Baker's exec value tells the application its number.
+    e.id = 2000; e.exec = "/opt/bin/bread-app-run /opt/lib/notes/notes ";
+    CHECK(launch_command(e) == "BREAD_ACTIVITY=2000 /opt/bin/bread-app-run /opt/lib/notes/notes ");
 }
 
 // Parity harness: "menuext-logic check FILE" prints "ok" (exit 0) or
@@ -235,6 +240,12 @@ static int check_file(const char *path) {
 
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "check")) return check_file(argv[2]);
+    // Fuzzing: one verdict line per file, and the entries the preload would load from DIR.
+    if (argc >= 2 && !strcmp(argv[1], "check-all")) { for (int i = 2; i < argc; ++i) check_file(argv[i]); return 0; }
+    if (argc == 3 && !strcmp(argv[1], "load")) {
+        for (auto &e : load_registry(argv[2])) printf("%u %s\n", e.id, e.app_id.c_str());
+        return 0;
+    }
     struct { const char *name; void (*run)(); } groups[] = {
         {"extensions", extensions}, {"mode", mode}, {"claims", claims}, {"inject", inject}, {"launch", launch}, {"pins", pins},
         {"registry", registry},

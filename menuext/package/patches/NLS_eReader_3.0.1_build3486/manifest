@@ -1,5 +1,0 @@
-# bread-menuext patch manifest - NLS_eReader 3.0.1_build3486
-# DERIVED but NOT yet validated on 3.0.1 hardware (dev device is 3.1).
-#   <name> <target> <kind> <src-sha256> <result-sha256> <off>:<bytes-file> ...
-libBaseApp /usr/lib/libBaseApp.so lib f1737d8912db4367c478fbb0eda4045f41b524323eade9c18f21dc1f83853bc0 e4ed258f7be7d2753ed50a99827f7042c1f5e8bbcc1566c24a7c153c9fdd7a8e 0xd56be:libBaseApp-0xe56be.bin 0xdc1de:libBaseApp-0xec1de.bin
-appmenu /usr/bin/appmenu exec a49271d04096438c75fb0c7e6c1eef1eda2512fd8496b5c7f50221febbca568b 1c6183bcd449bcdcdf075c592d04796fc348ab562d82312363c52235fe042755 0x3efc0:appmenu-0x4efc0.bin 0x3f284:appmenu-0x4f284.bin

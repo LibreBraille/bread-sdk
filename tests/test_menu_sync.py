@@ -8,6 +8,7 @@ with ROOT/proc/mounts or BREAD_MENU_MOUNTS.
 import atexit
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -46,22 +47,27 @@ LEGACY = {
 LEGACY_STOCK = FIXTURES / 'legacy-package-manager-stock-integrate.sh'
 MENU = ('<version>0.60</version>\n<appmenu>\n<product id="_APHQT40">\n'
         '<app id="com.humanware.clock"/>\n</product>\n</appmenu>\n')
-PM = ('id=1001\napp_id=org.bread.menutest.1001\nname=package manager\n'
+PM = ('id=1001\napp_id=org.librebraille.PackageManager\nname=package manager\n'
       'exec=/opt/bin/bread-app-run /opt/lib/package-manager/package-manager --daemon\n'
       'menu=package manager\nservice=package_manager\n')
-BS = ('id=1004\napp_id=org.bread.menutest.1004\nname=braille shell\n'
+BS = ('id=1004\napp_id=org.librebraille.BrailleShell\nname=braille shell\n'
       'exec=/opt/bin/bread-app-run /opt/lib/braille-shell/braille-shell --daemon\n'
       'menu=braille shell\nservice=braille_shell\n')
+PM_APP, BS_APP = 'org.librebraille.PackageManager', 'org.librebraille.BrailleShell'
+# The app_id Braille Shell had before bread-menuext 0.3-1.
+IDS = 'opt/var/lib/bread-menu/ids'
 # Braille Shell as shipped: service= without menu=, so only its D-Bus policy.
 BS_SERVICE = BS.replace('menu=braille shell\n', '')
+# Braille Shell's entry under a number outside the reserved block, for other app_ids.
+BS2 = BS.replace('id=1004', 'id=2004')
 BS_POLICY = ('<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"\n'
              ' "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">\n<busconfig>\n'
              '  <policy user="root">\n    <allow own="com.humanware.app.braille_shell"/>\n'
              '    <allow send_destination="com.humanware.app.braille_shell"/>\n'
              '    <allow receive_sender="com.humanware.app.braille_shell"/>\n  </policy>\n</busconfig>\n')
-PM_ROW = ('<app id="org.bread.menutest.1001" xml="package_manager.xml" name="package manager" '
+PM_ROW = ('<app id="org.librebraille.PackageManager" xml="package_manager.xml" name="package manager" '
           'locName="package manager" active="true" optional="true" switchToOnBoot="false" bootFlags="3"/>')
-BS_ROW = ('<app id="org.bread.menutest.1004" xml="braille_shell.xml" name="braille shell" '
+BS_ROW = ('<app id="org.librebraille.BrailleShell" xml="braille_shell.xml" name="braille shell" '
           'locName="braille shell" active="true" optional="true" switchToOnBoot="false" bootFlags="3"/>')
 GENERATED = {
     'braille_shell': ('usr/bin/bread-braille-shell', 'mnt/profile/appsConfigs/braille_shell.xml',
@@ -183,7 +189,7 @@ class SyncBase(unittest.TestCase):
             self.assertFalse(self.exists(relative), relative)
         self.assertFalse(self.exists(f'{STATE}/apps/{service}'))
 
-    def assert_policy_only(self, service='braille_shell', app_id='org.bread.menutest.1004'):
+    def assert_policy_only(self, service='braille_shell', app_id='org.librebraille.BrailleShell'):
         launcher, config, policy = GENERATED[service]
         self.assertFalse(self.exists(launcher), launcher)
         self.assertFalse(self.exists(config), config)
@@ -205,9 +211,10 @@ class Install(SyncBase):
         self.assert_installed('package_manager', PM_ROW)
         self.assert_installed('braille_shell', BS_ROW)
         self.assertEqual(self.read('usr/bin/bread-braille-shell'),
-                         '#!/bin/sh\nexec /opt/bin/bread-app-run /opt/lib/braille-shell/braille-shell --daemon\n')
+                         '#!/bin/sh\nexport BREAD_ACTIVITY=1004\n'
+                         'exec /opt/bin/bread-app-run /opt/lib/braille-shell/braille-shell --daemon\n')
         self.assertEqual(self.read('mnt/profile/appsConfigs/braille_shell.xml'),
-                         '<version>0.60</version>\n<app id="org.bread.menutest.1004"><type>app</type>'
+                         '<version>0.60</version>\n<app id="org.librebraille.BrailleShell"><type>app</type>'
                          '<exec>bread-braille-shell</exec></app>\n')
         # Sorted conf names: braille-shell.conf before package-manager.conf, both before the clock.
         lines = self.read('mnt/profile/appmenu.xml').splitlines()
@@ -255,6 +262,35 @@ class Install(SyncBase):
             self.assertIn(row, self.read(menu).splitlines())
             self.assertNotIn(BS_ROW, self.read(menu).splitlines())
         self.assertIn('app braille_shell updated', self.status())
+
+    @each_shell
+    def test_an_older_app_id_keeps_working_until_its_package_renames_it(self):
+        self.conf('package-manager.conf', PM)
+        self.conf('braille-shell.conf', BS2)
+        self.sync()
+        # What bread-menuext 0.2-3 generated and recorded for the old name.
+        for path in [*(self.root / 'mnt/profile').rglob('*.xml'), *(self.root / STATE / 'apps').rglob('*'),
+                     self.root / APPS_D / 'braille-shell.conf']:
+            if path.is_file():
+                path.write_text(path.read_text().replace(BS_APP, 'org.bread.app.2004'))
+        before = self.contents()
+        self.sync()
+        self.assertIn('app braille_shell ok', self.status())
+        self.assertEqual(self.contents(), before)
+        # The package ships its own name: the rows and configuration it owns follow.
+        self.conf('braille-shell.conf', BS)
+        self.sync()
+        self.assert_installed('braille_shell', BS_ROW)
+        self.assert_installed('package_manager', PM_ROW)
+        for menu in ('mnt/profile/appmenu.xml', 'mnt/profile/userprofile/appmenu.xml'):
+            self.assertNotIn('org.bread.', self.read(menu), menu)
+        self.assertEqual(self.read('mnt/profile/appsConfigs/braille_shell.xml'),
+                         '<version>0.60</version>\n<app id="org.librebraille.BrailleShell"><type>app</type>'
+                         '<exec>bread-braille-shell</exec></app>\n')
+        self.assertIn('app braille_shell updated', self.status())
+        snapshot = self.snapshot()
+        self.sync()
+        self.assertEqual(self.snapshot(), snapshot)
 
     @each_shell
     def test_reflashed_files_are_recreated(self):
@@ -314,7 +350,7 @@ class Removal(SyncBase):
         self.assertEqual(launcher.read_text(), '#!/bin/sh\nexec my-own-shell\n')
         self.assertIn('preserving changed file', result.stderr)
         self.assertFalse(self.exists('mnt/profile/appsConfigs/braille_shell.xml'))
-        self.assertNotIn('menutest.1004', self.read('mnt/profile/appmenu.xml'))
+        self.assertNotIn(BS_APP, self.read('mnt/profile/appmenu.xml'))
 
     @each_shell
     def test_an_invalid_conf_keeps_its_files(self):
@@ -334,15 +370,15 @@ class Removal(SyncBase):
 
     @each_shell
     def test_unmanaged_and_system_confs_are_untouched(self):
-        fmarg = 'id=1010\napp_id=org.bread.fmarg.1010\nname=fmarg\nexec=/opt/bin/fmarg\nextensions=.txt\n'
+        fmarg = 'id=2010\napp_id=org.example.fmarg\nname=fmarg\nexec=/opt/bin/fmarg\nextensions=.txt\n'
         self.conf('fmarg.conf', fmarg)
-        self.conf('development-tools.conf', 'id=1000\napp_id=org.bread.menutest.1000\nname=development tools\n'
+        self.conf('development-tools.conf', 'id=1000\napp_id=org.librebraille.DevelopmentTools\nname=development tools\n'
                   'exec=/opt/bin/bread-app-run /usr/sbin/development-tools --daemon\n', 'etc/bread-menu/apps.d')
         before = self.contents()
         self.sync()
         self.assertEqual({k: v for k, v in self.contents().items() if not k.startswith(STATE)}, before)
         # A system conf asking for generation is reported, never acted on.
-        self.conf('system.conf', BS.replace('1004', '1020').replace('braille_shell', 'system_app'),
+        self.conf('system.conf', BS.replace('1004', '2020').replace('braille_shell', 'system_app'),
                   'etc/bread-menu/apps.d')
         self.sync(expect=4)
         self.assertIn('conf system.conf skipped', self.status())
@@ -354,8 +390,8 @@ class Conflicts(SyncBase):
     def test_clash_with_the_system_registry_adds_nothing_but_still_removes(self):
         self.conf('package-manager.conf', PM)
         self.sync()
-        self.conf('braille-shell.conf', BS)
-        system = self.conf('other.conf', 'id=1004\napp_id=org.example.other\nname=other\nexec=/bin/other\n',
+        self.conf('braille-shell.conf', BS2)
+        system = self.conf('other.conf', 'id=2004\napp_id=org.example.other\nname=other\nexec=/bin/other\n',
                            'etc/bread-menu/apps.d')
         self.sync(expect=4)
         self.assertIn('registry clash', self.status())
@@ -377,7 +413,7 @@ class Conflicts(SyncBase):
         self.sync(expect=4)
         self.assertEqual(occupied.read_text(), 'someone else\n')
         self.assertIn('app braille_shell conflict occupied /usr/bin/bread-braille-shell', self.status())
-        self.assertNotIn('menutest.1004', self.read('mnt/profile/appmenu.xml'))
+        self.assertNotIn(BS_APP, self.read('mnt/profile/appmenu.xml'))
         self.assertFalse(self.exists('mnt/profile/appsConfigs/braille_shell.xml'))
         self.assert_installed('package_manager', PM_ROW)
         result = self.sync('--require', 'braille_shell', expect=5)
@@ -394,7 +430,7 @@ class Conflicts(SyncBase):
         menu = MENU.replace('<app id="com.humanware.clock"/>', different + '\n<app id="com.humanware.clock"/>')
         (self.root / 'mnt/profile/appmenu.xml').write_text(menu)
         self.sync(expect=4)
-        self.assertIn('menu row for org.bread.menutest.1004 is occupied', self.status())
+        self.assertIn('menu row for org.librebraille.BrailleShell is occupied', self.status())
         self.assertFalse(self.exists('usr/bin/bread-braille-shell'))
         exact = MENU.replace('<app id="com.humanware.clock"/>', BS_ROW + '\n<app id="com.humanware.clock"/>')
         (self.root / 'mnt/profile/appmenu.xml').write_text(exact)
@@ -421,7 +457,7 @@ class Conflicts(SyncBase):
         before = self.contents()
         (self.root / APPS_D / 'braille-shell.conf').rename(self.root / APPS_D / 'braille-shell.conf.removing')
         self.sync(expect=4)
-        self.assertIn('app braille_shell conflict menu line for org.bread.menutest.1004 is not a single', self.status())
+        self.assertIn('app braille_shell conflict menu line for org.librebraille.BrailleShell is not a single', self.status())
         after = self.contents()
         del before[APPS_D + '/braille-shell.conf'], after[APPS_D + '/braille-shell.conf.removing']
         self.assertEqual(after, before)
@@ -435,7 +471,7 @@ class Conflicts(SyncBase):
 
     EDITORS = ('<version>0.60</version>\n<appmenu>\n<product id="_APHBT20">\n<app id="com.humanware.clock"/>\n'
                '</product>\n<product id="_APHQT40">\n'
-               '<app id="org.bread.menutest.1000" xml="development_tools.xml" name="development tools" '
+               '<app id="org.librebraille.DevelopmentTools" xml="development_tools.xml" name="development tools" '
                'locName="development tools" active="true" optional="true" switchToOnBoot="false" bootFlags="3"/>\n'
                '<app id="org.bread.menutest.1002" xml="keypad.xml" name="keypad"/> <!-- nls-editor:Keypad -->\n'
                '<app id="org.bread.menutest.1003" xml="keybrf.xml" name="keybrf"/><!--nls-editor:Keybrf-->\n'
@@ -445,7 +481,7 @@ class Conflicts(SyncBase):
     def test_other_extension_rows_survive_install_and_removal(self):
         for name in ('appmenu.xml', 'userprofile/appmenu.xml'):
             (self.root / 'mnt/profile' / name).write_text(self.EDITORS)
-        self.conf('development-tools.conf', 'id=1000\napp_id=org.bread.menutest.1000\nname=development tools\n'
+        self.conf('development-tools.conf', 'id=1000\napp_id=org.librebraille.DevelopmentTools\nname=development tools\n'
                   'exec=/opt/bin/bread-app-run /usr/sbin/development-tools --daemon\n', 'etc/bread-menu/apps.d')
         self.conf('nls-keypad.conf', 'id=1002\napp_id=org.bread.menutest.1002\nname=Keypad\nexec=/opt/bin/Keypad\n')
         self.conf('nls-keybrf.conf', 'id=1003\napp_id=org.bread.menutest.1003\nname=Keybrf\nexec=/opt/bin/Keybrf\n')
@@ -463,38 +499,107 @@ class Conflicts(SyncBase):
     @each_shell
     def test_duplicate_service_keeps_the_first(self):
         self.conf('a.conf', BS)
-        self.conf('b.conf', BS.replace('1004', '1005').replace('braille shell\n', 'second\n'))
+        self.conf('b.conf', BS.replace('1004', '2005').replace(BS_APP, BS_APP + '_b').replace('braille shell\n', 'second\n'))
         self.sync(expect=4)
         self.assertIn('conf b.conf skipped duplicate service braille_shell', self.status())
-        self.assertNotIn('menutest.1005', self.read('mnt/profile/appmenu.xml'))
+        self.assertNotIn(BS_APP + '_b', self.read('mnt/profile/appmenu.xml'))
         self.assert_installed('braille_shell', BS_ROW)
         # The tracked conf keeps its service even when a new one sorts first.
-        self.conf('0.conf', BS.replace('1004', '1006'))
+        self.conf('0.conf', BS.replace('1004', '2006').replace(BS_APP, BS_APP + '_0'))
         self.sync(expect=4)
         self.assertIn('conf 0.conf skipped duplicate service braille_shell', self.status())
         self.assertIn(BS_ROW, self.read('mnt/profile/appmenu.xml'))
 
     @each_shell
-    def test_id_digits_rule(self):
+    def test_app_id_rule(self):
         for text, verdict in (
                 (BS, 'ok'),
-                (BS.replace('app_id=org.bread.menutest.1004', 'app_id=org.bread.menutest.1005'),
-                 'reject: org.bread. app_id must end in id'),
-                ('id=1010\napp_id=org.bread.fmarg\nname=f\nexec=/bin/f\n', 'reject: org.bread. app_id must end in id'),
-                ('id=01010\napp_id=org.bread.fmarg.1010\nname=f\nexec=/bin/f\n', 'ok'),
-                ('id=1010\napp_id=org.bread.fmarg.01010\nname=f\nexec=/bin/f\n', 'reject: org.bread. app_id must end in id'),
-                ('id=1010\napp_id=org.example.x5\nname=f\nexec=/bin/f\n', 'ok'),
-                (BS.replace('app_id=org.bread.menutest.1004', 'app_id=org.example.app'),
-                 'reject: menu requires app_id org.bread.menutest.<id>')):
+                (BS.replace('id=1004\n', ''), 'ok'),
+                (BS2.replace(BS_APP, 'org.bread.app.1004'), 'ok'),
+                (BS2.replace(BS_APP, 'org.bread.menutest.1002'), 'ok'),
+                (BS2.replace(BS_APP, 'Org.Example_2.App'), 'ok'),
+                (BS2.replace(BS_APP, 'shell'), 'ok'),
+                (BS2.replace(BS_APP, 'org.libre-braille.shell'), 'ok'),
+                (BS2.replace(BS_APP, 'org.libre braille'), 'reject: bad app_id'),
+                (BS2.replace(BS_APP, 'org/librebraille'), 'reject: bad app_id'),
+                (BS2.replace(BS_APP, 'com.humanware.shell'), 'reject: bad app_id'),
+                (BS2.replace(BS_APP, 'c' * 96), 'ok'),
+                (BS2.replace(BS_APP, 'c' * 97), 'reject: bad app_id'),
+                # 1000-1999: only the system applications' own entries.
+                (BS.replace(BS_APP, 'org.example.shell'), 'reject: id 1004 is reserved for ' + BS_APP),
+                (PM.replace(PM_APP, 'org.example.pm'), 'reject: id 1001 is reserved for ' + PM_APP),
+                ('id=1002\napp_id=org.bread.menutest.1002\nname=k\nexec=/opt/bin/k\n', 'ok'),
+                ('id=1003\napp_id=org.bread.menutest.1002\nname=k\nexec=/opt/bin/k\n',
+                 'reject: id 1003 is reserved for org.bread.menutest.1003'),
+                (BS.replace('id=1004', 'id=1500').replace(BS_APP, 'org.example.shell'), 'reject: ids 1000-1999 are reserved for system apps'),
+                (BS.replace('id=1004', 'id=01999'), 'reject: ids 1000-1999 are reserved for system apps'),
+                (BS.replace('id=1004', 'id=999').replace(BS_APP, 'org.example.shell'), 'ok'),
+                (BS.replace('id=1004', 'id=99'), 'reject: id must be 100..65535'),
+                (BS.replace('id=1004', 'id='), 'reject: id must be 100..65535')):
             path = self.conf('probe.conf', text)
             result = self.run_menu('check', str(path), root=False)
             self.assertEqual(result.stdout.strip(), verdict, text)
             self.assertEqual(result.returncode, 0 if verdict == 'ok' else 1)
         path.unlink()
-        self.conf('braille-shell.conf', BS.replace('app_id=org.bread.menutest.1004', 'app_id=org.bread.menutest.1005'))
+        self.conf('braille-shell.conf', BS.replace(BS_APP, 'com.humanware.shell'))
         self.sync(expect=4)
-        self.assertIn('conf braille-shell.conf invalid org.bread. app_id must end in id', self.status())
+        self.assertIn('conf braille-shell.conf invalid bad app_id', self.status())
         self.assertFalse(self.exists('usr/bin/bread-braille-shell'))
+
+    @each_shell
+    def test_cellshock_apps_keep_their_rows_when_their_old_app_ids_are_renamed(self):
+        tools = ('id=1000\napp_id=org.librebraille.DevelopmentTools\nname=development tools\n'
+                 'exec=/opt/bin/bread-app-run /usr/sbin/development-tools --daemon\n')
+        keypad = 'id=1002\napp_id=org.bread.menutest.1002\nname=Keypad\nexec=/opt/bin/Keypad\n'
+        # Recovery writes the Development Tools row itself, between its markers.
+        marked = ('<!-- ssh-unlock-development-tools -->\n'
+                  '<app id="org.bread.menutest.1000" xml="development_tools.xml" name="development tools"/>\n'
+                  '<!-- /ssh-unlock-development-tools -->\n')
+        for menu in ('mnt/profile/appmenu.xml', 'mnt/profile/userprofile/appmenu.xml'):
+            (self.root / menu).write_text(MENU.replace('<app id="com.humanware.clock"/>', marked + '<app id="com.humanware.clock"/>'))
+        self.conf('package-manager.conf', PM)
+        self.conf('braille-shell.conf', BS)
+        self.conf('development-tools.conf', tools, 'etc/bread-menu/apps.d')
+        self.conf('keypad.conf', keypad)
+        self.sync()
+        installed = self.contents()
+        # What bread-menuext 0.2 generated and recorded under the old names.
+        old = {PM_APP: 'org.bread.menutest.1001', BS_APP: 'org.bread.app.1004', 'org.librebraille.DevelopmentTools': 'org.bread.menutest.1000'}
+        for path in [*(self.root / 'mnt/profile').rglob('*.xml'), *(self.root / STATE / 'apps').rglob('*'),
+                     *(self.root / APPS_D).glob('*.conf'), self.root / 'etc/bread-menu/apps.d/development-tools.conf']:
+            if path.is_file():
+                text = path.read_text()
+                for new, name in old.items():
+                    text = text.replace(new, name)
+                path.write_text(text)
+        self.sync()
+        expected = {name: (data.replace(b'org.bread.menutest.1000', b'org.librebraille.DevelopmentTools'), mode)
+                    for name, (data, mode) in installed.items()}
+        self.assertEqual(self.contents(), expected)
+        self.assertIn('<app id="org.librebraille.DevelopmentTools" xml="development_tools.xml"', self.read('mnt/profile/appmenu.xml'))
+        self.assertIn('renamed app_id /' + APPS_D + '/braille-shell.conf', self.status())
+        self.assertEqual(self.read(APPS_D + '/keypad.conf'), keypad)
+        for name, verdict in (('braille-shell.conf', 'ok'), ('package-manager.conf', 'ok'), ('keypad.conf', 'ok')):
+            self.assertEqual(self.run_menu('check', str(self.root / APPS_D / name), root=False).stdout.strip(), verdict)
+        snapshot = self.snapshot()
+        self.sync()
+        self.assertEqual(self.snapshot(), snapshot)
+
+    @each_shell
+    def test_a_changed_app_id_replaces_the_row_and_configuration(self):
+        self.conf('package-manager.conf', PM)
+        self.conf('braille-shell.conf', BS2)
+        self.sync()
+        self.conf('braille-shell.conf', BS2.replace(BS_APP, 'org.example.shell'))
+        self.sync()
+        self.assert_installed('braille_shell', BS_ROW.replace(BS_APP, 'org.example.shell'))
+        self.assert_installed('package_manager', PM_ROW)
+        for menu in ('mnt/profile/appmenu.xml', 'mnt/profile/userprofile/appmenu.xml'):
+            self.assertNotIn(BS_APP, self.read(menu), menu)
+        self.assertIn('<app id="org.example.shell">', self.read('mnt/profile/appsConfigs/braille_shell.xml'))
+        snapshot = self.snapshot()
+        self.sync()
+        self.assertEqual(self.snapshot(), snapshot)
 
 
 class UserMenu(SyncBase):
@@ -535,7 +640,7 @@ class UserMenu(SyncBase):
         (self.root / APPS_D / 'braille-shell.conf').unlink()
         self.sync()
         self.assertIn('com.humanware.notes', user.read_text())
-        self.assertNotIn('menutest.1004', user.read_text())
+        self.assertNotIn(BS_APP, user.read_text())
 
     @each_shell
     def test_a_service_only_app_never_synthesizes_the_user_menu(self):
@@ -663,7 +768,7 @@ class ServiceOnly(SyncBase):
         self.assertIn('preserving changed file: /usr/bin/bread-braille-shell', result.stderr)
         self.assertEqual(launcher.read_text(), '#!/bin/sh\nexec my-own-shell\n')
         self.assertFalse(self.exists('mnt/profile/appsConfigs/braille_shell.xml'))
-        self.assertNotIn('menutest.1004', self.read('mnt/profile/appmenu.xml'))
+        self.assertNotIn(BS_APP, self.read('mnt/profile/appmenu.xml'))
         self.assertIn('app braille_shell diverged', self.status())
         # The kept launcher is no longer ours: adding menu= again finds it occupied.
         self.conf('braille-shell.conf', BS)
@@ -671,7 +776,7 @@ class ServiceOnly(SyncBase):
         self.assertIn('app braille_shell conflict occupied /usr/bin/bread-braille-shell', self.status())
         self.assertEqual(launcher.read_text(), '#!/bin/sh\nexec my-own-shell\n')
         self.assertFalse(self.exists('mnt/profile/appsConfigs/braille_shell.xml'))
-        self.assertNotIn('menutest.1004', self.read('mnt/profile/appmenu.xml'))
+        self.assertNotIn(BS_APP, self.read('mnt/profile/appmenu.xml'))
         self.assertFalse(self.exists(f'{STATE}/apps/braille_shell/row'))
         launcher.unlink()
         self.sync()
@@ -687,7 +792,7 @@ class ServiceOnly(SyncBase):
         before = self.contents()
         self.conf('braille-shell.conf', BS_SERVICE)
         self.sync(expect=4)
-        self.assertIn('app braille_shell conflict menu line for org.bread.menutest.1004 is not a single', self.status())
+        self.assertIn('app braille_shell conflict menu line for org.librebraille.BrailleShell is not a single', self.status())
         after = self.contents()
         del before[APPS_D + '/braille-shell.conf'], after[APPS_D + '/braille-shell.conf']
         self.assertEqual(after, before)
@@ -708,7 +813,7 @@ class ServiceOnly(SyncBase):
         policy.write_bytes(tools)
         policy.chmod(0o644)
         self.conf('package-manager.conf', PM)
-        self.conf('tools.conf', 'id=1100\napp_id=org.bread.menutest.1100\nname=tools\n'
+        self.conf('tools.conf', 'id=2100\napp_id=org.example.tools\nname=tools\n'
                   'exec=/opt/bin/bread-app-run /usr/sbin/development-tools --daemon\nservice=development_tools\n')
         before = self.snapshot()['etc/dbus-1/system.d/development-tools.conf']
         self.sync('--require', 'development_tools', expect=5)
@@ -718,7 +823,7 @@ class ServiceOnly(SyncBase):
         (self.root / APPS_D / 'tools.conf').unlink()
         self.sync()
         self.assertEqual(self.snapshot()['etc/dbus-1/system.d/development-tools.conf'], before)
-        self.conf('tools.conf', 'id=1100\napp_id=org.bread.menutest.1100\nname=tools\n'
+        self.conf('tools.conf', 'id=2100\napp_id=org.example.tools\nname=tools\n'
                   'exec=/opt/bin/bread-app-run /usr/sbin/development-tools --daemon\nservice=development_tools\n')
         self.sync(expect=4)
         result = self.run_menu('purge')
@@ -744,18 +849,19 @@ class ServiceOnly(SyncBase):
 
     @each_shell
     def test_a_service_only_app_gaining_menu_with_a_new_activity_leaves_other_rows(self):
-        a = 'id=1100\napp_id=org.bread.menutest.1100\nname=a\nexec=/opt/bin/a\nservice=zz_a\n'
+        a = 'id=2100\napp_id=org.example.a\nname=a\nexec=/opt/bin/a\nservice=zz_a\n'
         self.conf('z-a.conf', a)
         self.sync()
         self.assertFalse(self.exists(f'{STATE}/apps/zz_a/row'))
-        # A moves to 1101 with a row; B takes 1100 and sorts first.
-        self.conf('z-a.conf', a.replace('1100', '1101') + 'menu=a\n')
-        self.conf('a-b.conf', 'id=1100\napp_id=org.bread.menutest.1100\nname=b\nexec=/opt/bin/b\nmenu=b\nservice=aa_b\n')
+        # A moves to 2101 with a row; B takes 2100 and sorts first.
+        self.conf('z-a.conf', a.replace('2100', '2101') + 'menu=a\n')
+        self.conf('a-b.conf', 'id=2100\napp_id=org.example.b\nname=b\nexec=/opt/bin/b\nmenu=b\nservice=aa_b\n')
         self.sync()
         for menu in ('mnt/profile/appmenu.xml', 'mnt/profile/userprofile/appmenu.xml'):
             text = self.read(menu)
-            self.assertEqual(text.count('id="org.bread.menutest.1100"'), 1, menu)
-            self.assertEqual(text.count('id="org.bread.menutest.1101"'), 1, menu)
+            self.assertEqual(text.count('id="org.example.a"'), 1, menu)
+            self.assertEqual(text.count('id="org.example.b"'), 1, menu)
+        self.assertEqual(self.read(f'{STATE}/apps/zz_a/activity'), '2101\n')
         self.assertIn('app aa_b installed', self.status())
         self.assertIn('app zz_a updated', self.status())
 
@@ -763,8 +869,7 @@ class ServiceOnly(SyncBase):
     def test_the_managed_rules_apply_without_menu(self):
         for text, verdict in (
                 (BS_SERVICE, 'ok'),
-                (BS_SERVICE.replace('app_id=org.bread.menutest.1004', 'app_id=org.example.app'),
-                 'reject: service requires app_id org.bread.menutest.<id>'),
+                (BS_SERVICE.replace(BS_APP, 'com.humanware.x'), 'reject: bad app_id'),
                 (BS_SERVICE.replace('service=braille_shell', 'service='), 'reject: bad service'),
                 (BS_SERVICE.replace('service=braille_shell', 'service=Braille'), 'reject: bad service')):
             path = self.conf('probe.conf', text)
@@ -777,7 +882,7 @@ class ServiceOnly(SyncBase):
         self.assertIn('conf braille-shell.conf invalid bad service', self.status())
         # Only /opt/etc/bread-menu/apps.d may ask for generation.
         (self.root / APPS_D / 'braille-shell.conf').unlink()
-        self.conf('system.conf', BS_SERVICE.replace('1004', '1020').replace('braille_shell', 'system_app'),
+        self.conf('system.conf', BS_SERVICE.replace('1004', '2020').replace('braille_shell', 'system_app'),
                   'etc/bread-menu/apps.d')
         self.sync(expect=4)
         self.assertIn('conf system.conf skipped', self.status())
@@ -786,7 +891,7 @@ class ServiceOnly(SyncBase):
         # A service is unique whether or not its conf has a menu entry.
         (self.root / 'etc/bread-menu/apps.d/system.conf').unlink()
         self.conf('a.conf', BS)
-        self.conf('b.conf', BS_SERVICE.replace('1004', '1005'))
+        self.conf('b.conf', BS_SERVICE.replace('1004', '2005').replace(BS_APP, BS_APP + '_b'))
         self.sync(expect=4)
         self.assertIn('conf b.conf skipped duplicate service braille_shell', self.status())
         self.assert_installed('braille_shell', BS_ROW)
@@ -834,7 +939,7 @@ class Environments(SyncBase):
         (self.root / APPS_D / 'package-manager.conf').rename(self.root / APPS_D / 'package-manager.conf.removing')
         self.sync('--require', 'package_manager')
         self.assert_absent('package_manager')
-        self.assertNotIn('menutest.1001', self.read('mnt/profile/appmenu.xml'))
+        self.assertNotIn(PM_APP, self.read('mnt/profile/appmenu.xml'))
         self.assertIn(BS_ROW, self.read('mnt/profile/appmenu.xml'))
         self.assertNotIn('--new', self.read('usr/bin/bread-braille-shell'))
         self.assertEqual(self.read(f'{STATE}/env'), 'runtime=commercial-2.6\nmodel=_APHQT40\nmenu_version=0.60\n')
@@ -1014,7 +1119,7 @@ class Transactions(SyncBase):
         self.assertFalse(self.exists(f'{STATE}/journal'))
         self.assert_absent('braille_shell')
         for menu in ('appmenu.xml', 'userprofile/appmenu.xml'):
-            self.assertNotIn('menutest.1004', self.read('mnt/profile/' + menu))
+            self.assertNotIn(BS_APP, self.read('mnt/profile/' + menu))
         # The conf is still there: the next sync installs it from scratch.
         self.sync()
         self.assert_installed('braille_shell', self.RELABELLED)
@@ -1102,8 +1207,8 @@ class Commands(SyncBase):
         self.conf('braille-shell.conf', BS + 'color=blue\n')
         self.sync('--require', 'braille_shell', expect=5)
         # A system conf naming the service, and an activity clash, are not installs either.
-        self.conf('braille-shell.conf', BS)
-        system = self.conf('other.conf', 'id=1004\napp_id=org.example.other\nname=other\nexec=/bin/other\n',
+        self.conf('braille-shell.conf', BS2)
+        system = self.conf('other.conf', 'id=2004\napp_id=org.example.other\nname=other\nexec=/bin/other\n',
                            'etc/bread-menu/apps.d')
         self.sync('--require', 'braille_shell', expect=5)
         system.unlink()
@@ -1154,8 +1259,94 @@ class Commands(SyncBase):
                 self.assertEqual(result.returncode, 2, result.stderr)
 
 
+def app(name, extra=''):
+    """A registry file without id= for org.example.<name>."""
+    return f'app_id=org.example.{name}\nname={name}\nexec=/opt/bin/{name}\n' + extra
+
+
+class ActivityNumbers(SyncBase):
+    def ids(self):
+        return self.read(IDS) if self.exists(IDS) else ''
+
+    @each_shell
+    def test_numbers_are_allocated_kept_and_released(self):
+        self.conf('b.conf', app('b', 'menu=b\nservice=b\n'))
+        self.conf('c.conf', app('c'))
+        self.sync()
+        self.assertEqual(self.ids(), '2000 org.example.b\n2001 org.example.c\n')
+        self.assertEqual(self.read(f'{STATE}/apps/b/activity'), '2000\n')
+        self.assertEqual((self.root / IDS).stat().st_mode & 0o777, 0o644)
+        snapshot = self.snapshot()
+        self.sync()
+        self.assertEqual(self.snapshot(), snapshot)
+        # A new entry that sorts first gets the next number; the others keep theirs.
+        self.conf('a.conf', app('a'))
+        self.sync()
+        self.assertEqual(self.ids(), '2000 org.example.b\n2001 org.example.c\n2002 org.example.a\n')
+        self.assertEqual(self.read('usr/bin/bread-b'), '#!/bin/sh\nexport BREAD_ACTIVITY=2000\nexec /opt/bin/b\n')
+        # A removed entry's number is free again; an invalid one keeps its own.
+        (self.root / APPS_D / 'b.conf').unlink()
+        self.conf('c.conf', app('c', 'color=blue\n'))
+        self.sync()
+        self.assertEqual(self.ids(), '2001 org.example.c\n2002 org.example.a\n')
+        self.assertFalse(self.exists(f'{STATE}/apps/b'))
+        self.conf('d.conf', app('d'))
+        self.sync()
+        self.assertEqual(self.ids(), '2000 org.example.d\n2001 org.example.c\n2002 org.example.a\n')
+        self.conf('c.conf', app('c'))
+        self.sync()
+        self.assertEqual(self.ids(), '2000 org.example.d\n2001 org.example.c\n2002 org.example.a\n')
+        for name in ('a.conf', 'c.conf', 'd.conf'):
+            (self.root / APPS_D / name).unlink()
+        self.sync()
+        self.assertFalse(self.exists(IDS))
+
+    @each_shell
+    def test_an_explicit_id_is_honoured_and_never_takes_an_allocated_number(self):
+        self.conf('a.conf', app('a'))
+        self.conf('b.conf', 'id=2001\n' + app('b'))
+        self.conf('c.conf', app('c'))
+        self.sync()
+        self.assertEqual(self.ids(), '2000 org.example.a\n2002 org.example.c\n')
+        self.conf('d.conf', 'id=2000\n' + app('d'))
+        self.conf('e.conf', 'id=2002\n' + app('e', 'menu=e\nservice=e\n'))
+        self.sync(expect=4)
+        self.assertIn('conf d.conf invalid id 2000 is allocated to org.example.a', self.status())
+        self.assertIn('conf e.conf invalid id 2002 is allocated to org.example.c', self.status())
+        self.assertFalse(self.exists(f'{STATE}/apps/e'))
+        self.assertEqual(self.ids(), '2000 org.example.a\n2002 org.example.c\n')
+
+    @each_shell
+    def test_an_unreadable_registry_keeps_every_number(self):
+        self.conf('a.conf', app('a'))
+        self.sync()
+        (self.root / APPS_D).chmod(0o777)
+        self.sync()
+        self.assertIn('registry opt ignored not-private', self.status())
+        self.assertEqual(self.ids(), '2000 org.example.a\n')
+
+    @each_shell
+    def test_system_entries_need_an_id(self):
+        self.conf('a.conf', app('a'), 'etc/bread-menu/apps.d')
+        self.conf('b.conf', 'id=2100\n' + app('b'), 'etc/bread-menu/apps.d')
+        self.sync(expect=4)
+        self.assertIn('conf a.conf invalid system registry entries need id=', self.status())
+        self.assertEqual(self.ids(), '')
+
+    @each_shell
+    def test_the_range_can_run_out(self):
+        for name in ('a', 'b', 'c'):
+            self.conf(name + '.conf', app(name))
+        self.sync(expect=4, env={'BREAD_MENU_ID_MAX': '2001'})
+        self.assertIn('conf c.conf invalid no free activity number', self.status())
+        self.assertEqual(self.ids(), '2000 org.example.a\n2001 org.example.b\n')
+        (self.root / APPS_D / 'a.conf').unlink()
+        self.sync(env={'BREAD_MENU_ID_MAX': '2001'})
+        self.assertEqual(self.ids(), '2000 org.example.c\n2001 org.example.b\n')
+
+
 class Migration(SyncBase):
-    """Readers that ran Package Manager's integrate.sh keep their menu byte for byte."""
+    """Readers that ran Package Manager's integrate.sh keep their menu, renamed to the new app_id."""
 
     def legacy(self, package, command, script=None, root=None):
         script = script or LEGACY[package]
@@ -1165,6 +1356,18 @@ class Migration(SyncBase):
     def ship_new_confs(self):
         # The upgraded package ships a conf carrying menu= and service=.
         self.conf('package-manager.conf', PM)
+
+    @staticmethod
+    def renamed_in_profile(contents):
+        # Sync renames Cellshock's old app_ids in the menus and configurations even when it adopts nothing.
+        return {name: (data.replace(b'org.bread.menutest.1001', PM_APP.encode()) if name.startswith('mnt/profile/') else data, mode)
+                for name, (data, mode) in contents.items()}
+
+    @staticmethod
+    def renamed(data):
+        # The new name, and a launcher that passes the activity number.
+        return data.replace(b'org.bread.menutest.1001', PM_APP.encode()).replace(
+            b'#!/bin/sh\nexec ', b'#!/bin/sh\nexport BREAD_ACTIVITY=1001\nexec ')
 
     @each_shell
     def test_generated_files_match_integrate_sh_byte_for_byte(self):
@@ -1180,10 +1383,11 @@ class Migration(SyncBase):
                 self.ship_new_confs()
                 self.sync()
                 for relative in GENERATED['package_manager']:
-                    self.assertEqual((self.root / relative).read_bytes(), (legacy_root / relative).read_bytes(),
-                                     relative)
+                    self.assertEqual((self.root / relative).read_bytes(),
+                                     self.renamed((legacy_root / relative).read_bytes()), relative)
                 for name in ('mnt/profile/appmenu.xml', 'mnt/profile/userprofile/appmenu.xml'):
-                    self.assertEqual((self.root / name).read_bytes(), (legacy_root / name).read_bytes(), name)
+                    self.assertEqual((self.root / name).read_bytes(), self.renamed((legacy_root / name).read_bytes()),
+                                     name)
                 # The legacy state also matches, so these readers migrate too.
                 legacy_root, self.root = self.root, legacy_root
                 self.ship_new_confs()
@@ -1198,7 +1402,7 @@ class Migration(SyncBase):
         after = self.contents()
         for relative in [*GENERATED['package_manager'], 'mnt/profile/appmenu.xml', 'mnt/profile/userprofile/appmenu.xml']:
             if relative in before:
-                self.assertEqual(after.get(relative, (None,))[0], before[relative][0], relative)
+                self.assertEqual(after.get(relative, (None,))[0], self.renamed(before[relative][0]), relative)
             else:
                 self.assertNotIn(relative, after)
         state = self.root / 'opt/var/lib/package-manager/integration'
@@ -1234,7 +1438,7 @@ class Migration(SyncBase):
     def test_mismatched_legacy_state_is_a_conflict(self):
         self.legacy('package-manager', 'install')
         (self.root / 'opt/var/lib/package-manager/integration/model').write_text('_HWQT40\n')
-        before = self.contents()
+        before = self.renamed_in_profile(self.contents())
         self.ship_new_confs()
         self.conf('braille-shell.conf', BS_SERVICE)
         self.sync(expect=4)
@@ -1248,7 +1452,7 @@ class Migration(SyncBase):
     @each_shell
     def test_legacy_state_is_not_adopted_by_a_conf_without_menu(self):
         self.legacy('package-manager', 'install')
-        before = self.contents()
+        before = self.renamed_in_profile(self.contents())
         self.conf('package-manager.conf', PM.replace('menu=package manager\n', ''))
         self.sync(expect=4)
         self.assertIn('app package_manager conflict legacy integration has a menu row', self.status())
@@ -1286,39 +1490,45 @@ class ParserParity(unittest.TestCase):
     (or BREAD_MENU_PARSE_HARNESS); skips when it does not offer that command."""
 
     CASES = [
-        BS, PM, BS_SERVICE,
-        BS_SERVICE.replace('app_id=org.bread.menutest.1004', 'app_id=org.example.app'),
-        BS_SERVICE.replace('app_id=org.bread.menutest.1004', 'app_id=org.bread.other.1004'),
+        BS, PM, BS_SERVICE, BS.replace(BS_APP, 'org.bread.menutest.1002'), BS.replace('id=1004\n', ''), BS.replace('id=1004', 'id='),
+        BS.replace('id=1004', 'id=1500'), BS.replace('id=1004', 'id=1001'), PM.replace(PM_APP, 'org.example.pm'),
+        BS.replace('id=1004', 'id=01004'), BS.replace('id=1004', 'id=999'), BS.replace('id=1004', 'id=2000'),
+        BS_SERVICE.replace(BS_APP, 'org.example.app'),
+        BS_SERVICE.replace(BS_APP, 'org.bread.other.1004'),
+        BS_SERVICE.replace(BS_APP, 'org.example'),
+        BS_SERVICE.replace(BS_APP, 'org.ex-ample.app'),
+        BS_SERVICE.replace(BS_APP, 'org.example.a' + 'b' * 83),
+        BS_SERVICE.replace(BS_APP, 'org.example.a' + 'b' * 84),
         BS_SERVICE.replace('service=braille_shell', 'service=' + 'b' * 49),
         BS_SERVICE + 'extensions=.sh\n',
-        'id=1010\napp_id=org.bread.fmarg.1010\nname=fmarg\nexec=/opt/bin/fmarg\nextensions=.txt|.BRF\n',
-        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions_mode=override\nextensions=.txt\n',
-        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions_mode=other\nextensions=.txt\n',
-        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions_mode=fallback\n',
-        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions=\n',
-        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions=.txt|.txt\n',
-        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions=.txt||.brf\n',
-        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions=' + '|'.join(f'.e{i}' for i in range(33)) + '\n',
-        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions=.abcdefghijklmnop\n',
-        '# comment\n\nid=1010\napp_id=org.example.a\nname=a\nexec=/bin/a',
+        'id=2010\napp_id=org.example.fmarg\nname=fmarg\nexec=/opt/bin/fmarg\nextensions=.txt|.BRF\n',
+        'id=2010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions_mode=override\nextensions=.txt\n',
+        'id=2010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions_mode=other\nextensions=.txt\n',
+        'id=2010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions_mode=fallback\n',
+        'id=2010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions=\n',
+        'id=2010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions=.txt|.txt\n',
+        'id=2010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions=.txt||.brf\n',
+        'id=2010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions=' + '|'.join(f'.e{i}' for i in range(33)) + '\n',
+        'id=2010\napp_id=org.example.a\nname=a\nexec=/bin/a\nextensions=.abcdefghijklmnop\n',
+        '# comment\n\nid=2010\napp_id=org.example.a\nname=a\nexec=/bin/a',
         'id=99\napp_id=org.example.a\nname=a\nexec=/bin/a\n',
         'id=65536\napp_id=org.example.a\nname=a\nexec=/bin/a\n',
         'id=000000000000000000001010\napp_id=org.example.a\nname=a\nexec=/bin/a\n',
-        'id=+1010\napp_id=org.example.a\nname=a\nexec=/bin/a\n',
-        'id=1010\napp_id=com.humanware.a\nname=a\nexec=/bin/a\n',
-        'id=1010\napp_id=ab\nname=a\nexec=/bin/a\n',
-        'id=1010\napp_id=org.example.a\nname=a;b\nexec=/bin/a\n',
-        'id=1010\napp_id=org.example.a\nname=' + 'n' * 65 + '\nexec=/bin/a\n',
-        'id=1010\napp_id=org.example.a\nname=a\nexec=bin/a\n',
-        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a;reboot\n',
-        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\ncolor=blue\n',
-        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nname=b\n',
-        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\nmalformed\n',
-        'id=1010\r\napp_id=org.example.a\nname=a\nexec=/bin/a\n',
-        'id=1010\napp_id=org.example.a\nname=a\nexec=/bin/a\n\x00\n',
-        'id=1010\napp_id=org.bread.x\nname=a\nexec=/bin/a\n',
-        'id=1010\napp_id=org.bread.x.01010\nname=a\nexec=/bin/a\n',
-        'id=01010\napp_id=org.bread.x.1010\nname=a\nexec=/bin/a\n',
+        'id=+2010\napp_id=org.example.a\nname=a\nexec=/bin/a\n',
+        'id=2010\napp_id=com.humanware.a\nname=a\nexec=/bin/a\n',
+        'id=2010\napp_id=ab\nname=a\nexec=/bin/a\n',
+        'id=2010\napp_id=org.example.a\nname=a;b\nexec=/bin/a\n',
+        'id=2010\napp_id=org.example.a\nname=' + 'n' * 65 + '\nexec=/bin/a\n',
+        'id=2010\napp_id=org.example.a\nname=a\nexec=bin/a\n',
+        'id=2010\napp_id=org.example.a\nname=a\nexec=/bin/a;reboot\n',
+        'id=2010\napp_id=org.example.a\nname=a\nexec=/bin/a\ncolor=blue\n',
+        'id=2010\napp_id=org.example.a\nname=a\nexec=/bin/a\nname=b\n',
+        'id=2010\napp_id=org.example.a\nname=a\nexec=/bin/a\nmalformed\n',
+        'id=2010\r\napp_id=org.example.a\nname=a\nexec=/bin/a\n',
+        'id=2010\napp_id=org.example.a\nname=a\nexec=/bin/a\n\x00\n',
+        'id=2010\napp_id=org.bread\nname=a\nexec=/bin/a\n',
+        'id=2010\napp_id=org.breadx.a\nname=a\nexec=/bin/a\n',
+        'id=01010\napp_id=org.bread.x.2010\nname=a\nexec=/bin/a\n',
         BS.replace('service=braille_shell\n', ''),
         BS.replace('menu=braille shell\n', ''),
         BS.replace('menu=braille shell', 'menu='),
@@ -1328,14 +1538,14 @@ class ParserParity(unittest.TestCase):
         BS.replace('service=braille_shell', 'service=' + 'b' * 49),
         BS.replace('service=braille_shell', 'service=' + 'b' * 48),
         BS.replace('menu=braille shell', 'menu=braille "shell"'),
-        BS.replace('app_id=org.bread.menutest.1004', 'app_id=org.bread.other.1004'),
+        BS.replace(BS_APP, 'org.bread.other.1004'),
         BS.replace('id=1004', 'id=01004'),
         # BusyBox awk keeps a backslash written inside a bracket expression.
-        r'id=1010' '\n' r'app_id=org.example.a' '\n' r'name=a' '\n' r'exec=/bin/a\b' '\n',
-        r'id=1010' '\n' r'app_id=org.example.a' '\n' r'name=a' '\n' r'exec=/bin/a\/b' '\n',
-        r'id=1010' '\n' r'app_id=org.example.a\b' '\n' r'name=a' '\n' r'exec=/bin/a' '\n',
-        r'id=1010' '\n' r'app_id=org.example.a' '\n' r'name=a\b' '\n' r'exec=/bin/a' '\n',
-        r'id=1010' '\n' r'app_id=org.example.a' '\n' r'name=a' '\n' r'exec=/bin/a' '\n' r'extensions=.t\x' '\n',
+        r'id=2010' '\n' r'app_id=org.example.a' '\n' r'name=a' '\n' r'exec=/bin/a\b' '\n',
+        r'id=2010' '\n' r'app_id=org.example.a' '\n' r'name=a' '\n' r'exec=/bin/a\/b' '\n',
+        r'id=2010' '\n' r'app_id=org.example.a\b' '\n' r'name=a' '\n' r'exec=/bin/a' '\n',
+        r'id=2010' '\n' r'app_id=org.example.a' '\n' r'name=a\b' '\n' r'exec=/bin/a' '\n',
+        r'id=2010' '\n' r'app_id=org.example.a' '\n' r'name=a' '\n' r'exec=/bin/a' '\n' r'extensions=.t\x' '\n',
         r'id=1\010' '\n' r'app_id=org.example.a' '\n' r'name=a' '\n' r'exec=/bin/a' '\n',
         BS.replace('menu=braille shell', r'menu=braille\shell'),
         BS.replace('service=braille_shell', r'service=braille\_shell'),
@@ -1366,6 +1576,12 @@ class ParserParity(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.build.cleanup()
+
+    def test_reserved_tables_match(self):
+        native = re.findall(r'\{(\d+), "([^"]+)"\}', (BASE / 'menuext/source/menuext.h').read_text().split('reserved_ids[] = {', 1)[1].split('};', 1)[0])
+        shell = re.findall(r'reserved\["(\d+)"\] = "([^"]+)"', SCRIPT.read_text())
+        self.assertEqual(shell, native)
+        self.assertEqual(len(native), 5)
 
     def test_shell_and_preload_agree(self):
         path = Path(self.build.name) / 'case.conf'

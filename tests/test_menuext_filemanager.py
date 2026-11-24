@@ -12,7 +12,7 @@ SOURCE = ROOT / 'menuext/source'
 FILEMANAGER_PINS = {
     '03afe62d19eda785807ae716c45e43629a93c327c816713fc826c073d33554f4',
     '2e1ac52c67d789e5f789af281dc1b4da0b18edcd12386856df1c68fb033148f1',
-    '654f7090728f71162d962fe68bcaaee24b200239dbd1738fb0f23d2e6351e189',
+    '654f7090728f71162d962fe68bcaaee24b200239dbd2738fb0f23d2e6351e189',
 }
 GXX = shutil.which('g++')
 
@@ -62,13 +62,14 @@ class FileTypeLogic(unittest.TestCase):
 
     def test_check_mode(self):
         cases = {
-            'id=1100\napp_id=org.bread.menutest.1100\nname=a\nexec=/a\nmenu=A\nservice=a\n': 'ok',
-            'id=1100\napp_id=org.bread.menutest.1100\nname=a\nexec=/a\nmenu=A\n': 'reject: menu without service',
-            'id=1100\napp_id=org.bread.menutest.1100\nname=a\nexec=/a\nservice=a\n': 'ok',
-            'id=1100\napp_id=org.example.a\nname=a\nexec=/a\nservice=a\n':
-                'reject: service requires app_id org.bread.menutest.<id>',
-            'id=1100\napp_id=org.bread.menutest.1101\nname=a\nexec=/a\n': 'reject: org.bread. app_id must end in id',
-            'id=1100\napp_id=a.b\nname=a\nexec=/a\n' + '#' * 4096: 'reject: unreadable or too large',
+            'id=2100\napp_id=com.example.app\nname=a\nexec=/a\nmenu=A\nservice=a\n': 'ok',
+            'app_id=com.example.app\nname=a\nexec=/a\nmenu=A\nservice=a\n': 'ok',
+            'id=2100\napp_id=org.bread.app.2100\nname=a\nexec=/a\nmenu=A\nservice=a\n': 'ok',
+            'id=2100\napp_id=com.humanware.a\nname=a\nexec=/a\nmenu=A\nservice=a\n': 'reject: bad app_id',
+            'id=2100\napp_id=com.example.app\nname=a\nexec=/a\nmenu=A\n': 'reject: menu without service',
+            'id=2100\napp_id=org.example.a\nname=a\nexec=/a\nservice=a\n': 'ok',
+            'id=2100\napp_id=a b\nname=a\nexec=/a\n': 'reject: bad app_id',
+            'id=2100\napp_id=a.b.c\nname=a\nexec=/a\n' + '#' * 4096: 'reject: unreadable or too large',
         }
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / 'x.conf'
@@ -92,6 +93,12 @@ class FileManagerPreload(unittest.TestCase):
         compile_cxx(fixture, '-L', build, '-lfmstub', '-Wl,-rpath,' + str(build), '-o', build / 'filemanager')
         for name in ('baker', 'appmenu'):
             shutil.copy2(build / 'filemanager', build / name)
+        # appmenu's AppMenuConfig, which the preload interposes.
+        menu = build / 'menu'
+        menu.mkdir()
+        appmenu = ROOT / 'tests/menuext-appmenu.cpp'
+        compile_cxx('-fPIC', '-shared', '-DSTUB_LIBRARY', appmenu, '-o', menu / 'libappmenustub.so')
+        compile_cxx(appmenu, '-L', menu, '-lappmenustub', '-Wl,-rpath,' + str(menu), '-o', menu / 'appmenu')
         # A firmware without AppConfig::get_extensions: one real function missing.
         noext = build / 'noext'
         noext.mkdir()
@@ -163,54 +170,54 @@ class FileManagerPreload(unittest.TestCase):
         return (self.status / f'bread-menuext.{process}.status').read_text()
 
     def standard_registry(self):
-        self.conf('10-markdown.conf', 1100, '.MD|.txt')                 # .txt is stock: ignored
-        self.conf('20-pdf.conf', 1101, '.pdf', 'override')
-        self.conf('30-late.conf', 1102, '.md|.rtf')                     # .md already claimed
-        self.conf('40-plain.conf', 1103)                                # no file types
-        self.conf('50-system.conf', 1104, '.rtf', 'override', directory=self.system)
+        self.conf('10-markdown.conf', 2100, '.MD|.txt')                 # .txt is stock: ignored
+        self.conf('20-pdf.conf', 2101, '.pdf', 'override')
+        self.conf('30-late.conf', 2102, '.md|.rtf')                     # .md already claimed
+        self.conf('40-plain.conf', 2103)                                # no file types
+        self.conf('50-system.conf', 2104, '.rtf', 'override', directory=self.system)
 
     def test_nls_launches_are_remapped(self):
         self.standard_registry()
         files = ['/media/a/notes.md', '/media/a/book.TXT', '/media/a/doc.pdf', '/media/a/x.rtf',
                  '/media/a/x.xyz', '/media/a/README', '/media/a/again.MD']
         lines = self.run_as('filemanager', 'nls', *files)
-        self.assertEqual(self.outcomes(lines), ['1100', '3', '1101', '1104', 'none', 'none', '1100'])
-        self.assertIn('LAUNCH 1100 content="/media/a/notes.md" 01', lines)
+        self.assertEqual(self.outcomes(lines), ['2100', '3', '2101', '2104', 'none', 'none', '2100'])
+        self.assertIn('LAUNCH 2100 content="/media/a/notes.md" 01', lines)
         lists = {line for line in lines if line.startswith('LIST')}
         self.assertEqual(lists, {'LIST _NLSBR20 .txt|.brf|.pdf|.md|.rtf'}, 'appended once, idempotently')
         status = self.status_text()
         self.assertIn('filemanager (unpinned, allowed)', status)
-        self.assertIn('ignored .md from 1102; claimed by 1100', status)
-        self.assertIn('override by 1104 replaces fallback 1102 for .rtf', status)
-        self.assertIn('activity 3 -> 1100', status)
+        self.assertIn('ignored .md from 2102; claimed by 2100', status)
+        self.assertIn('override by 2104 replaces fallback 2102 for .rtf', status)
+        self.assertIn('activity 3 -> 2100', status)
         self.assertFalse((self.state / 'filemanager.attempts').exists(), 'file manager must not use the start guard')
         self.assertNotIn('unconfirmed starts', status)
         self.assertNotIn('start guard', status)
 
     def test_commercial_ids_are_remapped(self):
-        self.conf('10-doc.conf', 1100, '.doc|.odt')                     # .doc is the editor's
-        self.conf('20-note.conf', 1101, '.note', 'override')
+        self.conf('10-doc.conf', 2100, '.doc|.odt')                     # .doc is the editor's
+        self.conf('20-note.conf', 2101, '.note', 'override')
         lines = self.run_as('filemanager', '2.6', '/m/a.doc', '/m/b.odt', '/m/c.note', '/m/d.epub', '/m/e.txt',
                             FM_MODEL='_HWBT20')
-        self.assertEqual(self.outcomes(lines), ['1', '1100', '1101', '3', '1'])
-        self.assertIn('LAUNCH 1100 content=/m/b.odt 01', lines)
+        self.assertEqual(self.outcomes(lines), ['1', '2100', '2101', '3', '1'])
+        self.assertIn('LAUNCH 2100 content=/m/b.odt 01', lines)
 
     def test_override_of_editor_and_notes_ids(self):
-        self.conf('10-all.conf', 1100, '.doc|.note', 'override')
+        self.conf('10-all.conf', 2100, '.doc|.note', 'override')
         lines = self.run_as('filemanager', '2.6', '/m/a.doc', '/m/b.note', FM_MODEL='_HWBT20')
         # The handler finds .doc in the editor list (ID 1) and .note in the book
         # reader list, where the override appended it; both are redirected.
-        self.assertEqual(self.outcomes(lines), ['1100', '1100'])
+        self.assertEqual(self.outcomes(lines), ['2100', '2100'])
 
     def test_without_recorded_model(self):
-        self.conf('10-epub.conf', 1100, '.epub')    # stock on _HWBT20 only
-        self.conf('20-md.conf', 1101, '.md')
+        self.conf('10-epub.conf', 2100, '.epub')    # stock on _HWBT20 only
+        self.conf('20-md.conf', 2101, '.md')
         lines = self.run_as('filemanager', 'nls', '/m/a.md', FM_SKIP_MODEL='1')
-        self.assertEqual(self.outcomes(lines), ['1101'], 'consistent across models')
+        self.assertEqual(self.outcomes(lines), ['2101'], 'consistent across models')
         lines = self.run_as('filemanager', '2.6', '/m/a.epub', '/m/b.md', FM_SKIP_MODEL='1', FM_MODEL='_HWBT20')
         # .epub is remapped on _NLSBR20 but stock on _HWBT20: without a model the
         # fallback must not displace the stock book reader.
-        self.assertEqual(self.outcomes(lines), ['3', '1101'])
+        self.assertEqual(self.outcomes(lines), ['3', '2101'])
 
     def test_missing_firmware_function_is_pass_through(self):
         self.standard_registry()
@@ -231,6 +238,15 @@ class FileManagerPreload(unittest.TestCase):
         # only from AppMenuConfig::parse_apps, which this fixture never calls).
         self.assertTrue((self.state / 'baker.attempts').exists(), 'launcher start guard still runs')
 
+    def test_appmenu_parse_hooks_inject_once_first_and_return_the_real_result(self):
+        self.standard_registry()
+        lines = self.run_as('menu/appmenu', 'nls')
+        self.assertEqual(lines, ['REAL parse 1', 'REAL parse_product 1', 'REAL parse_apps 1', 'RESULT parse 1',
+                                 'REAL parse_product 1', 'RESULT parse_product 0',
+                                 'REAL parse_apps 1', 'RESULT parse_apps 1'])
+        self.assertEqual((self.state / 'appmenu.attempts').read_text().strip(), '1')
+        self.assertIn('no activity maps found', self.status_text('appmenu'))
+
     def test_unpinned_file_manager_stays_stock(self):
         self.standard_registry()
         (self.parent / 'allow-unpinned').unlink()
@@ -246,44 +262,55 @@ class FileManagerPreload(unittest.TestCase):
         self.assertIn('disabled by', self.status_text())
 
     def test_invalid_entries_are_rejected(self):
-        self.conf('10-bad.conf', 1100, '.md|.m d')
-        self.conf('20-mode.conf', 1101, '.rtf', 'replace')
-        self.conf('30-orphan.conf', 1102, None, 'override')
-        self.conf('40-good.conf', 1103, '.odt')
+        self.conf('10-bad.conf', 2100, '.md|.m d')
+        self.conf('20-mode.conf', 2101, '.rtf', 'replace')
+        self.conf('30-orphan.conf', 2102, None, 'override')
+        self.conf('40-good.conf', 2103, '.odt')
         lines = self.run_as('filemanager', 'nls', '/m/a.md', '/m/b.rtf', '/m/c.odt')
-        self.assertEqual(self.outcomes(lines), ['none', 'none', '1103'])
+        self.assertEqual(self.outcomes(lines), ['none', 'none', '2103'])
         status = self.status_text()
         self.assertIn('rejected 10-bad.conf: bad extension', status)
         self.assertIn('rejected 20-mode.conf: bad extensions_mode', status)
         self.assertIn('rejected 30-orphan.conf: extensions_mode without extensions', status)
 
     def test_registry_keys_and_ids(self):
-        menutest = 'org.bread.menutest.{}'.format
-        self.conf('10-managed.conf', 1100, '.md', app_id=menutest(1100), extra='menu=App (1)\nservice=app_one\n')
-        self.conf('11-nomenu.conf', 1101, '.a1', app_id=menutest(1101), extra='menu=x\n')
-        self.conf('12-service.conf', 1102, '.a2', app_id=menutest(1102), extra='menu=x\nservice=App\n')
-        self.conf('13-dup.conf', 1103, '.a3', extra='name=again\n')
-        self.conf('14-digits.conf', 1104, '.a4', app_id=menutest(1105))
-        self.conf('15-zero.conf', 1105, '.a5', app_id=menutest('01105'))
-        self.conf('16-foreign.conf', 1106, '.a6', app_id='org.example.menutest.9')     # other prefixes are free
-        self.conf('17-menuid.conf', 1107, '.a7', app_id='org.bread.app1107', extra='menu=x\nservice=x\n')
-        self.conf('18-plain.conf', 1108, '.a8', app_id='org.bread.app1108')
-        self.conf('19-service.conf', 1109, '.a9', app_id=menutest(1109), extra='service=app_nine\n')  # policy only
-        self.conf('20-serviceid.conf', 1110, '.b0', app_id='org.bread.app1110', extra='service=x\n')
-        exts = ('md', 'a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8', 'a9', 'b0')
+        self.conf('10-managed.conf', 2100, '.md', app_id='com.example.Notes', extra='menu=App (1)\nservice=app_one\n')
+        self.conf('11-nomenu.conf', 2101, '.a1', extra='menu=x\n')
+        self.conf('12-service.conf', 2102, '.a2', extra='menu=x\nservice=App\n')
+        self.conf('13-dup.conf', 2103, '.a3', extra='name=again\n')
+        self.conf('14-old.conf', 2104, '.a4', app_id='org.bread.menutest.2104')
+        self.conf('15-short.conf', 2105, '.a5', app_id='x')
+        self.conf('16-space.conf', 2106, '.a6', app_id='org.ex ample.app')
+        self.conf('17-firmware.conf', 2107, '.a7', app_id='com.humanware.app', extra='menu=x\nservice=x\n')
+        self.conf('19-service.conf', 2109, '.a9', extra='service=app_nine\n')  # policy only
+        exts = ('md', 'a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a9')
         lines = self.run_as('filemanager', 'nls', *(f'/m/f.{x}' for x in exts))
-        self.assertEqual(self.outcomes(lines), ['1100', 'none', 'none', 'none', 'none', 'none', '1106', 'none', '1108',
-                                                '1109', 'none'])
+        self.assertEqual(self.outcomes(lines), ['2100', 'none', 'none', 'none', '2104', '2105', 'none', 'none', '2109'])
         status = self.status_text()
         for name, why in (('11-nomenu', 'menu without service'), ('12-service', 'bad service'),
-                          ('13-dup', 'duplicate key name'), ('14-digits', 'org.bread. app_id must end in id'),
-                          ('15-zero', 'org.bread. app_id must end in id'),
-                          ('17-menuid', 'menu requires app_id org.bread.menutest.<id>'),
-                          ('20-serviceid', 'service requires app_id org.bread.menutest.<id>')):
+                          ('13-dup', 'duplicate key name'), ('16-space', 'bad app_id'), ('17-firmware', 'bad app_id')):
             self.assertIn(f'rejected {name}.conf: {why}', status)
 
+    def test_an_entry_without_id_uses_its_allocated_number(self):
+        ids = Path(self.work.name) / 'ids'
+        ids.write_text('2000 com.example.notes\n2001 com.example.gone\n')
+        for name, app_id, extension in (('10-notes.conf', 'com.example.notes', '.md'), ('20-new.conf', 'com.example.new', '.rtf')):
+            (self.registry / name).write_text(f'app_id={app_id}\nname=x\nexec=/opt/bin/x\nextensions={extension}\n')
+        # An id= the table gives another app is refused, whichever file sorts first.
+        self.conf('05-early.conf', 2000, '.a1', app_id='com.example.early')
+        self.conf('30-late.conf', 2000, '.a2', app_id='com.example.late')
+        (self.system / 'sys.conf').write_text('app_id=com.example.sys\nname=x\nexec=/opt/bin/x\nextensions=.a3\n')
+        lines = self.run_as('filemanager', 'nls', '/m/a.md', '/m/b.rtf', '/m/c.a1', '/m/d.a2', '/m/e.a3',
+                            BREAD_MENUEXT_IDS=str(ids))
+        self.assertEqual(self.outcomes(lines), ['2000', 'none', 'none', 'none', 'none'])
+        status = self.status_text()
+        self.assertIn('rejected 20-new.conf: no activity number; run bread-menu sync', status)
+        self.assertIn('rejected 05-early.conf: id 2000 is allocated to com.example.notes', status)
+        self.assertIn('rejected 30-late.conf: id 2000 is allocated to com.example.notes', status)
+        self.assertIn('rejected sys.conf: system registry entries need id=', status)
+
     def test_no_claims_is_pass_through(self):
-        self.conf('10-plain.conf', 1100)
+        self.conf('10-plain.conf', 2100)
         lines = self.run_as('filemanager', 'nls', '/m/a.md', '/m/b.pdf')
         self.assertEqual(self.outcomes(lines), ['none', '3'])
         self.assertIn('0 application(s) claim 0 extension(s)', self.status_text())

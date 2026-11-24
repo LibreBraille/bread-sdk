@@ -23,7 +23,7 @@ MENUEXT_IPK = $(DIST)/bread-menuext_$(MENUEXT_VERSION)_armv7-3.2.ipk
 
 RUNTIME_SOURCES = $(wildcard $(SDK)/*.c $(SDK)/*.cpp $(SDK)/*.h) build/glibc-compat.c
 MENUEXT_SOURCES = $(wildcard $(MENUEXT)/source/*) build/glibc-compat.c build/menuext-compat.c
-MENUEXT_PAYLOAD = $(MENUEXT)/package_runtime.py $(wildcard $(MENUEXT)/package/* $(MENUEXT)/package/patches/*/*)
+MENUEXT_PAYLOAD = $(MENUEXT)/package_runtime.py $(wildcard $(MENUEXT)/package/*)
 
 .PHONY: all test clean
 .DELETE_ON_ERROR:

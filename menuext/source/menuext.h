@@ -8,6 +8,16 @@
 namespace menuext {
 // Extension IDs start well above vendor IDs (3.1 uses 0..35).
 constexpr unsigned min_id = 100, max_id = 65535;
+// Activity numbers 1000-1999 belong to these system applications only
+// (bread-menu's conf_awk carries the same table).
+struct Reserved { unsigned id; const char *app_id; };
+inline constexpr Reserved reserved_ids[] = {
+    {1000, "org.librebraille.DevelopmentTools"},
+    {1001, "org.librebraille.PackageManager"},
+    {1002, "org.bread.menutest.1002"},
+    {1003, "org.bread.menutest.1003"},
+    {1004, "org.librebraille.BrailleShell"},
+};
 constexpr size_t max_extensions = 32, max_extension_length = 16;  // including the dot
 
 struct Entry {
@@ -20,13 +30,17 @@ struct Result { size_t maps, inserted, rejected; };
 
 // The pinned executable's label, or nullptr when sha256 is not pinned for process.
 const char *pin_label(const std::string &sha256, const char *process);
-bool check_entry(const std::string &id, Entry &entry, std::string &why);
+// id is nullptr when the registry file has no id= (entry.id 0: allocated by bread-menu sync).
+bool check_entry(const std::string *id, Entry &entry, std::string &why);
 // Parses registry text (key=value lines, blank lines and "#" comments; each key
 // at most once; menu only with service) into a fresh entry and checks it.
 bool parse_text(const std::string &text, Entry &entry, std::string &why);
 // Optional extensions/extensions_mode keys; nullptr means the key is absent.
 bool parse_extensions(const std::string *extensions, const std::string *mode, Entry &entry, std::string &why);
-std::vector<Entry> load_registry(const char *dir);
+// system: the /etc registry, whose entries must have an id= (no allocation table in recovery).
+std::vector<Entry> load_registry(const char *dir, bool system = false);
+// Baker's exec value: Baker runs it through /bin/sh, so the application learns its number.
+std::string launch_command(const Entry &entry);
 Result inject(const std::vector<Entry> &entries, const char *process, const std::string &exe_sha);
 void run(const char *process);
 
