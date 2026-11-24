@@ -66,15 +66,25 @@ static int commit(void *user,const uint8_t *cells,size_t width,unsigned long epo
 static void announce(void *user,const char *text,unsigned long context,unsigned long epoch){
  BreadApp *self=user;(void)context;if(current(user,epoch))(void)brt_speak(self->native,self->lease,text);
 }
+/* Activity 0: the number Baker passed in BREAD_ACTIVITY, -1 when there is none. The variable
+ * is removed either way, so the application's children do not inherit it. */
+static int activity_of(int activity){
+ const char *s=getenv("BREAD_ACTIVITY");long v=0;int bad=!s||!*s;
+ for(;!bad&&*s;s++)if(*s<'0'||*s>'9'||(v=v*10+(*s-'0'))>65535)bad=1;
+ unsetenv("BREAD_ACTIVITY");
+ if(activity)return activity;
+ return bad||!v?-1:(int)v;
+}
 BreadApp *bread_app_open(const BreadAppOptions *options){
  if(failed_open){if(bread_app_close(failed_open)){snprintf(last_error,sizeof last_error,"prior failed open is still closing; original error: %.440s",failed_error);return NULL;}failed_open=NULL;}
- if(!options||!options->name||!options->service_name||options->activity<=0||(options->flags&~(unsigned)BREAD_APP_WIDGETS)){error("invalid app metadata");return NULL;}
+ int activity=options?activity_of(options->activity):-1;
+ if(!options||!options->name||!options->service_name||activity<=0||(options->flags&~(unsigned)BREAD_APP_WIDGETS)){error("invalid app metadata");return NULL;}
  size_t width=options->width?options->width:(size_t)bread_app_cells();
  if(width!=20&&width!=40){error("unsupported braille width");return NULL;}
  BreadApp *self=calloc(1,sizeof *self);if(!self)return NULL;self->width=width;
  self->widgets=(options->flags&BREAD_APP_WIDGETS)!=0;self->depth=1;
  if(!self->widgets)self->stack[0].flags=SURFACE_SCREEN;
- self->native=brt_open("/usr/lib",options->name,options->activity);
+ self->native=brt_open("/usr/lib",options->name,activity);
  if(!self->native){error(brt_error());free(self);return NULL;}
  fprintf(stderr,"shared app: claim stable service\n");
  if(brt_claim_name(self->native,options->service_name)){error(brt_error());close_failed_open(self);return NULL;}

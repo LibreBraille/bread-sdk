@@ -59,6 +59,10 @@ int brt_poll_event(BrtRuntime *r, int ms, BrtEvent *e) {
     *e = queued_events[0]; memmove(queued_events, queued_events + 1, --queued_count * sizeof *e); return 1;
 }
 int brt_state(BrtRuntime *r, BrtState *s) { (void)r; memset(s, 0, sizeof *s); s->focused = 1; s->root_current = 1; return 0; }
+static int opened_activity;
+BrtRuntime *brt_open(const char *d, const char *n, int activity) {
+    (void)d; (void)n; opened_activity = activity; fake_error = "no native runtime here"; return NULL;
+}
 
 static BreadApp *fresh(void) {
     static BreadApp app;
@@ -212,6 +216,42 @@ int main(void) {
     create(13, 12);
     assert(bread_app_pop(app, 12) == -1 && !strcmp(bread_app_error(), "a container with children cannot be destroyed"));
     assert(bread_app_top(app) == 10);
+
+    /* bread_app_open with activity 0 opens the number Baker passed in BREAD_ACTIVITY. */
+    {
+        BreadAppOptions options = {"notes", "com.humanware.app.notes", 0, 20, 0};
+        const char *bads[] = {NULL, "", "0", "65536", "20x"};
+        for (size_t i = 0; i < sizeof bads / sizeof *bads; i++) {
+            const char *bad = bads[i];
+            if (bad) setenv("BREAD_ACTIVITY", bad, 1); else unsetenv("BREAD_ACTIVITY");
+            opened_activity = -1;
+            assert(!bread_app_open(&options) && !strcmp(bread_app_error(), "invalid app metadata") && opened_activity == -1);
+        }
+        setenv("BREAD_ACTIVITY", "2000", 1);
+        assert(!bread_app_open(&options) && opened_activity == 2000 && !getenv("BREAD_ACTIVITY"));
+        options.activity = 1100;
+        setenv("BREAD_ACTIVITY", "2000", 1);
+        assert(!bread_app_open(&options) && opened_activity == 1100 && !getenv("BREAD_ACTIVITY"));
+        /* Random values: only 1-65535 in decimal digits opens. */
+        options.activity = 0;
+        const char alphabet[] = "0123456789 +-x\t.";
+        unsigned seed = 12345;
+        for (int n = 0; n < 20000; n++) {
+            char value[8];
+            size_t length = ((seed = seed * 1103515245u + 12345u) >> 16) & 7, i;
+            for (i = 0; i < length; i++) value[i] = alphabet[((seed = seed * 1103515245u + 12345u) >> 16) % (sizeof alphabet - 1)];
+            value[length] = 0;
+            unsigned long v = 0;
+            int digits = length > 0;
+            for (i = 0; i < length; i++)
+                if (value[i] < '0' || value[i] > '9') digits = 0;
+                else if (v <= 65535) v = v * 10 + (unsigned long)(value[i] - '0');
+            setenv("BREAD_ACTIVITY", value, 1);
+            opened_activity = -1;
+            assert(!bread_app_open(&options) && !getenv("BREAD_ACTIVITY"));
+            assert(opened_activity == (digits && v >= 1 && v <= 65535 ? (int)v : -1));
+        }
+    }
 
     puts("app screen tests passed");
     return 0;

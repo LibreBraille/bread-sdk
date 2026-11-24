@@ -62,9 +62,12 @@ def widget_fields():
 class ProfileTable(unittest.TestCase):
     def test_menuext_entries_share_their_stock_entry_abi(self):
         table = widget_fields()
-        for name in ('nls', 'braille-reader-2.6', 'nls-3.1'):
+        # The libBaseApp copies older bread-menuext versions patched; nothing else differs.
+        names = [name for name in table if '-menuext' in name]
+        self.assertEqual(len(names), 4)
+        for name in names:
             with self.subTest(name=name):
-                self.assertEqual(table[name + '-menuext'][1], table[name][1])
+                self.assertEqual(table[name][1], table[name.split('-menuext')[0]][1])
 
     def test_nls_301_widgets_are_characterized(self):
         fields = widget_fields()['nls'][1]
@@ -124,7 +127,7 @@ class Elf32:
 class PrimaryVtableProfiles(unittest.TestCase):
     def test_primary_slot_counts_and_focus_slots_match_firmware(self):
         table = profiles()
-        self.assertEqual(len(table), 6)
+        self.assertEqual(len(table), 7)
         checked = set()
         for build in BUILDS:
             path = Path(FIRMWARE) / build / 'libBreadCommon.so'

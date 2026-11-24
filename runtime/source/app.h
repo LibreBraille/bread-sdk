@@ -11,6 +11,7 @@ unsigned bread_app_abi_version(void);
  * braille surface, and bread_app_surface does not apply to it. Either kind of app can push surface
  * screens (bread_app_push_surface). */
 enum {BREAD_APP_WIDGETS=1};
+/* activity 0: the number in BREAD_ACTIVITY, which Baker sets for every registry application. */
 typedef struct {const char *name,*service_name;int activity;size_t width;unsigned flags;} BreadAppOptions;
 /* One line of a surface, for screens the app draws itself (a terminal, a game, a custom control).
  * TEXT is translated with the user's braille settings (COMPUTER: computer braille) and panned by

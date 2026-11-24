@@ -120,6 +120,8 @@ inline constexpr Profile profiles[] = {
         "ed2af3491191ae88fe818d0387c5c8f8a8072b7a66d751e971e889b8c83f20f7",
         "bb6c8f0599feec8ed07f1618d723febf5de8a087a551db423f94abb37f3f10ad"},
      "d39b8fb5091de92bc99b72bca3882c7598d372bdc7c859737a5bf50a297ee971",0x118,0x51c, false,240,112,28,26, 192,0x80,28, 280,0x9d, 216, 320,248, 93,29, 112,26,0,0, 448,53, 288,236,44, 296,248,280,272,236, 368, 360,176,240, 50,27,28},
+    /* The *-menuext entries are the libBaseApp copies that bread-menuext before 0.3-1 patched and
+     * bind-mounted; a reader runs one until it reboots after upgrading. */
     {"nls-menuext", 0x4f0, {
         "e4ed258f7be7d2753ed50a99827f7042c1f5e8bbcc1566c24a7c153c9fdd7a8e",
         "8e869be5a5d36c7e895a8422a7955fcc8a693c9efaf163c1e5cd1eb406175a95",
@@ -127,14 +129,21 @@ inline constexpr Profile profiles[] = {
         "1ea40b8d02e55d797a7f735971f1a91141df467561a1f2c6413af7fe1ebe20e3"},
      "d5ac1637b189efc1f9e1e7bf2d370ff13b764e61804c75bee9ddfbbc4163b28f",0x118,0x4a0, false,240,112,28,26, 192,0x80,28, 280,0x9d, 192, 320,248, 93,29, 112,26,0,0, 448,53, 288,236,44, 296,248,280,272,236, 368, 360,176,240, 44,27,28},
     {"braille-reader-2.6-menuext", 0x570, {
+        "8ea6fe80bfc68641749ded62e8437d08f28601d140593ac713bfcbca0a428b10",
+        "75ded9ad4a3ff43d9635487ace5c7590d0c9d88a590c8cde45d60ddc4bc5175a",
+        "ed2af3491191ae88fe818d0387c5c8f8a8072b7a66d751e971e889b8c83f20f7",
+        "bb6c8f0599feec8ed07f1618d723febf5de8a087a551db423f94abb37f3f10ad"},
+     "d39b8fb5091de92bc99b72bca3882c7598d372bdc7c859737a5bf50a297ee971",0x118,0x51c, false,240,112,28,26, 192,0x80,28, 280,0x9d, 216, 320,248, 93,29, 112,26,0,0, 448,53, 288,236,44, 296,248,280,272,236, 368, 360,176,240, 50,27,28},
+    /* The 2.6 copy patched by bread-menuext 0.2-2 and earlier. */
+    {"braille-reader-2.6-menuext-0.2-2", 0x570, {
         "f745bbb0760ea39a58e0e33a187be1b7a6a25189d4a402500f3a7834fe30c517",
         "75ded9ad4a3ff43d9635487ace5c7590d0c9d88a590c8cde45d60ddc4bc5175a",
         "ed2af3491191ae88fe818d0387c5c8f8a8072b7a66d751e971e889b8c83f20f7",
         "bb6c8f0599feec8ed07f1618d723febf5de8a087a551db423f94abb37f3f10ad"},
      "d39b8fb5091de92bc99b72bca3882c7598d372bdc7c859737a5bf50a297ee971",0x118,0x51c, false,240,112,28,26, 192,0x80,28, 280,0x9d, 216, 320,248, 93,29, 112,26,0,0, 448,53, 288,236,44, 296,248,280,272,236, 368, 360,176,240, 50,27,28},
     /* NLS_eReader 3.1.0_build4432. libBaseApp.so is the first fingerprint file,
-     * so two entries: stock, and the bread-menuext-patched copy that the menuext
-     * boot hook bind-mounts over /usr/lib/libBaseApp.so (sha 2bf9889b). The other
+     * so two entries: stock, and the copy older bread-menuext boot hooks patched
+     * and bind-mounted over /usr/lib/libBaseApp.so (sha 2bf9889b). The other
      * four libraries, and the ABI sizes, are identical between them. app_bytes
      * 0x588 is the size PlatformBaseApp's deleting destructor passes to sized
      * delete (libBreadCommon 0x42e88 -> 0x42e96). ui 0x118 and baker 0x538 are the
