@@ -38,9 +38,8 @@ unlock installs in `/usr/lib/bread-boot`.
 | Path | Contents |
 | --- | --- |
 | `/opt/lib/bread-menuext/bread-menuext.so` | Preload library for Baker, appmenu and the file manager. |
-| `/opt/lib/bread-menuext/boot-hook` | Applies the patches and preloads at boot. |
+| `/opt/lib/bread-menuext/boot-hook` | Starts Baker, appmenu and the file manager with the preload at boot. |
 | `/opt/lib/bread-menuext/bread-menu` | Generates menu entries from registry files. |
-| `/opt/lib/bread-menuext/patches/<firmware>/` | Patch bytes and offsets for each firmware. Firmware binaries are never shipped. |
 | `/etc/init.d/S61bread-menuext` | Starts the boot hook. |
 
 Both packages need a reboot after installation.
@@ -94,7 +93,7 @@ works.
 | Directory | Contents |
 | --- | --- |
 | `runtime/` | Runtime sources, launcher and package script. |
-| `menuext/` | Menu extension sources, boot hook, `bread-menu`, firmware patches and package script. |
+| `menuext/` | Menu extension sources, boot hook, `bread-menu` and package script. |
 | `build/` | Build helpers: glibc compatibility shims, firmware import stubs and the ELF ABI checker. |
 | `third_party/dbus-armhf-headers/` | Debian's armhf D-Bus headers, used to build the runtime. |
 | `tests/` | Tests and their fixtures. |

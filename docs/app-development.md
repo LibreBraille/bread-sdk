@@ -36,7 +36,7 @@ from the reader's widgets; see [Widgets and screens](#widgets-and-screens).
 int main(void) {
     if (bread_app_abi_version() != BREAD_APP_ABI_VERSION) return 3;
     int cells = bread_app_cells();                 /* 20 or 40 */
-    BreadAppOptions options = {"notes", "com.humanware.app.notes", 1100, (size_t)cells};
+    BreadAppOptions options = {"notes", "com.humanware.app.notes", 0, (size_t)cells};
     BreadApp *app = bread_app_open(&options);
     if (!app) { fprintf(stderr, "%s\n", bread_app_error()); return 3; }
     while (!stopping) {
@@ -61,7 +61,7 @@ int main(void) {
 
 | Call | Purpose |
 | --- | --- |
-| `bread_app_open` | Registers the application under its activity number and D-Bus service name. Both must match its registry file. |
+| `bread_app_open` | Registers the application under its activity number and D-Bus service name, which must match its registry file. Activity 0 means the number Baker passes in `BREAD_ACTIVITY`. |
 | `bread_app_surface` | Declares the current view of a surface root and its input flags: `BRT_CAN_BACK`, `BRT_DISMISS_ANY`, `BRT_RAW_TERMINAL`, `BRT_EDITING`. |
 | `bread_app_poll` | Waits up to the given milliseconds for one input. Returns 1 with an input, 0 on timeout, -1 on error. |
 | `bread_app_state` | Reports whether the application is focused (`focused`) and showing its own screen rather than a native dialog (`root_current`). |
@@ -95,7 +95,7 @@ is then a list of native rows instead of a surface, and `bread_app_surface`
 does not apply to it.
 
 ```c
-BreadAppOptions options = {"notes", "com.humanware.app.notes", 1100, (size_t)cells, BREAD_APP_WIDGETS};
+BreadAppOptions options = {"notes", "com.humanware.app.notes", 0, (size_t)cells, BREAD_APP_WIDGETS};
 BreadApp *app = bread_app_open(&options);
 BrtRow rows[] = {{1, "new note"}, {2, "close"}};
 bread_app_rows(app, 0, rows, 2);
@@ -200,8 +200,7 @@ regular file owned by root, writable only by its owner, and no larger than 4 KB.
 For example:
 
 ```
-id=1100
-app_id=org.bread.menutest.1100
+app_id=com.example.notes
 name=notes
 exec=/opt/bin/bread-app-run /opt/lib/notes/notes --daemon
 menu=notes
@@ -211,8 +210,8 @@ extensions=.md|.org
 
 | Key | What it does | Rules |
 | --- | --- | --- |
-| `id` | The application's activity number. Baker launches and focuses applications by this number, and the program passes the same number to `bread_app_open`. | 100 to 65535. 1000-1004 are taken (Development Tools, Package Manager, the openbread editors, Braille Shell). |
-| `app_id` | The name the main menu uses for the activity. The menu finds the activity number from its trailing digits. | Exactly `org.bread.menutest.<id>` when `service` is set. Every `org.bread.` app_id must end in its `id`. |
+| `app_id` | The application's name in the main menu and its activity configuration. | 1-96 characters from letters, digits and `._-`, unique, not starting with `com.humanware.`. Use a reverse-DNS name of your own, such as `com.example.notes`. |
+| `id` | The application's activity number, by which Baker launches and focuses it. | Optional, and best left out: `bread-menu sync` then allocates one from 2000 up and keeps it until the registry file is removed. Baker and the generated launcher pass the number in `BREAD_ACTIVITY`, so open activity 0. An explicit `id` is 100 to 65535; 1000-1999 are reserved for system applications (Cellshock's and the NLS editors'). Required in `/etc/bread-menu/apps.d`. |
 | `name` | Baker's internal name for the activity, shown in its logs. | 1-64 characters from letters, digits, space and `._-+()`. |
 | `exec` | The command Baker runs to start the application, and the command in the generated launcher. Baker adds no arguments. | Absolute path, run through `/bin/sh`, no shell metacharacters. Start it with `/opt/bin/bread-app-run`, which checks that native applications may start on this boot. |
 | `menu` | Adds a main-menu item with this label. Without it, the application has no menu entry. | Same characters as `name`. Requires `service`. |
@@ -239,8 +238,7 @@ service name with `_` replaced by `-`.
 
 A registry file with `service` and no `menu` gets the D-Bus policy and no menu
 entry. Use it for an application that another application opens, the way
-Development Tools starts Braille Shell and focuses its activity. It needs
-`bread-menuext (>= 0.2-2)`.
+Development Tools starts Braille Shell and focuses its activity.
 
 A registry file without `menu` and `service` registers only the activity and
 its file types, and nothing is generated for it.
@@ -291,8 +289,8 @@ Cellshock's `packages/package-manager/package_app.py` and
   starts at 0.3-1.
 - Use `bread-app-runtime (>= 0.3-2)` if the application reads launch arguments
   with `bread_app_argument`.
-- Use `bread-menuext (>= 0.2-2)` for a registry file with `service` and no
-  `menu`.
+- Use `bread-menuext (>= 0.3-1)` and `bread-app-runtime (>= 0.3-4)` for a
+  registry file without `id`, an app_id other than `org.bread.app.<id>`, or activity 0.
 - Ship the registry file in `opt/etc/bread-menu/apps.d/`, mode 644. opkg takes
   over a registry file that is already on disk.
 - `postinst`: run `/bin/sh /opt/lib/bread-menuext/bread-menu sync --require <service>`.
