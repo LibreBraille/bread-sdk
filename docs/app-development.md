@@ -62,7 +62,7 @@ int main(void) {
 | Call | Purpose |
 | --- | --- |
 | `bread_app_open` | Registers the application under its activity number and D-Bus service name, which must match its registry file. Activity 0 means the number Baker passes in `BREAD_ACTIVITY`. See [When opening fails](#when-opening-fails). |
-| `bread_app_surface` | Declares the current view of a surface root and its input flags: `BRT_CAN_BACK`, `BRT_DISMISS_ANY`, `BRT_RAW_TERMINAL`, `BRT_EDITING`, `BRT_RAW_CELLS`, `BRT_EDIT_KEYS` and `BRT_RECOVER_OVERFLOW`. See [Changing the view](#changing-the-view). |
+| `bread_app_surface` | Declares the current view of a surface root and its input flags: `BRT_CAN_BACK`, `BRT_DISMISS_ANY`, `BRT_RAW_TERMINAL`, `BRT_EDITING`, and from 0.3-5 `BRT_RAW_CELLS`, `BRT_EDIT_KEYS` and `BRT_RECOVER_OVERFLOW`. See [Changing the view](#changing-the-view). |
 | `bread_app_poll` | Waits up to the given milliseconds (at most 1000) for one input. Returns 1 with an input, 0 on timeout, -1 on error. |
 | `bread_app_state` | Reports whether the application is focused (`focused`), whether its root is current (`root_current`), and whether the current screen is one of its surfaces, the root or a pushed one (`surface_current`, with its id in `current`). |
 | `bread_app_present` | Shows a frame on the top screen when it is a surface: text, optional speech text, cursor, and dots added to cells. Returns 1 when shown, 0 when not now (draw again after the next state change), -1 when the text can never be shown. Present only while focused and `surface_current`. |
@@ -81,6 +81,10 @@ cell index) and `BRT_INPUT_STATE` (focus changed). After a state change, call
 Baker starts the registry's `exec` command in the background. It passes no
 command-line arguments beyond those written in `exec`. The existing
 applications take `--daemon` to detach and write their errors to a log file.
+
+The calls in the sections below that need a newer runtime name the
+`bread-app-runtime` version that has them, such as 0.3-5; see
+[Packaging](#packaging).
 
 ### Input fields
 
@@ -106,7 +110,7 @@ resolved in this order:
 4. `Container` `PrevLine`, `NextLine`, `MoveFirst` and `MoveLast` become
    `PREVIOUS`, `NEXT`, `FIRST` and `LAST`; `Prompt` `PanLeft` and `PanRight`
    become `PAN_LEFT` and `PAN_RIGHT`; `BasicAction` `Enter` becomes `SELECT`.
-   With `BRT_EDITING|BRT_EDIT_KEYS`, this step is skipped for a key
+   With `BRT_EDITING|BRT_EDIT_KEYS` (0.3-5), this step is skipped for a key
    that `EditPrompt` binds to anything else, such as a word or paragraph move,
    so it stays `RAW`.
 5. Anything else is `BRT_INPUT_RAW` with `BRT_RAW_TERMINAL`. Otherwise the
@@ -115,7 +119,7 @@ resolved in this order:
 Which physical keys give each command depends on the reader's keymap. Apps
 ignore commands they do not know. To name a key's binding in any keymap
 context, call `bread_app_input_command(app, &input, "EditPrompt", name, sizeof name)`
-on a `COMMAND` or `RAW` input. It returns 1 with the command name, 0
+on a `COMMAND` or `RAW` input (0.3-5). It returns 1 with the command name, 0
 when the context has none, and -1 on error. It resolves the event as it
 arrived, where `bread_app_key_command` resolves a key code as a synthesized
 press. An editor can push its surface with
@@ -138,7 +142,7 @@ is a Unicode code point:
   `BRT_COMMAND_DELETE` and `BRT_COMMAND_TAB`, and Space as `' '`.
 
 The user's contracted braille is not applied to typing. To get the cells
-themselves, add `BRT_RAW_CELLS`: each typed cell then arrives as
+themselves, add `BRT_RAW_CELLS` (0.3-5): each typed cell then arrives as
 `BRT_INPUT_TEXT` with `value` U+2800 plus its dots (bit 0 dot 1 ... bit 7 dot
 8), dot 7 and dot 8 alone included. Key combinations are unchanged. Translate
 what was typed with `bread_app_backtranslate_cells(app, cells, count, 0, text, capacity)`,
@@ -148,13 +152,17 @@ time, since capital signs, number signs and contractions depend on the cells
 around them. It returns the number of code points, or -1; a capacity too small
 names the size needed in `bread_app_error`.
 
+Before 0.3-5, a cell that the firmware sent with its 0x10000 bit set reached
+the application untranslated, as `TEXT` 0x128xx. From 0.3-5 the bit is cleared
+and the cell is handled like any other.
+
 ### Routing keys and frames
 
 A `BRT_INPUT_ROUTE` names a physical cell of the frame that was on the display
 when the key was pressed. Keys wait in a queue until `bread_app_poll`, so an
 application that presents between polls can receive a route for an older frame.
 Either present at most once per poll, after handling all that poll's inputs, or
-compare serials: `bread_app_frame_serial` is the serial of the last
+compare serials (0.3-5): `bread_app_frame_serial` is the serial of the last
 frame written to the display, which an unchanged frame keeps, and
 `bread_app_input_frame` is the serial of the frame shown when the input
 `bread_app_poll` last returned was pressed (0 for a `STATE`). Read
@@ -175,7 +183,7 @@ translated again when the user's braille table changed. A frame presented
 after any screen change is spoken again, even if unchanged.
 
 An application that keeps anything it translated or measured itself can watch
-the firmware's translation revision.
+the firmware's translation revision (0.3-5).
 `bread_app_translation_revision(app, &revision)` returns 0 with the revision,
 which changes when the braille table, grade or language does, and on other
 display-profile changes. The first call also opts in: from then on
@@ -191,12 +199,12 @@ milliseconds, even while working. Input is dropped:
 | --- | --- | --- |
 | The surface's key queue | Focus or the screen changes, including a key pressed while it changes. | By the `STATE` that follows. |
 | The surface's key queue | `bread_app_surface` with a new view id or new flags. See [Changing the view](#changing-the-view). | No. |
-| The surface's key queue | More than 128 unread keys. | Fatal by default: the queue is emptied, every later key is swallowed and every later poll fails with "native input queue overflow; restart application". With `BRT_RECOVER_OVERFLOW` the queue is emptied, counted, and reported as a `STATE`, and the surface goes on. |
+| The surface's key queue | More than 128 unread keys. | Fatal by default: the queue is emptied, every later key is swallowed and every later poll fails with "native input queue overflow; restart application". With `BRT_RECOVER_OVERFLOW` (0.3-5) the queue is emptied, counted, and reported as a `STATE`, and the surface goes on. |
 | The rest of a cell spelled with several characters | Focus or the screen changes before it is read. | By the `STATE`. |
 | A typed cell | The translator fails or spells it with more than 32 characters. | No. |
 | The widget event queue | Past 64 events, superseded cursor moves and then keys. Closes, answers, Exit, activations, menu and system events, and each screen's latest cursor position, are always kept. | Logged to standard error. |
 
-`bread_app_lost` returns how many inputs and widget events were
+`bread_app_lost` (0.3-5) returns how many inputs and widget events were
 dropped since the application last asked, and clears the count.
 
 ### Changing the view
@@ -213,11 +221,15 @@ handling its keys.
 `bread_app_surface` with a new id or flags while one is on top changes nothing
 it shows but still discards its keys. In a widget application it fails.
 
+Runtimes before 0.3-5 refuse `BRT_RAW_CELLS`, `BRT_EDIT_KEYS` and
+`BRT_RECOVER_OVERFLOW` with -1, so setting one of them also tells the
+application whether the runtime has it.
+
 ### Limits
 
 | Item | Limit |
 | --- | --- |
-| Frame `text` | Valid UTF-8, at most 65536 bytes. Otherwise `bread_app_present` returns -1. |
+| Frame `text` | Valid UTF-8, at most 65536 bytes. Otherwise `bread_app_present` returns -1 (0.3-5; earlier runtimes return 0, the same as "not now"). |
 | Control characters in `text` | Each shows as one space, so tabs and line breaks are not kept. |
 | Translated cells of a frame | 262144. |
 | `speech_text` | No SDK limit. |
@@ -242,9 +254,10 @@ row labels, are not known.
 On failure `bread_app_open` returns NULL with `bread_app_error` set, and leaves
 nothing for the application to free or close. The application may call it
 again. A retry first finishes closing what the failed attempt left, and until
-then fails with "prior failed open is still closing". Activity 0
+then fails with "prior failed open is still closing". From 0.3-5, activity 0
 still means the number Baker passed, although `BREAD_ACTIVITY` is removed from
-the environment at the first attempt.
+the environment at the first attempt; with older runtimes a retry with
+activity 0 always fails with "invalid app metadata".
 
 There is one application per process. After `bread_app_close` returns 0, the
 process may open again. A failure late in opening can leave Baker believing the
@@ -485,6 +498,14 @@ The rest of this section describes the package for building it another way.
   with `bread_app_argument`.
 - Use `bread-menuext (>= 0.3-1)` and `bread-app-runtime (>= 0.3-4)` for a
   registry file without `id`, an app_id other than `org.bread.app.<id>`, or activity 0.
+- Use `bread-app-runtime (>= 0.3-5)` for `bread_app_input_command`,
+  `bread_app_backtranslate_cells`, `bread_app_frame_serial`,
+  `bread_app_input_frame`, `bread_app_translation_revision`, `bread_app_lost`,
+  the surface flags `BRT_RAW_CELLS`, `BRT_EDIT_KEYS` and
+  `BRT_RECOVER_OVERFLOW`, or `bread_app_present` returning -1 for text it can
+  never show. An application that must also run on an older runtime can look
+  the calls up with `dlsym` and probe a flag with `bread_app_surface` or
+  `bread_app_push_surface`, which refuse an unknown flag with -1.
 - Ship the registry file in `opt/etc/bread-menu/apps.d/`, mode 644. opkg takes
   over a registry file that is already on disk.
 - `postinst`: run `/bin/sh /opt/lib/bread-menuext/bread-menu sync --require <service>`.

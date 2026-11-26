@@ -12,8 +12,8 @@ typedef struct { uint32_t id; const char *label; } BrtRow;
 typedef struct { uint64_t generation; int focused; int root_current;
     unsigned native_depth, focus_transition; uint64_t focus_epoch;
     int surface_current; uint32_t current; } BrtState;
-/* BRT_RAW_CELLS, BRT_EDIT_KEYS and BRT_RECOVER_OVERFLOW are opt-in additions;
- * older runtimes refuse them with -1, so setting one also probes for it.
+/* BRT_RAW_CELLS, BRT_EDIT_KEYS and BRT_RECOVER_OVERFLOW are opt-in additions (bread-app-runtime
+ * 0.3-5); older runtimes refuse them with -1, so setting one also probes for it.
  *   BRT_RAW_CELLS         typed braille cells reach the app untranslated (see bread_app_poll in
  *                         app.h); the native layer delivers them as it always does.
  *   BRT_EDIT_KEYS         with BRT_EDITING: a key the EditPrompt keymap binds to anything but
