@@ -474,6 +474,9 @@ int bread_app_file_alias(BreadApp *,const char *path,char *buffer,size_t size);
  *   FILTER    OPEN: NULL-terminated extensions without the dot, matched ignoring case; NULL admits
  *             every file. A name with no extension is hidden whenever FILTER is set. Names that
  *             start with "." or "~" are never shown.
+ *   FLAGS     BREAD_PICK_MANAGE: the browser's context menu (the context-menu key), as the stock
+ *             editors have it: info, rename, sort, where am i, select drive and delete, and their
+ *             shortcut keys. A rename or delete is reported as BREAD_EVENT_FILE (below).
  * Folders are listed by name, files in the user's file manager sort order (bread_app_file_sort).
  * Set SIZE to sizeof(BreadPick); the fields this runtime does not know must be zero, and a size
  * smaller than this runtime's BreadPick is refused. -1 (bread_app_error) for an invalid request, a

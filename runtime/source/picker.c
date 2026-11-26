@@ -336,7 +336,7 @@ int bread_picker_alias(const BreadPickPlatform *p,const char *path,char *buffer,
 enum{ENTRY_ROWS=16382,WAIT_ABOVE=2000,LAYERS=8,MESSAGE_MS=5000};
 enum{ROW_PARENT=0xFFFFFFF0u,ROW_SELECT=0xFFFFFFF1u,ROW_MEDIUM=0x80000000u};
 enum{ID_CHOOSER=BREAD_PICKER_FIRST_ID,ID_MENU,ID_DIALOG,ID_QUESTION,ID_INFO,ID_MESSAGE,ID_WAIT};
-enum{L_WAIT=1,L_MESSAGE};
+enum{L_WAIT=1,L_MESSAGE,L_MENU,L_SORT,L_DRIVE};
 typedef struct {uint32_t id,parent;int kind,then;} Layer;
 typedef struct {
  uint32_t id;int folders,at_list,medium;
@@ -352,9 +352,11 @@ struct BreadPicker{
  Browser browser;
  Layer layers[LAYERS];size_t layer_count;
  int open,answered,answer,focus_known,focused;
+ size_t target;                      /* the entry a menu or shortcut is about */
  char *path,*left,*chosen,*chosen_encoding;BreadPicked picked;
  char *mounts;time_t mounts_read;   /* the mounts file as last read, and when */
 };
+static void take_keys(BreadPicker *,Browser *);
 /* Where the last OPEN picker of this process was left (SAVE's default destination). */
 static char last_open_folder[PATH_MAX];
 static char *dupe(const char *s){return s?strdup(s):NULL;}
@@ -597,7 +599,7 @@ int bread_picker_open(BreadPicker **out,BrtRuntime *native,const BreadPickPlatfo
  for(size_t i=sizeof(BreadPick);i<request->size;i++)
   if(((const unsigned char*)request)[i]){fail("file picker request has fields this runtime does not know");return -1;}
  if(request->mode!=BREAD_PICK_OPEN&&request->mode!=BREAD_PICK_FOLDER){fail("invalid file picker mode");return -1;}
- if(request->flags){fail("invalid file picker flags");return -1;}
+ if(request->flags&~(unsigned)BREAD_PICK_MANAGE){fail("invalid file picker flags");return -1;}
  if((request->start&&request->start[0]!='/')||(request->folder&&request->folder[0]!='/')){fail("file picker folders must be absolute");return -1;}
  BreadPicker *pk=calloc(1,sizeof *pk);if(!pk){fail("out of memory");return -1;}
  pk->native=native;pk->p=p;pk->screen=screen;pk->mode=request->mode;pk->flags=request->flags;
@@ -619,6 +621,7 @@ int bread_picker_open(BreadPicker **out,BrtRuntime *native,const BreadPickPlatfo
   fail("%s",brt_error());(void)brt_destroy_container(native,screen);bread_picker_free(pk);return -1;
  }
  pk->open=1;
+ if(pk->flags&BREAD_PICK_MANAGE)take_keys(pk,b);
  start(pk,b,pk->start,pk->select);
  *out=pk;return created|shown;
 }
@@ -649,10 +652,110 @@ int bread_picker_owns(const BreadPicker *pk,uint32_t container){
  for(size_t i=0;i<pk->layer_count;i++)if(pk->layers[i].id==container)return 1;
  return 0;
 }
+/* THE BROWSER'S MENU (BREAD_PICK_MANAGE), the stock editors' context menu, and its shortcut keys.
+ * Info, rename and delete act on the row the menu was opened on; on the storage list, "go to
+ * parent" or "select folder" they play the invalid-key sound. */
+enum{M_INFO=1,M_RENAME,M_SORT,M_WHERE,M_DRIVE,M_DELETE,M_ENCODING,M_CLOSE};
+static const char *const menu_labels[]={NULL,"Mess_CommandFileInfo","Mess_CommandRenameFileFolder",
+ "Mess_CommandSortFileFolder","Mess_CommandWhereAmI","Mess_CommandSelectDrive","Mess_CommandDeleteFileFolder",
+ "Mess_SelectEncoding","Mess_Close"};
+static const char *const sort_labels[]={"Mess_Name","Mess_Size","Mess_Date","Mess_FileType","Mess_Close"};
+/* The shortcuts as the stock editors' keymap (KeyPad context) has them: the braille chords
+ * (Space+dots is 0xF800|dots, Backspace dot 7), and the command names a QWERTY key resolves to. */
+static const struct {uint32_t code;const char *command;int action;} shortcuts[]={
+ {0xF80Au,"Info",M_INFO},{0xF857u,"Rename",M_RENAME},{0xF827u,"Sort",M_SORT},{0xF831u,"WhereAmI",M_WHERE},
+ {0xF819u,"SelectDrive",M_DRIVE},{0xF876u,"Delete",M_DELETE}};
+enum{SHORTCUTS=sizeof shortcuts/sizeof *shortcuts};
+static int managing(const BreadPicker *pk,const Browser *b){return (pk->flags&BREAD_PICK_MANAGE)&&b->id==pk->screen;}
+/* The browser's keys: each chord the firmware gives no global meaning (so a global key is never
+ * taken), and every key it leaves unhandled, for the QWERTY shortcuts. */
+static void take_keys(BreadPicker *pk,Browser *b){
+ uint32_t codes[SHORTCUTS];size_t n=0;
+ static const char *const globals[]={"PlatformBaseApp","BaseApp","baker"};
+ for(size_t i=0;i<SHORTCUTS;i++){
+  int free_key=1;char name[96];
+  for(size_t g=0;g<3&&free_key;g++)if(brt_key_command(pk->native,shortcuts[i].code,globals[g],name,sizeof name)==1)free_key=0;
+  if(free_key)codes[n++]=shortcuts[i].code;
+ }
+ if(brt_set_keys(pk->native,b->id,codes,n,BRT_KEYS_UNHANDLED)<0)fprintf(stderr,"bread picker: %s\n",brt_error());
+}
+static int menu_row(const BreadPicker *pk,int action){return action!=M_ENCODING||(pk->flags&BREAD_PICK_ENCODING);}
+static void open_menu(BreadPicker *pk,Browser *b){
+ BrtRow rows[M_CLOSE];size_t n=0;
+ for(int a=M_INFO;a<=M_CLOSE;a++)if(menu_row(pk,a))rows[n++]=(BrtRow){(uint32_t)a,menu_labels[a]};
+ push_layer(pk,ID_MENU,b->id,L_MENU,0,brt_create_ask_choice(pk->native,ID_MENU,b->id,"bread picker menu",rows,n,0));
+}
+/* The entry the menu or key is about (the focused row), or NULL. */
+static BreadPickEntry *target(BreadPicker *pk,Browser *b){
+ if(b->at_list||pk->target>=b->count)return NULL;
+ return &b->entries[pk->target];
+}
+static void choose_drive(BreadPicker *pk,Browser *b){
+ refresh_media(pk,b);
+ BrtRow rows[MEDIA_MAX];
+ for(size_t i=0;i<b->media_count;i++)rows[i]=(BrtRow){ROW_MEDIUM+(uint32_t)i,b->media[i].label};
+ size_t initial=b->at_list?(b->cursor<b->media_count?b->cursor:0):(b->medium>0?(size_t)b->medium:0);
+ push_layer(pk,ID_DIALOG,b->id,L_DRIVE,0,brt_create_ask_choice(pk->native,ID_DIALOG,b->id,"bread picker drives",rows,b->media_count,initial));
+}
+static void where(BreadPicker *pk,Browser *b){
+ if(b->at_list){message(pk,b->id,"Mess_Storage",0);return;}
+ char *alias=alias_of(pk->p,b->media,b->media_count,b->dir,1);
+ if(!alias){fprintf(stderr,"bread picker: out of memory\n");return;}
+ message(pk,b->id,alias,0);free(alias);
+}
+static int entry_action(BreadPicker *pk,Browser *b,int action);
+static int act(BreadPicker *pk,Browser *b,int action){
+ switch(action){
+  case M_SORT:{
+   BrtRow rows[5];for(uint32_t i=0;i<5;i++)rows[i]=(BrtRow){i,sort_labels[i]};
+   push_layer(pk,ID_DIALOG,b->id,L_SORT,0,brt_create_ask_choice(pk->native,ID_DIALOG,b->id,"bread picker sort",rows,5,0));
+   return 0;
+  }
+  case M_WHERE:where(pk,b);return 0;
+  case M_DRIVE:choose_drive(pk,b);return 0;
+  case M_INFO:case M_RENAME:case M_DELETE:case M_ENCODING:return entry_action(pk,b,action);
+  default:return 0;
+ }
+}
+static void relist(BreadPicker *pk,Browser *b,const char *select){
+ if(b->at_list){show_media(pk,b,b->cursor);return;}
+ char dir[PATH_MAX];snprintf(dir,sizeof dir,"%s",b->dir);
+ list(pk,b,dir,select,1);
+}
+static int key(BreadPicker *pk,Browser *b,uint32_t code){
+ for(size_t i=0;i<SHORTCUTS;i++)if(shortcuts[i].code==code)return act(pk,b,shortcuts[i].action);
+ char name[96];
+ if(brt_key_command(pk->native,code,"KeyPad",name,sizeof name)==1)
+  for(size_t i=0;i<SHORTCUTS;i++)if(!strcmp(name,shortcuts[i].command))return act(pk,b,shortcuts[i].action);
+ if(brt_feedback(pk->native,8)<0)fprintf(stderr,"bread picker: %s\n",brt_error());  /* as the firmware would */
+ return 0;
+}
+static int entry_action(BreadPicker *pk,Browser *b,int action){
+ BreadPickEntry *e=target(pk,b);
+ if(!e||action){if(brt_feedback(pk->native,8)<0)fprintf(stderr,"bread picker: %s\n",brt_error());return 0;}
+ return 0;
+}
 /* A layer closed or answered (already dropped): what follows from it. */
 static int layer_done(BreadPicker *pk,const Layer *l,const BrtEvent *e,BreadEvent *out){
- (void)pk;(void)l;(void)e;(void)out;
- return 0;
+ (void)out;
+ Browser *b=&pk->browser;
+ int answered=e->kind==BRT_EVENT_ANSWERED;
+ switch(l->kind){
+  case L_MENU:return answered?act(pk,b,(int)e->row):0;
+  case L_SORT:
+   if(answered&&e->row<4){
+    if(bread_picker_set_sort(pk->p,(int)e->row)<0)fprintf(stderr,"bread picker: %s\n",last_error);
+    relist(pk,b,NULL);
+   }
+   return 0;
+  case L_DRIVE:
+   if(answered&&e->row>=ROW_MEDIUM&&e->row-ROW_MEDIUM<b->media_count){
+    char root[PATH_MAX];snprintf(root,sizeof root,"%s",b->media[e->row-ROW_MEDIUM].root);
+    list(pk,b,root,NULL,1);
+   }
+   return 0;
+  default:return 0;
+ }
 }
 int bread_picker_take(BreadPicker *pk,const BrtEvent *e,BreadEvent *out){
  Browser *b=&pk->browser;
@@ -660,6 +763,12 @@ int bread_picker_take(BreadPicker *pk,const BrtEvent *e,BreadEvent *out){
   switch(e->kind){
    case BRT_EVENT_FOCUSED:b->cursor=e->value<0?0:(size_t)e->value;return 0;
    case BRT_EVENT_ACTIVATED:return activate(pk,b,e->row,out);
+   case BRT_EVENT_MENU:
+    if(!managing(pk,b))return 0;
+    pk->target=e->value<0?SIZE_MAX:(size_t)e->value;open_menu(pk,b);return 0;
+   case BRT_EVENT_KEY:
+    if(!managing(pk,b))return 0;
+    pk->target=b->cursor;return key(pk,b,(uint32_t)e->value);
    case BRT_EVENT_EXIT:
     if(!b->at_list){up(pk,b);return 0;}
     return finish(pk,0,NULL,NULL,out);
@@ -696,14 +805,18 @@ static void follow_media(BreadPicker *pk,Browser *b){
  if(b->at_list){
   size_t cursor=0;
   for(size_t i=0;i<b->media_count;i++)if(!strcmp(b->media[i].root,was))cursor=i;
-  set_rows(pk,b,cursor);return;
+  set_rows(pk,b,cursor);
+ }else{
+  int m=medium_of(b->media,b->media_count,b->dir);
+  if(m<0||(m==0&&b->medium>0)){
+   while(pk->layer_count){uint32_t id=pk->layers[pk->layer_count-1].id;(void)brt_close_container(pk->native,id);drop_layer(pk,id);}
+   show_media(pk,b,0);return;
+  }
+  b->medium=m;
  }
- int m=medium_of(b->media,b->media_count,b->dir);
- if(m<0||(m==0&&b->medium>0)){
-  while(pk->layer_count){uint32_t id=pk->layers[pk->layer_count-1].id;(void)brt_close_container(pk->native,id);drop_layer(pk,id);}
-  show_media(pk,b,0);return;
- }
- b->medium=m;
+ /* "select drive" showing: its rows again, the cursor on its medium. */
+ Layer *drive=layer(pk,ID_DIALOG);
+ if(drive&&drive->kind==L_DRIVE){(void)brt_close_container(pk->native,ID_DIALOG);drop_layer(pk,ID_DIALOG);choose_drive(pk,b);}
 }
 void bread_picker_tick(BreadPicker *pk){
  if(!pk->open)return;

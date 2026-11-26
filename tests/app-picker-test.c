@@ -736,6 +736,136 @@ static void hotplug(void) {
     platform.devices_changed = NULL;
 }
 
+/* Choice lists, keys and sounds. */
+int brt_create_ask_choice(BrtRuntime *r, uint32_t id, uint32_t parent, const char *name, const BrtRow *rows, size_t count, size_t initial) {
+    (void)r; (void)name; assert(count && initial < count);
+    if (fake_create(id, parent, K_CHOICE, NULL)) return -1;
+    Fake *f = fake(id);
+    for (size_t i = 0; i < count; i++) { f->ids[i] = rows[i].id; f->labels[i] = strdup(rows[i].label); }
+    f->rows = count; f->cursor = initial; return 0;
+}
+static uint32_t fake_keys[64]; static size_t fake_key_count; static unsigned fake_key_flags; static uint32_t fake_keys_of;
+int brt_set_keys(BrtRuntime *r, uint32_t id, const uint32_t *codes, size_t count, unsigned flags) {
+    (void)r; assert(count <= 64 && fake(id)); memcpy(fake_keys, codes, count * sizeof *codes);
+    fake_key_count = count; fake_key_flags = flags; fake_keys_of = id; return 0;
+}
+/* The keymaps: a QWERTY key 0x1234 is KeyPad's WhereAmI and 0x1235 its Sort; Space+D is bound
+ * globally (baker) when FAKE_GLOBAL_DRIVE. */
+static int fake_global_drive;
+int brt_key_command(BrtRuntime *r, uint32_t code, const char *context, char *out, size_t size) {
+    (void)r; const char *name = NULL;
+    if (!strcmp(context, "KeyPad")) name = code == 0x1234 ? "WhereAmI" : code == 0x1235 ? "Sort" : NULL;
+    else if (!strcmp(context, "baker") && code == 0xF819 && fake_global_drive) name = "Something";
+    if (!name) return 0;
+    snprintf(out, size, "%s", name); return 1;
+}
+static int fake_feedback[32];
+int brt_feedback(BrtRuntime *r, int feedback) { (void)r; assert(feedback >= 0 && feedback < 32); fake_feedback[feedback]++; return 1; }
+
+static const char menu_rows[] = "[Mess_CommandFileInfo]|Mess_CommandRenameFileFolder|Mess_CommandSortFileFolder|"
+    "Mess_CommandWhereAmI|Mess_CommandSelectDrive|Mess_CommandDeleteFileFolder|Mess_Close";
+#define MENU (BREAD_PICKER_FIRST_ID + 1)
+#define DIALOG (BREAD_PICKER_FIRST_ID + 2)
+#define MESSAGE (BREAD_PICKER_FIRST_ID + 5)
+/* Choose the row labelled LABEL of choice list ID: its row id and index, answered. */
+static void choose(BreadApp *app, uint32_t id, const char *label) {
+    Fake *f = fake(id); assert(f && f->kind == K_CHOICE && fake_current == id);
+    for (size_t i = 0; i < f->rows; i++) if (!strcmp(f->labels[i], label)) { send(app, BRT_EVENT_ANSWERED, id, f->ids[i], (int32_t)i); return; }
+    fprintf(stderr, "no choice %s in %s\n", label, shown(id)); assert(0);
+}
+static void menu(BreadApp *app) {
+    Fake *b = fake(40); assert(b && fake_current == 40);
+    send(app, BRT_EVENT_MENU, 40, b->ids[b->cursor], (int32_t)b->cursor);
+    assert(fake_current == MENU && fake(MENU)->parent == 40);
+}
+static void expect_message(const char *text) {
+    Fake *m = fake(MESSAGE);
+    if (!m || fake_current != MESSAGE || strcmp(m->text, text) || m->timeout != 5000) {
+        fprintf(stderr, "message: %s (want %s)\n", m ? m->text : "none", text); assert(0);
+    }
+}
+
+static void managing_menu(void) {
+    BreadApp *app = fresh();
+    char file[600]; snprintf(file, sizeof file, "%s/profile/filemanager_config.xml", root); platform.sort_file = file; unlink(file);
+    platform.devices_changed = fake_devices_changed; fake_changed = 0;
+    BreadPick r = request(BREAD_PICK_OPEN); r.flags = BREAD_PICK_MANAGE;
+    /* The shortcuts: the six chords (less one the firmware binds globally), and unhandled keys. */
+    fake_global_drive = 1;
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    assert(fake_keys_of == 40 && fake_key_flags == BRT_KEYS_UNHANDLED && fake_key_count == 5);
+    for (size_t i = 0; i < fake_key_count; i++) assert(fake_keys[i] != 0xF819);
+    assert(bread_app_pop(app, 40) == 0);
+    fake_global_drive = 0;
+    assert(bread_app_pick_file(app, 40, &r) == 0 && fake_key_count == 6);
+    /* The menu: its rows in order, the cursor on info; close and Exit go back to the same row. */
+    enter(app, "Beta"); back(app);
+    menu(app); expect_rows(MENU, menu_rows);
+    choose(app, MENU, "Mess_Close");
+    assert(fake_current == 40 && !fake(MENU)); expect_rows(40, cursor_on(documents_rows, FOLDER "Beta"));
+    menu(app); send(app, BRT_EVENT_CLOSED, MENU, 0, 0);
+    assert(fake_current == 40 && !fake(MENU) && seen_count == 0);
+    /* Info, rename and delete where there is no file or folder: the invalid-key sound. */
+    int invalid = fake_feedback[8];
+    enter(app, "alpha"); fake(40)->cursor = 2; send(app, BRT_EVENT_FOCUSED, 40, 0xFFFFFFF0u, 2);   /* "go to parent" */
+    menu(app); choose(app, MENU, "Mess_CommandFileInfo");
+    menu(app); choose(app, MENU, "Mess_CommandRenameFileFolder");
+    menu(app); choose(app, MENU, "Mess_CommandDeleteFileFolder");
+    assert(fake_feedback[8] == invalid + 3 && fake_current == 40);
+    /* Where am i: the folder in alias form for five seconds, then the same row. */
+    menu(app); choose(app, MENU, "Mess_CommandWhereAmI");
+    expect_message("storage/documents/alpha/");
+    send(app, BRT_EVENT_CLOSED, MESSAGE, 0, 1); assert(fake_current == 40 && !fake(MESSAGE));
+    back(app); menu(app); choose(app, MENU, "Mess_CommandWhereAmI"); expect_message("storage/documents/");
+    send(app, BRT_EVENT_CLOSED, MESSAGE, 0, 1);
+    /* Sort: name, size, date, file type, close, the cursor on name whatever the order; a choice
+     * writes the shared setting and lists the folder again, the cursor on the first row. */
+    enter(app, "sorts"); enter(app, "Mess_GoToParent"); enter(app, "sorts");
+    fake(40)->cursor = 3;
+    menu(app); choose(app, MENU, "Mess_CommandSortFileFolder");
+    expect_rows(DIALOG, "[Mess_Name]|Mess_Size|Mess_Date|Mess_FileType|Mess_Close");
+    choose(app, DIALOG, "Mess_Size");
+    expect_rows(40, "[B.txt]|zeta.doc|long.txt|d.pdf|a.txt|c.brf|Mess_GoToParent");
+    assert(bread_app_file_sort(app) == BREAD_SORT_SIZE);
+    menu(app); choose(app, MENU, "Mess_CommandSortFileFolder");
+    expect_rows(DIALOG, "[Mess_Name]|Mess_Size|Mess_Date|Mess_FileType|Mess_Close");
+    choose(app, DIALOG, "Mess_Close"); assert(bread_app_file_sort(app) == BREAD_SORT_SIZE && fake_current == 40);
+    menu(app); choose(app, MENU, "Mess_CommandSortFileFolder"); send(app, BRT_EVENT_CLOSED, DIALOG, 0, 0);
+    assert(bread_app_file_sort(app) == BREAD_SORT_SIZE && fake_current == 40);
+    /* The shortcuts: a chord, a QWERTY key KeyPad names, and any other key (the invalid sound). */
+    send(app, BRT_EVENT_KEY, 40, 0, 0xF827); expect_rows(DIALOG, "[Mess_Name]|Mess_Size|Mess_Date|Mess_FileType|Mess_Close");
+    choose(app, DIALOG, "Mess_Name"); expect_rows(40, "[a.txt]|B.txt|c.brf|d.pdf|long.txt|zeta.doc|Mess_GoToParent");
+    send(app, BRT_EVENT_KEY, 40, 0, 0x1234); expect_message("storage/documents/sorts/");
+    send(app, BRT_EVENT_CLOSED, MESSAGE, 0, 1);
+    send(app, BRT_EVENT_KEY, 40, 0, 0x1235); assert(fake_current == DIALOG); send(app, BRT_EVENT_CLOSED, DIALOG, 0, 0);
+    invalid = fake_feedback[8]; send(app, BRT_EVENT_KEY, 40, 0, 0x4321); assert(fake_feedback[8] == invalid + 1);
+    assert(seen_count == 0);
+    /* Select drive: the storage list's rows, the cursor on the current medium; a choice lists its
+     * root. It follows media coming and going while it shows. */
+    fake_devices = usb_xml;
+    menu(app); choose(app, MENU, "Mess_CommandSelectDrive"); expect_rows(DIALOG, "[Mess_Storage]|Mess_USB");
+    choose(app, DIALOG, "Mess_USB"); expect_rows(40, "[" FOLDER "sub]|one.txt|Mess_GoToParent");
+    send(app, BRT_EVENT_KEY, 40, 0, 0xF819); expect_rows(DIALOG, "Mess_Storage|[Mess_USB]");
+    send(app, BRT_EVENT_CLOSED, DIALOG, 0, 0);
+    send(app, BRT_EVENT_KEY, 40, 0, 0xF831); expect_message("usb");
+    send(app, BRT_EVENT_CLOSED, MESSAGE, 0, 1);
+    back(app); send(app, BRT_EVENT_KEY, 40, 0, 0xF831); expect_message("Mess_Storage");
+    send(app, BRT_EVENT_CLOSED, MESSAGE, 0, 1);
+    fake_devices = "<ExternDevice></ExternDevice>"; fake_changed = 1; poll_app(app);
+    send(app, BRT_EVENT_KEY, 40, 0, 0xF819); expect_rows(DIALOG, "[Mess_Storage]");
+    fake_devices = usb_xml; fake_changed = 1; poll_app(app);
+    expect_rows(DIALOG, "[Mess_Storage]|Mess_USB"); assert(fake_current == DIALOG);
+    choose(app, DIALOG, "Mess_Storage");
+    expect_rows(40, "[" FOLDER "books]|" FOLDER "documents|" FOLDER "release-notes|" FOLDER "x|Mess_GoToParent");
+    assert(bread_app_pop(app, 40) == 0); no_fakes_left();
+    /* Without BREAD_PICK_MANAGE: no keys taken, no menu. */
+    r.flags = 0; fake_key_count = 99;
+    assert(bread_app_pick_file(app, 40, &r) == 0 && fake_key_count == 99);
+    send(app, BRT_EVENT_MENU, 40, 0, 0); assert(fake_current == 40 && !fake(MENU));
+    assert(bread_app_pop(app, 40) == 0); no_fakes_left();
+    fake_devices = "<ExternDevice></ExternDevice>"; platform.devices_changed = NULL; unlink(file);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     snprintf(root, sizeof root, "%s", argv[1]);
@@ -761,6 +891,7 @@ int main(int argc, char **argv) {
     picker_api();
     limits();
     hotplug();
+    managing_menu();
     puts("app picker tests passed");
     return 0;
 }
