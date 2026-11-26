@@ -560,14 +560,15 @@ static int over(BreadApp *self,uint32_t screen,unsigned flags,int created){
  self->stack[self->depth].id=screen;self->stack[self->depth].flags=flags;self->depth++;
  return created|shown;
 }
-static int room(BreadApp *self){
+static int room(BreadApp *self,uint32_t screen){
  if(!self)return 0;
+ if(screen>=BREAD_PICKER_FIRST_ID&&screen<=BREAD_PICKER_LAST_ID){error("reserved screen id");return 0;}
  if(self->depth==sizeof self->stack/sizeof *self->stack){error("too many screens");return 0;}
  return 1;
 }
 static uint32_t top(BreadApp *self){return self->stack[self->depth-1].id;}
 int bread_app_push(BreadApp *self,uint32_t screen,unsigned flags){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  if(flags&~(unsigned)BREAD_SCREEN_MANUAL_BACK){error("invalid screen flags");return -1;}
  /* With a parent, the firmware itself closes the screen to it on Exit. Without one it is a root
   * like screen 0, whose Exit the firmware takes as leaving the app unless the list keeps it
@@ -580,41 +581,41 @@ int bread_app_push(BreadApp *self,uint32_t screen,unsigned flags){
  return over(self,screen,flags,created);
 }
 int bread_app_push_surface(BreadApp *self,uint32_t screen,unsigned flags){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  if(flags&~127u){error("invalid surface flags");return -1;}
  return over(self,screen,SURFACE_SCREEN|flags,brt_create_surface(self->native,screen,top(self),flags));
 }
 int bread_app_message(BreadApp *self,uint32_t screen,const char *text,unsigned timeout_ms,int feedback){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,0,brt_create_message(self->native,screen,top(self),text,timeout_ms,feedback));
 }
 int bread_app_ask(BreadApp *self,uint32_t screen,const char *question,const char *confirm,const char *cancel,int feedback){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,0,brt_create_question(self->native,screen,top(self),question,confirm,cancel,feedback));
 }
 int bread_app_ask_choice(BreadApp *self,uint32_t screen,const BrtRow *rows,size_t count,size_t initial){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,0,brt_create_ask_choice(self->native,screen,top(self),"bread choice",rows,count,initial));
 }
 int bread_app_document(BreadApp *self,uint32_t screen,const char *text){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,0,brt_create_document(self->native,screen,top(self),"bread document",text));
 }
 int bread_app_wait(BreadApp *self,uint32_t screen,const char *message,unsigned flags){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,0,brt_create_wait(self->native,screen,top(self),message,flags));
 }
 int bread_app_value(BreadApp *self,uint32_t screen,const char *label,const char *initial,const char *confirm,
  const char *cancel,unsigned flags){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,KEEP_ANSWERED,brt_create_value(self->native,screen,top(self),label,initial,confirm,cancel,flags));
 }
 int bread_app_form(BreadApp *self,uint32_t screen,const char *title,const char *confirm,const char *cancel){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,KEEP_ANSWERED,brt_create_form(self->native,screen,top(self),title,confirm,cancel));
 }
 int bread_app_editor(BreadApp *self,uint32_t screen,const char *label,const char *initial){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,KEEP_ANSWERED,brt_create_editor(self->native,screen,top(self),label,initial));
 }
 int bread_app_pop(BreadApp *self,uint32_t screen){
@@ -686,7 +687,7 @@ int bread_app_close(BreadApp *self){
 /* A document reports Exit as BACK and is never closed by the firmware, like a screen pushed with
  * BREAD_SCREEN_MANUAL_BACK, but it has a parent, which the native document needs. */
 int bread_app_doc(BreadApp *self,uint32_t screen,unsigned flags){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,0,brt_create_doc(self->native,screen,top(self),flags));
 }
 int bread_app_doc_set_text(BreadApp *self,uint32_t screen,const char *text,size_t size,size_t cursor,size_t display){

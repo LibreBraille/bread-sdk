@@ -227,6 +227,21 @@ static void aliases(void) {
     fake_devices = "<ExternDevice></ExternDevice>";
 }
 
+static void reserved(void) {
+    BreadApp *app = fresh();
+    static const BrtRow row = {1, "a"};
+    for (uint32_t id = BREAD_PICKER_FIRST_ID; ; id = BREAD_PICKER_LAST_ID) {
+        assert(bread_app_push(app, id, 0) == -1 && !strcmp(bread_app_error(), "reserved screen id"));
+        assert(bread_app_push_surface(app, id, 0) == -1 && !strcmp(bread_app_error(), "reserved screen id"));
+        assert(bread_app_message(app, id, "m", 0, 0) == -1 && bread_app_ask(app, id, "q", "y", "n", 0) == -1);
+        assert(bread_app_ask_choice(app, id, &row, 1, 0) == -1 && bread_app_document(app, id, "d") == -1);
+        assert(bread_app_wait(app, id, "w", 0) == -1 && bread_app_value(app, id, "l", "", "y", "n", 0) == -1);
+        assert(bread_app_form(app, id, "f", "y", "n") == -1 && bread_app_editor(app, id, "e", "") == -1);
+        assert(!strcmp(bread_app_error(), "reserved screen id") && app->depth == 1);
+        if (id == BREAD_PICKER_LAST_ID) break;
+    }
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     snprintf(root, sizeof root, "%s", argv[1]);
@@ -246,6 +261,7 @@ int main(int argc, char **argv) {
     sorting();
     storage();
     aliases();
+    reserved();
     puts("app picker tests passed");
     return 0;
 }

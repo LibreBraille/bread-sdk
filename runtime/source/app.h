@@ -225,6 +225,8 @@ int bread_app_focus(BreadApp *,int activity);
  * it, without a report.
  * While a widget screen shows, a surface root is covered: bread_app_poll reports a state change
  * when it is uncovered, as for any focus change. */
+/* From bread-app-runtime 0.4-2 screen ids 0xFFFFFF00 to 0xFFFFFFFE are the file picker's own: every call
+ * that creates a screen refuses them with "reserved screen id". */
 enum {BREAD_SCREEN_MANUAL_BACK=1};
 int bread_app_push(BreadApp *,uint32_t screen,unsigned flags);
 /* A surface screen: the app draws it with bread_app_present and gets its keys from bread_app_poll,
