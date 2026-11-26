@@ -19,8 +19,10 @@ typedef struct {const char *name,*service_name;int activity;size_t width;unsigne
  * TEXT is translated by the firmware's braille translation service, with the table the firmware
  * uses for the display (the user's language and grade), or its computer braille table with
  * COMPUTER. It must be valid UTF-8 of at most 65536 bytes; each control character (tabs and line
- * breaks too) shows as a space. The runtime keeps no position information: CURSOR, PAN and DOTS
- * are physical display cells after translation, not text positions. A frame presented again
+ * breaks too) shows as a space. The frame keeps no position information: CURSOR, PAN and DOTS
+ * are physical display cells after translation, not text positions. To place a cursor at a text
+ * position or map a routing key back to text, translate with bread_app_braille and draw
+ * its cells as DOTS with TEXT "". A frame presented again
  * after any screen change is spoken again, even if unchanged.
  * Progress and status belong in widgets (a wait screen, progress or status rows). */
 typedef struct {const char *text,*speech_text;int computer;size_t pan;unsigned long context;
@@ -145,6 +147,62 @@ int bread_app_backtranslate(BreadApp *,unsigned dots,uint32_t *,size_t);
  * of a contraction) should be translated with it. bread-app-runtime 0.3-5. */
 int bread_app_backtranslate_cells(BreadApp *,const uint8_t *cells,size_t count,int computer,
  uint32_t *text,size_t capacity);
+/* BRAILLE WITH POSITIONS. bread_app_braille translates SIZE bytes of
+ * UTF-8 TEXT (no NUL, at most 65536 bytes) as a frame's TEXT would be shown: with the table the
+ * firmware uses for the display, or computer braille with BREAD_BRAILLE_COMPUTER. Text indices
+ * count code points as the runtime decodes them, each control character (tab, line break) one,
+ * shown as a space; they run from 0 to bread_app_braille_length, the end. CURSOR is a text index
+ * (clamped to 0..length, so SIZE_MAX means the end); the cells do not depend on it. NULL on error
+ * (bread_app_error), including a translator that names no table. It costs two translator calls
+ * (one for empty text), each about 2 ms on the device (1.8 to 6 ms observed).
+ * Free it with bread_app_braille_free, before bread_app_close. Each object is fixed: translate
+ * again when the text changes, or when bread_app_translation_revision no longer equals
+ * bread_app_braille_revision.
+ *   cells        the cells (bit 0 dot 1 ... bit 7 dot 8), COUNT of them, owned by the object
+ *   cursor_cell  bread_app_braille_cell_of(CURSOR), known without a further call
+ *   grade        0 computer braille, 1 or 2, as the translator reports its table
+ *   revision     the firmware's translation revision when it was translated
+ *   exact        1: every position comes from the firmware's translator
+ * bread_app_braille_cell_of: the first cell of text index INDEX (0..length; the end is COUNT), or
+ * -1. Characters translated together (a contraction, a capital or number sign and its letter,
+ * whitespace the translator collapses) share their group's first cell, so cell_of never decreases
+ * with INDEX but may stay the same. With computer braille every position is known after
+ * bread_app_braille; with grade 1 or 2 each new index costs one translator call, then is kept.
+ * bread_app_braille_text_of: for CELL (0..COUNT), the first text index whose cell is at least CELL
+ * (for COUNT, the first of any trailing characters that produce no cell, normally the end), or
+ * -1. FIRST and LAST (may be NULL) get the text range of the group CELL belongs to, the characters
+ * that produced it; for COUNT, the return value and the end. For the first cell of a group the
+ * return value is FIRST; for a later cell of one (the letter after a capital sign) it is the
+ * group after. Costs about 2*log2(length) calls with grade 1 or 2 the first time, fewer once
+ * positions are known. Both fail with -1 for an index or cell out of range, and permanently for
+ * the object (translate again) when the translator's answers disagree: cells that changed between
+ * calls, or positions that are not monotone. */
+typedef struct BreadBraille BreadBraille;
+enum {BREAD_BRAILLE_COMPUTER=1};
+BreadBraille *bread_app_braille(BreadApp *,const char *text,size_t size,unsigned flags,size_t cursor);
+const uint8_t *bread_app_braille_cells(const BreadBraille *,size_t *count);
+size_t bread_app_braille_length(const BreadBraille *);
+size_t bread_app_braille_cursor_cell(const BreadBraille *);
+int bread_app_braille_grade(const BreadBraille *);
+uint32_t bread_app_braille_revision(const BreadBraille *);
+int bread_app_braille_exact(const BreadBraille *);
+long bread_app_braille_cell_of(BreadBraille *,size_t index);
+long bread_app_braille_text_of(BreadBraille *,size_t cell,size_t *first,size_t *last);
+void bread_app_braille_free(BreadBraille *);
+/* An editor, per frame, with B for the line it shows:
+ *   1. Translate the line with the text cursor: B = bread_app_braille(app, line, size, 0, cursor).
+ *      When only the cursor moves, keep B and take bread_app_braille_cell_of(B, cursor) (one call
+ *      the first time); translate again when the line changes or the revision does.
+ *   2. Choose PAN so that the cursor's cell shows, for example cell / width * width.
+ *   3. Copy cells[pan .. pan + width) into a width-byte DOTS array (0 past the end), OR dots 7-8
+ *      over a selection's cells, from bread_app_braille_cell_of of its two edges, and present
+ *      BreadAppFrame{.text = "", .dots = dots, .cursor = cursor_cell - pan, .cursor_visible = 1,
+ *      .speech_text = ...}: with TEXT "" the display is exactly these cells, so it matches the map.
+ *   4. A ROUTE input on cell VALUE: bread_app_braille_text_of(B, pan + VALUE, &first, &last) and
+ *      put the cursor on FIRST (clamp pan + VALUE to COUNT first, past the end of the text).
+ *   5. Pan edges: bread_app_braille_text_of(B, pan, ...) names the first character a window
+ *      starting at PAN shows, and bread_app_braille_cell_of(B, first) the start of its group, to
+ *      start a window on a whole group. */
 int bread_app_home(BreadApp *);
 /* Move focus to another running menu activity, such as a packaged application. */
 int bread_app_focus(BreadApp *,int activity);

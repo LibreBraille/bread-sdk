@@ -367,6 +367,137 @@ int bread_app_translation_revision(BreadApp *self,uint32_t *revision){
  if(!self->watch_revision){self->watch_revision=1;self->seen_revision=*revision;}
  return 0;
 }
+/* A translation and its text->cell map: map[t] is the first cell of text index t, -1 until known.
+ * Each new index costs one forwardW with that index as cursor, with the table id of the first call;
+ * every reply must have the same cells and agree with every entry already known (monotone). The
+ * translation is borrowed from the app. */
+struct BreadBraille {
+ BreadTranslation *translation;char table[256];int grade,broken;uint32_t revision;
+ uint32_t *text;size_t length,cursor,cursor_cell;uint8_t *cells;size_t count;
+ long *map;int32_t *reply;unsigned char *valid;
+};
+static void braille_fail(BreadBraille *b,const char *text){b->broken=1;error(text);}
+/* One forwardW with cursor AT: 1 with the cell of text index AT in CELL, checking the cells against
+ * those of the first call when there was one. A position whose validity flag is false is cell 0:
+ * the service flags a computed cursor position false when its answer is 0. */
+static int braille_ask(BreadBraille *b,size_t at,long *cell){
+ uint8_t *cells;size_t count;
+ if(!bread_translation_forward_map(b->translation,b->table,b->text,b->length,at,&cells,&count,b->reply,b->valid)){
+  error("braille translation failed");return 0;
+ }
+ if(b->cells&&(count!=b->count||memcmp(cells,b->cells,count))){free(cells);braille_fail(b,"braille translation changed between calls");return 0;}
+ if(!b->cells){b->cells=cells;b->count=count;}else free(cells);
+ if(b->valid[0]&&b->reply[0]){braille_fail(b,"braille positions do not start at cell 0");return 0;}
+ if(b->valid[b->length]&&(b->reply[b->length]<0||(size_t)b->reply[b->length]!=b->count)){
+  braille_fail(b,"braille positions do not end at the last cell");return 0;
+ }
+ *cell=at==0?0:at==b->length?(long)b->count:b->valid[at]?(long)b->reply[at]:0;
+ return 1;
+}
+/* Whether CELL for text index T agrees with every known entry: in 0..count, and monotone. */
+static int braille_consistent(const BreadBraille *b,size_t t,long cell){
+ if(cell<0||(size_t)cell>b->count)return 0;
+ for(size_t j=0;j<=b->length;j++){
+  long known=b->map[j];if(known<0)continue;
+  if((j<t&&known>cell)||(j>t&&known<cell)||(j==t&&known!=cell))return 0;
+ }
+ return 1;
+}
+BreadBraille *bread_app_braille(BreadApp *self,const char *text,size_t size,unsigned flags,size_t cursor){
+ if(!self||(!text&&size)||(flags&~(unsigned)BREAD_BRAILLE_COMPUTER)){error("invalid braille request");return NULL;}
+ if(size>65536){error("braille text is longer than 65536 bytes");return NULL;}
+ if(size&&memchr(text,0,size)){error("braille text contains NUL");return NULL;}
+ char *copy=malloc(size+1);if(!copy){error("out of memory");return NULL;}
+ if(size)memcpy(copy,text,size);
+ copy[size]=0;
+ BreadBraille *b=calloc(1,sizeof *b);
+ if(!b){free(copy);error("out of memory");return NULL;}
+ b->translation=self->translation;
+ if(bread_text_decode(copy,&b->text,&b->length)){free(copy);free(b);error("braille text is not valid UTF-8");return NULL;}
+ free(copy);
+ b->map=malloc((b->length+1)*sizeof *b->map);b->reply=malloc((b->length+1)*sizeof *b->reply);b->valid=malloc(b->length+1);
+ if(!b->map||!b->reply||!b->valid){bread_app_braille_free(b);error("out of memory");return NULL;}
+ for(size_t i=0;i<=b->length;i++)b->map[i]=-1;
+ /* The revision before translating: if the table changes meanwhile, the app sees it as stale. */
+ if(brt_translation_revision(self->native,&b->revision)){error(brt_error());bread_app_braille_free(b);return NULL;}
+ if(!bread_translation_table(self->translation,(flags&BREAD_BRAILLE_COMPUTER)!=0,b->table,&b->grade)){
+  error("the braille translator named no table");bread_app_braille_free(b);return NULL;
+ }
+ b->cursor=cursor<b->length?cursor:b->length;
+ long cell=0;
+ if(b->length){
+  if(!braille_ask(b,b->cursor,&cell)){bread_app_braille_free(b);return NULL;}
+  size_t k=0;while(k<=b->length&&b->valid[k])k++;
+  if(k>b->length){ /* every entry computed (computer braille): the whole map in one call */
+   for(size_t i=0;i<=b->length;i++){
+    if(b->reply[i]<0||(size_t)b->reply[i]>b->count||(i&&b->reply[i]<b->map[i-1])){
+     error("braille positions are not monotone");bread_app_braille_free(b);return NULL;
+    }
+    b->map[i]=b->reply[i];
+   }
+  }
+ }else b->cells=calloc(1,1);
+ if(!b->cells){error("out of memory");bread_app_braille_free(b);return NULL;}
+ b->map[0]=0;b->map[b->length]=(long)b->count;
+ if(!braille_consistent(b,b->cursor,cell)){error("braille positions are not monotone");bread_app_braille_free(b);return NULL;}
+ b->map[b->cursor]=cell;b->cursor_cell=(size_t)cell;
+ return b;
+}
+const uint8_t *bread_app_braille_cells(const BreadBraille *b,size_t *count){
+ if(count)*count=b?b->count:0;
+ return b?b->cells:NULL;
+}
+size_t bread_app_braille_length(const BreadBraille *b){return b?b->length:0;}
+size_t bread_app_braille_cursor_cell(const BreadBraille *b){return b?b->cursor_cell:0;}
+int bread_app_braille_grade(const BreadBraille *b){return b?b->grade:-1;}
+uint32_t bread_app_braille_revision(const BreadBraille *b){return b?b->revision:0;}
+int bread_app_braille_exact(const BreadBraille *b){return b?1:0;}
+long bread_app_braille_cell_of(BreadBraille *b,size_t index){
+ if(!b){error("invalid braille");return -1;}
+ if(b->broken){error("braille positions are inconsistent; translate again");return -1;}
+ if(index>b->length){error("text index out of range");return -1;}
+ if(b->map[index]>=0)return b->map[index];
+ long cell;if(!braille_ask(b,index,&cell))return -1;
+ if(!braille_consistent(b,index,cell)){braille_fail(b,"braille positions are not monotone");return -1;}
+ b->map[index]=cell;return cell;
+}
+/* The first text index whose cell is at least CELL (at most count), or -1. The search starts
+ * between the known entries around CELL, so known positions cost no call. */
+static long braille_lower(BreadBraille *b,size_t cell){
+ size_t low=0,high=b->length; /* cell_of(length) == count >= CELL */
+ for(size_t j=0;j<=b->length;j++){
+  long known=b->map[j];if(known<0)continue;
+  if((size_t)known<cell){if(j+1>low)low=j+1;}else if(j<high)high=j;
+ }
+ while(low<high){
+  size_t middle=low+(high-low)/2;long at=bread_app_braille_cell_of(b,middle);if(at<0)return -1;
+  if((size_t)at>=cell)high=middle;else low=middle+1;
+ }
+ return (long)low;
+}
+long bread_app_braille_text_of(BreadBraille *b,size_t cell,size_t *first,size_t *last){
+ if(!b){error("invalid braille");return -1;}
+ if(b->broken){error("braille positions are inconsistent; translate again");return -1;}
+ if(cell>b->count){error("cell out of range");return -1;}
+ long at=braille_lower(b,cell);if(at<0)return -1;
+ size_t from=(size_t)at,to=b->length;
+ if(cell<b->count&&(first||last)){
+  /* The cell's group: the last index whose cell is at most CELL, back to the first index with the
+   * same cell. */
+  long after=braille_lower(b,cell+1);if(after<0)return -1;
+  to=(size_t)after-1; /* after >= 1, since cell_of(0) == 0 <= CELL */
+  long start=bread_app_braille_cell_of(b,to);if(start<0)return -1;
+  long begin=braille_lower(b,(size_t)start);if(begin<0)return -1;
+  from=(size_t)begin;
+ }
+ if(first)*first=from;
+ if(last)*last=to;
+ return at;
+}
+void bread_app_braille_free(BreadBraille *b){
+ if(!b)return;
+ free(b->text);free(b->cells);free(b->map);free(b->reply);free(b->valid);free(b);
+}
 uint64_t bread_app_frame_serial(BreadApp *self){
  uint64_t frame=0;if(self&&brt_frame_serial(self->native,&frame))frame=0;return frame;
 }

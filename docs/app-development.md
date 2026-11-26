@@ -173,9 +173,10 @@ route whose frame is older than the one the application mapped.
 
 `TEXT` in a frame is translated by the firmware's braille translation service,
 with the table the firmware uses for the display (the user's language and
-grade), or its computer braille table with `computer`. The runtime keeps no
+grade), or its computer braille table with `computer`. A frame keeps no
 position information: `cursor`, `pan` and `dots` count physical display cells
-after translation, not text positions.
+after translation, not text positions. To work with text positions, translate
+with `bread_app_braille`; see [Braille positions](#braille-positions).
 
 Present after every poll. A present with unchanged text is cheap: translations
 are cached, an identical frame is not written again, and the frame is
@@ -189,6 +190,93 @@ which changes when the braille table, grade or language does, and on other
 display-profile changes. The first call also opts in: from then on
 `bread_app_poll` reports a `BRT_INPUT_STATE` when the revision changes, so the
 application translates again and redraws.
+
+### Braille positions
+
+An editor needs to know which cells each character produced: to place the
+cursor, to mark a selection, to pan, and to turn a routing key back into a text
+position. With contracted braille this is not one cell per character. In grade
+2, "standing" is three cells (st, and, ing), a capital or number sign belongs to
+the character after it, and the translator collapses whitespace: two spaces
+become one cell and three become two, even in grade 1. Ask the runtime
+instead of guessing:
+
+```c
+BreadBraille *b = bread_app_braille(app, line, strlen(line), 0, cursor);
+```
+
+It translates `size` bytes of UTF-8 (without NUL, at most 65536 bytes) exactly
+as a frame's `text` would be shown, with the display table, or computer braille
+with `BREAD_BRAILLE_COMPUTER`. Text positions count code points as the runtime
+decodes them, a control character (tab, line break) counting as one and shown
+as a space, from 0 to `bread_app_braille_length(b)`, the end. `cursor` is a
+text position; it is clamped to that range, and does not change the cells. It
+returns NULL with `bread_app_error` on failure, including a translator that
+names no table. Free the object with `bread_app_braille_free` before
+`bread_app_close`.
+
+| Call | Returns |
+| --- | --- |
+| `bread_app_braille_cells(b, &count)` | The cells (bit 0 dot 1 ... bit 7 dot 8), owned by the object. |
+| `bread_app_braille_cursor_cell(b)` | The cell of `cursor`, known without a further call. |
+| `bread_app_braille_cell_of(b, index)` | The first cell of text position `index` (the end is `count`), or -1. Characters translated together share their group's first cell, so it never decreases but can stay the same. |
+| `bread_app_braille_text_of(b, cell, &first, &last)` | The first text position whose cell is at least `cell` (0 to `count`), or -1. `first` and `last` (either may be NULL) get the text range of the group that produced `cell`. For a later cell of a group, such as the letter after a capital sign, the return value is the next group and `first` is the character the cell belongs to. |
+| `bread_app_braille_length(b)` | The number of text positions before the end. |
+| `bread_app_braille_grade(b)` | 0 for computer braille, else 1 or 2, as the translator reports its table. |
+| `bread_app_braille_revision(b)` | The translation revision when it was translated. |
+| `bread_app_braille_exact(b)` | 1: every position comes from the firmware's translator. |
+
+An editor uses it on every frame:
+
+1. Translate the line it shows, with the text cursor. When only the cursor
+   moves, keep the object and take `bread_app_braille_cell_of(b, cursor)`.
+   Translate again when the line changes, or when
+   `bread_app_translation_revision` no longer equals
+   `bread_app_braille_revision(b)`. Opting in to the revision also brings a
+   `STATE` when it changes.
+2. Choose `pan` so that the cursor's cell shows, for example `cell / width *
+   width`.
+3. Copy `cells[pan]` to `cells[pan + width - 1]` into a `width`-byte array (0
+   past the end), add dots 7 and 8 over a selection, from
+   `bread_app_braille_cell_of` of its two edges, and present it as `dots` with
+   `text` "":
+
+   ```c
+   BreadAppFrame frame = {.text = "", .dots = window, .cursor = cursor_cell - pan,
+                          .cursor_visible = 1, .speech_text = line};
+   ```
+
+   With `text` "" the display shows these cells alone, so what the user reads
+   is exactly what the map describes.
+4. Map a `ROUTE` input on cell `value` with
+   `bread_app_braille_text_of(b, pan + value, &first, &last)`, clamping
+   `pan + value` to `count` first for a key past the end of the text, and put
+   the cursor on `first`. Check `bread_app_input_frame` as described in
+   [Routing keys and frames](#routing-keys-and-frames).
+5. At a pan edge, `bread_app_braille_text_of(b, pan, &first, &last)` names the
+   first character a window starting at `pan` shows, and
+   `bread_app_braille_cell_of(b, first)` the start of its group, to start the
+   window on a whole group.
+
+Both position calls fail with -1 for a position or cell out of range. They fail
+for good, for that object, if the translator's answers disagree: cells that
+changed between calls, or positions that are not monotone. Translate again
+then.
+
+Performance. `bread_app_braille` makes two translator calls, one to name the
+table and one to translate (only the first for empty text). Measured on NLS
+eReader 3.1 and Braille Reader 2.6, one translation from the runtime takes
+about 2 ms (1.8 to 6 ms observed), and a whole object about 3 ms. With
+computer braille the translator returns every position at once, so `cell_of`
+and `text_of` cost nothing more. With grade 1 or 2 it returns only the
+cursor's position, so each new position `cell_of` is asked for costs one call
+and is then kept, and `text_of` costs about 2 × log2(length) calls the first
+time (about 14 for a 100-character line, about 30 ms), fewer once positions
+around it are known. On the device, `cell_of` over every position of "the
+knowledge" (12 calls) took 23 to 55 ms. Translate a line or paragraph rather
+than a whole document, keep the object while the text and revision are
+unchanged, and pass the cursor to `bread_app_braille`, since its cell comes
+free.
 
 ### Lost input
 
@@ -236,6 +324,7 @@ application whether the runtime has it.
 | `dots` | Exactly `bread_app_cells()` bytes, 20 or 40. |
 | One typed cell's text | 32 code points. |
 | `bread_app_backtranslate_cells` | 262144 cells. |
+| `bread_app_braille` text | Valid UTF-8 without NUL, at most 65536 bytes, the same as a frame's `text`. Otherwise NULL. |
 | Screen stack | 32 screens, then "too many screens". |
 | Answered dialogs kept until the next poll | 32. More are destroyed at once and cannot be read. |
 | Rows per `bread_app_rows` call | 16384. No SDK limit on label length. |
@@ -244,7 +333,7 @@ application whether the runtime has it.
 | Launch arguments | 32 pairs, keys of at most 64 bytes, values of at most 4096 bytes; otherwise all are rejected. |
 | Surface key queue | 128 unread keys (see [Lost input](#lost-input)). |
 | Widget event queue | 64 in the SDK, 256 in the native layer, for droppable events. |
-| Translator | Each call times out after 1000 ms; a changed frame takes two calls. |
+| Translator | Each call times out after 1000 ms; a changed frame takes two calls, as does `bread_app_braille` (one for empty text); see [Braille positions](#braille-positions) for the position calls. |
 
 The firmware's own limits on editor, value dialog and text field text, and on
 row labels, are not known.
