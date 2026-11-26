@@ -26,6 +26,13 @@ typedef struct {const char *text,*speech_text;int computer;size_t pan;unsigned l
  const uint8_t *dots;} BreadAppFrame;
 int bread_app_cells(void);
 int bread_app_probe(void);
+/* On failure bread_app_open returns NULL with bread_app_error set, and leaves nothing for the app
+ * to free or close. The app may call it again: a retry first finishes closing what the failed
+ * attempt left (until then it fails with "prior failed open is still closing"), and activity 0
+ * still means the number BREAD_ACTIVITY held, although the variable is removed at the first
+ * attempt. One application per process; after bread_app_close returns 0 it may
+ * open again. A failure late in opening can leave Baker believing the activity is running until
+ * the process exits, so exit rather than retry in a loop. */
 BreadApp *bread_app_open(const BreadAppOptions *);
 int bread_app_surface(BreadApp *,uint64_t view_id,unsigned flags);
 int bread_app_poll(BreadApp *,int milliseconds,BrtInput *);

@@ -229,6 +229,18 @@ int main(void) {
         }
         setenv("BREAD_ACTIVITY", "2000", 1);
         assert(!bread_app_open(&options) && opened_activity == 2000 && !getenv("BREAD_ACTIVITY"));
+        /* A retry after a failed open still opens that number, though the variable is gone. */
+        opened_activity = -1;
+        assert(!bread_app_open(&options) && opened_activity == 2000 && !getenv("BREAD_ACTIVITY"));
+        /* A new value replaces it, a bad one included. */
+        setenv("BREAD_ACTIVITY", "2001", 1);
+        assert(!bread_app_open(&options) && opened_activity == 2001);
+        setenv("BREAD_ACTIVITY", "x", 1);
+        opened_activity = -1;
+        assert(!bread_app_open(&options) && !strcmp(bread_app_error(), "invalid app metadata") && opened_activity == -1);
+        assert(!bread_app_open(&options) && opened_activity == -1);
+        setenv("BREAD_ACTIVITY", "2000", 1);
+        assert(!bread_app_open(&options) && opened_activity == 2000);
         options.activity = 1100;
         setenv("BREAD_ACTIVITY", "2000", 1);
         assert(!bread_app_open(&options) && opened_activity == 1100 && !getenv("BREAD_ACTIVITY"));

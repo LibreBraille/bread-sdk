@@ -67,13 +67,17 @@ static void announce(void *user,const char *text,unsigned long context,unsigned 
  BreadApp *self=user;(void)context;if(current(user,epoch))(void)brt_speak(self->native,self->lease,text);
 }
 /* Activity 0: the number Baker passed in BREAD_ACTIVITY, -1 when there is none. The variable
- * is removed either way, so the application's children do not inherit it. */
+ * is removed when read, so the application's children do not inherit it, and the number read is
+ * kept for a retry after a failed open (until the variable is set again). */
 static int activity_of(int activity){
- const char *s=getenv("BREAD_ACTIVITY");long v=0;int bad=!s||!*s;
- for(;!bad&&*s;s++)if(*s<'0'||*s>'9'||(v=v*10+(*s-'0'))>65535)bad=1;
- unsetenv("BREAD_ACTIVITY");
- if(activity)return activity;
- return bad||!v?-1:(int)v;
+ static int baker=-1;
+ const char *s=getenv("BREAD_ACTIVITY");
+ if(s){
+  long v=0;int bad=!*s;
+  for(;!bad&&*s;s++)if(*s<'0'||*s>'9'||(v=v*10+(*s-'0'))>65535)bad=1;
+  unsetenv("BREAD_ACTIVITY");baker=bad||!v?-1:(int)v;
+ }
+ return activity?activity:baker;
 }
 BreadApp *bread_app_open(const BreadAppOptions *options){
  if(failed_open){if(bread_app_close(failed_open)){snprintf(last_error,sizeof last_error,"prior failed open is still closing; original error: %.440s",failed_error);return NULL;}failed_open=NULL;}
