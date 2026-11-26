@@ -167,11 +167,72 @@ static void storage(void) {
     fake_devices = "<ExternDevice></ExternDevice>";
 }
 
+/* The firmware's English texts of its message ids (both catalogs), plurals as dngettext gives them;
+ * any other text is unchanged, as the firmware leaves it. */
+static const struct { const char *id, *one, *many; } catalog[] = {
+    {"Mess_Storage", "storage", 0}, {"Mess_USB", "usb", 0}, {"Mess_SD", "sd card", 0},
+    {"Mess_Cartridge", "cartridge", 0}, {"Mess_GoToParent", "go to parent", 0},
+    {"Mess_SelectFolder", "select folder", 0}, {"Mess_Name", "name", 0}, {"Mess_Path", "path", 0},
+    {"Mess_Type", "type", 0}, {"Mess_File", "file", "files"}, {"Mess_Folder", "folder", "folders"},
+    {"Mess_Size", "size", 0}, {"Mess_Byte", "byte", "bytes"}, {"Mess_LastModDate", "modified", 0},
+    {"Mess_ReadWriteStatus", "attributes", 0}, {"Mess_Readable", "readable", 0},
+    {"Mess_NotReadable", "not readable", 0}, {"Mess_Writable", "writable", 0},
+    {"Mess_NotWritable", "not writable", 0}, {"Mess_Close", "close", 0}, {"Mess_Deleted", "deleted", 0},
+    {"Mess_Canceled", "canceled", 0}, {"Mess_MissingFolder", "missing folder", 0},
+};
+static int fake_translations;
+static int fake_translate(void *user, const char *id, unsigned long n, char *buffer, size_t size) {
+    (void)user; fake_translations++;
+    const char *text = id;
+    for (size_t i = 0; i < sizeof catalog / sizeof *catalog; i++)
+        if (!strcmp(catalog[i].id, id)) text = n != 1 && n && catalog[i].many ? catalog[i].many : catalog[i].one;
+    size_t length = strlen(text);
+    if (size) { size_t k = length < size - 1 ? length : size - 1; memcpy(buffer, text, k); buffer[k] = 0; }
+    return (int)length;
+}
+static void mkdirs(const char *relative) {
+    char path[1024]; snprintf(path, sizeof path, "%s/%s", root, relative);
+    for (char *s = path + strlen(root) + 1; *s; s++) if (*s == '/') { *s = 0; mkdir(path, 0755); *s = '/'; }
+    mkdir(path, 0755);
+}
+
+static void aliases(void) {
+    BreadApp *app = fresh();
+    char path[1024], alias[1024];
+    mkdirs("userdata/documents/alpha/inner");
+    put("userdata/documents/a.txt", "a");
+    fake_devices = usb_xml;
+    mkdirs("usb/sub");
+    struct { const char *relative, *expected; } cases[] = {
+        {"userdata/documents/a.txt", "storage/documents/a.txt"}, {"userdata/documents", "storage/documents/"},
+        {"userdata/documents/", "storage/documents/"}, {"userdata/documents/alpha/inner", "storage/documents/alpha/inner/"},
+        {"userdata", "storage"}, {"usb", "usb"}, {"usb/sub", "usb/sub/"}, {"usb/gone.txt", "usb/gone.txt"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        snprintf(path, sizeof path, "%s/%s", root, cases[i].relative);
+        int length = bread_app_file_alias(app, path, alias, sizeof alias);
+        if (length != (int)strlen(cases[i].expected) || strcmp(alias, cases[i].expected)) {
+            fprintf(stderr, "alias %s: %s\n", cases[i].relative, alias); assert(0);
+        }
+    }
+    /* Off every medium: as it is; like snprintf. */
+    assert(bread_app_file_alias(app, "/etc/passwd", alias, sizeof alias) == 11 && !strcmp(alias, "/etc/passwd"));
+    snprintf(path, sizeof path, "%s/userdata/documents/a.txt", root);
+    assert(bread_app_file_alias(app, path, alias, 8) == 23 && !strcmp(alias, "storage"));
+    assert(bread_app_file_alias(app, path, NULL, 0) == 23);
+    assert(bread_app_file_alias(app, NULL, alias, sizeof alias) == -1);
+    /* A root that is a prefix of another name is not its medium. */
+    snprintf(path, sizeof path, "%s/userdatax", root);
+    assert(bread_app_file_alias(app, path, alias, sizeof alias) > 0 && !strcmp(alias, path));
+    fake_devices = "<ExternDevice></ExternDevice>";
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     snprintf(root, sizeof root, "%s", argv[1]);
     platform.name_check = fake_name_check;
     platform.devices = fake_device_list;
+    platform.translate = fake_translate;
     static char internal[600], documents[700];
     snprintf(internal, sizeof internal, "%s/userdata", root); mkdir(internal, 0755);
     snprintf(documents, sizeof documents, "%s/documents", internal); mkdir(documents, 0755);
@@ -184,6 +245,7 @@ int main(int argc, char **argv) {
     names();
     sorting();
     storage();
+    aliases();
     puts("app picker tests passed");
     return 0;
 }

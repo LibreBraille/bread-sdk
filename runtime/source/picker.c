@@ -281,3 +281,47 @@ int bread_picker_storage(const BreadPickPlatform *p,size_t index,char *path,size
  if(flags)*flags=media[index].flags;
  free(media);return good?1:-1;
 }
+
+/* PATH ALIASES, as the stock editors show and speak a path: the medium's label text, then the path
+ * below its root ("storage/documents/a.txt"), a folder with a trailing slash ("storage/documents/"),
+ * and a medium's root as the label alone ("usb"). A path on no medium is shown as it is. */
+static int translate(const BreadPickPlatform *p,const char *id,unsigned long n,char *buffer,size_t size){
+ int length=p->translate?p->translate(p->user,id,n,buffer,size):-1;
+ if(length<0)length=copy_out(id,strlen(id),buffer,size);  /* unknown: the id as it is */
+ return length;
+}
+/* The medium PATH is on (the longest root it is under), or -1. */
+static int medium_of(const Medium *media,size_t count,const char *path){
+ int best=-1;size_t best_length=0;
+ for(size_t i=0;i<count;i++){
+  size_t n=strlen(media[i].root);
+  if(!strncmp(path,media[i].root,n)&&(path[n]=='/'||!path[n])&&(best<0||n>best_length)){best=(int)i;best_length=n;}
+ }
+ return best;
+}
+/* The alias of PATH (no trailing slash) into a new string, or NULL (out of memory). */
+static char *alias_of(const BreadPickPlatform *p,const Medium *media,size_t count,const char *path,int is_dir){
+ int m=medium_of(media,count,path);
+ if(m<0)return strdup(path);
+ const char *below=path+strlen(media[m].root);
+ while(*below=='/')below++;
+ int length=translate(p,media[m].label,0,NULL,0);if(length<0)return NULL;
+ size_t rest=strlen(below),total=(size_t)length+(rest?1+rest+(is_dir?1:0):0);
+ char *out=malloc(total+1);if(!out)return NULL;
+ translate(p,media[m].label,0,out,(size_t)length+1);
+ if(rest){out[length]='/';memcpy(out+length+1,below,rest);if(is_dir)out[length+1+rest]='/';}
+ out[total]=0;return out;
+}
+int bread_picker_alias(const BreadPickPlatform *p,const char *path,char *buffer,size_t size){
+ if(!path||(!buffer&&size)){fail("invalid path");return -1;}
+ char *clean=strdup(path);if(!clean){fail("out of memory");return -1;}
+ size_t n=strlen(clean);while(n>1&&clean[n-1]=='/')clean[--n]=0;
+ Medium *media=malloc(MEDIA_MAX*sizeof *media);if(!media){free(clean);fail("out of memory");return -1;}
+ int count=media_list(p,media,MEDIA_MAX);if(count<0)count=1;
+ struct stat s;int is_dir=!file_stat(clean,&s)&&S_ISDIR(s.st_mode);
+ char *alias=alias_of(p,media,(size_t)count,clean,is_dir);
+ free(media);free(clean);
+ if(!alias){fail("out of memory");return -1;}
+ int result=copy_out(alias,strlen(alias),buffer,size);
+ free(alias);return result;
+}

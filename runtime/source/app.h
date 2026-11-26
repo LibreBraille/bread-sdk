@@ -446,6 +446,10 @@ int bread_app_set_file_sort(BreadApp *,int order);
  * the last, -1 error. FLAGS (may be NULL) gets BREAD_PICKED_REMOVABLE and BREAD_PICKED_READ_ONLY. */
 enum {BREAD_PICKED_EXISTS=1,BREAD_PICKED_OVERWRITE=2,BREAD_PICKED_REMOVABLE=4,BREAD_PICKED_READ_ONLY=8};
 int bread_app_storage(BreadApp *,size_t index,char *path,size_t path_size,char *label,size_t label_size,unsigned *flags);
+/* PATH as the stock editors show and speak it, like snprintf: the medium's label, then the path
+ * below its root ("storage/documents/a.txt"), a folder with a trailing slash ("storage/documents/"),
+ * a medium's root as its label alone ("usb"). A path on no medium comes back as it is. */
+int bread_app_file_alias(BreadApp *,const char *path,char *buffer,size_t size);
 /* 0 closed; 1 native handlers still unwinding, poll and retry. While the app is focused it first
  * asks for the main menu and waits for the firmware to pause it.
  * SAVING STATE. The runtime installs no signal handlers: the process keeps the default actions

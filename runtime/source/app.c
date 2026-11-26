@@ -769,3 +769,7 @@ int bread_app_storage(BreadApp *self,size_t index,char *path,size_t path_size,ch
  if(!self){error("invalid app");return -1;}
  return picker_failed(bread_picker_storage(bread_picker_platform(self->native),index,path,path_size,label,label_size,flags));
 }
+int bread_app_file_alias(BreadApp *self,const char *path,char *buffer,size_t size){
+ if(!self){error("invalid app");return -1;}
+ return picker_failed(bread_picker_alias(bread_picker_platform(self->native),path,buffer,size));
+}
