@@ -942,6 +942,112 @@ static void information(void) {
     fake_devices = "<ExternDevice></ExternDevice>";
 }
 
+int brt_create_question(BrtRuntime *r, uint32_t id, uint32_t parent, const char *q, const char *yes, const char *no, int fb) {
+    (void)r; (void)fb;
+    if (fake_create(id, parent, K_QUESTION, q)) return -1;
+    Fake *f = fake(id); f->ids[0] = 0; f->labels[0] = strdup(yes); f->ids[1] = 1; f->labels[1] = strdup(no); f->rows = 2;
+    return 0;
+}
+static const char *fake_typed = "";
+int brt_value_text(BrtRuntime *r, uint32_t id, char *buffer, size_t size) {
+    (void)r; Fake *f = fake(id); if (!f || f->kind != K_VALUE) { fake_error = "not a value dialog"; return -1; }
+    return snprintf(buffer, size, "%s", fake_typed);
+}
+static int fake_rename_errno;
+static int failing_rename(void *user, const char *from, const char *to) {
+    (void)user; (void)from; (void)to; errno = fake_rename_errno; return -1;
+}
+#define QUESTION (BREAD_PICKER_FIRST_ID + 3)
+/* Type TEXT in the open value dialog and confirm it (1) or cancel it (0). */
+static void type(BreadApp *app, const char *text, int confirm) {
+    assert(fake_current == DIALOG && fake(DIALOG)->kind == K_VALUE);
+    fake_typed = text; send(app, BRT_EVENT_ANSWERED, DIALOG, 0, confirm);
+}
+static void expect_dialog(const char *text) {
+    Fake *d = fake(DIALOG);
+    if (!d || fake_current != DIALOG || d->kind != K_VALUE || strcmp(d->text, text) || d->parent != 40) {
+        fprintf(stderr, "rename dialog: %s (want %s)\n", d ? d->text : "none", text); assert(0);
+    }
+}
+static void dismiss(BreadApp *app, const char *text) { expect_message(text); send(app, BRT_EVENT_CLOSED, MESSAGE, 0, 1); }
+
+static void renaming(void) {
+    BreadApp *app = fresh();
+    mkdirs("userdata/documents/ren/sub"); mkdirs("userdata/documents/ren/other");
+    put("userdata/documents/ren/a.txt", "A"); put("userdata/documents/ren/B.txt", "B");
+    char dir[800]; snprintf(dir, sizeof dir, "%s/ren", documents_path);
+    BreadPick r = request(BREAD_PICK_OPEN); r.flags = BREAD_PICK_MANAGE; r.start = dir;
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    expect_rows(40, "[" FOLDER "other]|" FOLDER "sub|a.txt|B.txt|Mess_GoToParent");
+    focus(app, "a.txt");
+    /* F2 or the menu: the value dialog with the full name. */
+    menu(app); choose(app, MENU, "Mess_CommandRenameFileFolder"); expect_dialog("a.txt");
+    /* Refusals: the message, then the dialog again (empty after an empty name, else as typed). */
+    type(app, "", 1); dismiss(app, "Mess_InvalidName"); expect_dialog("");
+    type(app, "   ", 1); dismiss(app, "Mess_InvalidName"); expect_dialog("");
+    type(app, "con", 1); dismiss(app, "Mess_InvalidName"); expect_dialog("con");
+    type(app, "CON.txt", 1); dismiss(app, "Mess_InvalidName"); expect_dialog("CON.txt");
+    type(app, "...", 1); dismiss(app, "Mess_InvalidName"); expect_dialog("...");
+    type(app, "aB?", 1); dismiss(app, "Mess_InvalidCharacter"); expect_dialog("aB?");
+    assert(slurp("userdata/documents/ren/a.txt"));
+    /* A name taken: the overwrite question first; no and Exit return to the dialog. */
+    type(app, "B", 1);
+    assert(fake_current == QUESTION && !strcmp(fake(QUESTION)->text, "Mess_PasteOverwrite") &&
+           !strcmp(shown(QUESTION), "[Mess_Yes]|Mess_No"));
+    send(app, BRT_EVENT_ANSWERED, QUESTION, 0, 0); expect_dialog("B");
+    type(app, "B", 1); assert(seen_count == 0);
+    /* Yes replaces it: BREAD_EVENT_FILE with both paths, the list again on its first row. */
+    send(app, BRT_EVENT_ANSWERED, QUESTION, 0, 1);
+    assert(seen_count == 1 && seen[0].kind == BREAD_EVENT_FILE && seen[0].screen == 40 && seen[0].row == BREAD_FILE_RENAMED);
+    char from[900], to[900], want_from[900], want_to[900];
+    snprintf(want_from, sizeof want_from, "%s/a.txt", dir); snprintf(want_to, sizeof want_to, "%s/B.txt", dir);
+    assert(bread_app_file_change(app, 40, from, sizeof from, to, sizeof to) == BREAD_FILE_RENAMED);
+    assert(!strcmp(from, want_from) && !strcmp(to, want_to));
+    assert(!slurp("userdata/documents/ren/a.txt") && !strcmp(slurp("userdata/documents/ren/B.txt"), "A"));
+    expect_rows(40, "[" FOLDER "other]|" FOLDER "sub|B.txt|Mess_GoToParent");
+    assert(fake_current == 40 && !fake(DIALOG) && !fake(QUESTION));
+    poll_app(app); assert(bread_app_file_change(app, 40, from, sizeof from, to, sizeof to) == 0);
+    /* No extension typed: the file keeps its own; a folder gets none. */
+    focus(app, "B.txt"); send(app, BRT_EVENT_KEY, 40, 0, 0xF857); expect_dialog("B.txt");
+    type(app, "c", 1); assert(seen_count == 1 && slurp("userdata/documents/ren/c.txt"));
+    focus(app, "sub"); send(app, BRT_EVENT_KEY, 40, 0, 0xF857); expect_dialog("sub");
+    type(app, "sub2", 1);
+    assert(seen_count == 1 && bread_app_file_change(app, 40, from, sizeof from, to, sizeof to) == BREAD_FILE_RENAMED);
+    snprintf(want_to, sizeof want_to, "%s/sub2", dir); assert(!strcmp(to, want_to));
+    expect_rows(40, "[" FOLDER "other]|" FOLDER "sub2|c.txt|Mess_GoToParent");
+    /* A folder onto a name taken, or a file onto a folder: "folder already exists". */
+    focus(app, "sub2"); send(app, BRT_EVENT_KEY, 40, 0, 0xF857); type(app, "other", 1);
+    dismiss(app, "Mess_FileFolderNameAlreadyExists"); expect_dialog("other");
+    type(app, "x", 0); assert(fake_current == 40 && seen_count == 0);              /* cancel */
+    mkdirs("userdata/documents/ren/f.txt");
+    focus(app, "c.txt"); send(app, BRT_EVENT_KEY, 40, 0, 0xF857); type(app, "f", 1);
+    dismiss(app, "Mess_FileFolderNameAlreadyExists"); expect_dialog("f"); send(app, BRT_EVENT_ANSWERED, DIALOG, 0, 0);
+    snprintf(want_to, sizeof want_to, "%s/f.txt", dir); assert(!rmdir(want_to));
+    /* The same name: nothing to do. A change of case only. */
+    focus(app, "c.txt"); send(app, BRT_EVENT_KEY, 40, 0, 0xF857); type(app, "c.txt", 1);
+    assert(fake_current == 40 && seen_count == 0);
+    focus(app, "c.txt"); send(app, BRT_EVENT_KEY, 40, 0, 0xF857); type(app, "C.txt", 1);
+    assert(seen_count == 1 && bread_app_file_change(app, 40, from, sizeof from, to, sizeof to) == BREAD_FILE_RENAMED);
+    snprintf(want_to, sizeof want_to, "%s/C.txt", dir); assert(!strcmp(to, want_to) && slurp("userdata/documents/ren/C.txt"));
+    expect_rows(40, "[" FOLDER "other]|" FOLDER "sub2|C.txt|Mess_GoToParent");
+    assert(entries_in("userdata/documents/ren") == 3);
+    /* The rename failing: "write protected" for EROFS, else "error"; the list keeps its cursor. */
+    platform.rename = failing_rename;
+    fake_rename_errno = EROFS; focus(app, "C.txt");
+    send(app, BRT_EVENT_KEY, 40, 0, 0xF857); type(app, "d", 1); dismiss(app, "Mess_ReadOnly");
+    fake_rename_errno = EIO;
+    send(app, BRT_EVENT_KEY, 40, 0, 0xF857); type(app, "d", 1); dismiss(app, "Mess_Error");
+    assert(!strcmp(fake(40)->labels[fake(40)->cursor], "C.txt") && seen_count == 0);
+    platform.rename = NULL;
+    /* On a read-only medium: "write protected", no dialog. */
+    fake_devices = usb_xml;
+    send(app, BRT_EVENT_KEY, 40, 0, 0xF819); choose(app, DIALOG, "Mess_USB");
+    focus(app, "one.txt"); send(app, BRT_EVENT_KEY, 40, 0, 0xF857); dismiss(app, "Mess_ReadOnly");
+    assert(fake_current == 40 && !fake(DIALOG));
+    assert(bread_app_pop(app, 40) == 0); no_fakes_left();
+    fake_devices = "<ExternDevice></ExternDevice>";
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     snprintf(root, sizeof root, "%s", argv[1]);
@@ -969,6 +1075,7 @@ int main(int argc, char **argv) {
     hotplug();
     managing_menu();
     information();
+    renaming();
     puts("app picker tests passed");
     return 0;
 }

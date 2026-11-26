@@ -69,6 +69,9 @@ int bread_picker_answered(const BreadPicker *);
 int bread_picker_path(const BreadPicker *,char *buffer,size_t size);
 int bread_picker_picked(const BreadPicker *,BreadPicked *);
 int bread_picker_text(const BreadPicker *,int what,char *buffer,size_t size);
+/* The rename or delete reported last, until bread_picker_forget_change: its kind, 0 none, -1. */
+int bread_picker_change(const BreadPicker *,char *from,size_t from_size,char *to,size_t to_size);
+void bread_picker_forget_change(BreadPicker *);
 #ifdef BREAD_PICKER_TESTING
 /* Host tests: the platform bread_picker_platform returns instead of the runtime's. */
 extern const BreadPickPlatform *bread_picker_test_platform;

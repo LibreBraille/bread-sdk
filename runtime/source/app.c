@@ -794,6 +794,7 @@ static void picker_closed(BreadApp *self){
 /* At each poll: an answered picker's result is gone. */
 static void picker_forget(BreadApp *self){
  if(self->picker&&!bread_picker_is_open(self->picker)){bread_picker_free(self->picker);self->picker=NULL;}
+ else if(self->picker)bread_picker_forget_change(self->picker);
 }
 /* An event for the picker's screens: 1 OUT to report, 0 nothing. On its answer SCREEN is popped, as
  * an answered dialog is. */
@@ -840,4 +841,9 @@ int bread_app_picked(BreadApp *self,uint32_t screen,BreadPicked *picked){
 int bread_app_picked_text(BreadApp *self,uint32_t screen,int what,char *buffer,size_t size){
  BreadPicker *picker=answered_picker(self,screen);
  return picker?picker_failed(bread_picker_text(picker,what,buffer,size)):-1;
+}
+int bread_app_file_change(BreadApp *self,uint32_t screen,char *from,size_t from_size,char *to,size_t to_size){
+ if(!self){error("invalid app");return -1;}
+ if(!self->picker||bread_picker_screen(self->picker)!=screen)return 0;
+ return picker_failed(bread_picker_change(self->picker,from,from_size,to,to_size));
 }

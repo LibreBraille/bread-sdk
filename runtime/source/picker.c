@@ -337,7 +337,7 @@ int bread_picker_alias(const BreadPickPlatform *p,const char *path,char *buffer,
 enum{ENTRY_ROWS=16382,WAIT_ABOVE=2000,LAYERS=8,MESSAGE_MS=5000};
 enum{ROW_PARENT=0xFFFFFFF0u,ROW_SELECT=0xFFFFFFF1u,ROW_MEDIUM=0x80000000u};
 enum{ID_CHOOSER=BREAD_PICKER_FIRST_ID,ID_MENU,ID_DIALOG,ID_QUESTION,ID_INFO,ID_MESSAGE,ID_WAIT};
-enum{L_WAIT=1,L_MESSAGE,L_MENU,L_SORT,L_DRIVE,L_INFO};
+enum{L_WAIT=1,L_MESSAGE,L_MENU,L_SORT,L_DRIVE,L_INFO,L_RENAME,L_RENAME_OVERWRITE};
 typedef struct {uint32_t id,parent;int kind,then;} Layer;
 typedef struct {
  uint32_t id;int folders,at_list,medium;
@@ -354,6 +354,8 @@ struct BreadPicker{
  Layer layers[LAYERS];size_t layer_count;
  int open,answered,answer,focus_known,focused;
  size_t target;                      /* the entry a menu or shortcut is about */
+ char *from,*to,*typed;int from_dir;  /* a rename: the entry, its new path, the name typed */
+ int change;char *change_from,*change_to;  /* the last rename or delete, until the next poll */
  char *path,*left,*chosen,*chosen_encoding;BreadPicked picked;
  char *mounts;time_t mounts_read;   /* the mounts file as last read, and when */
 };
@@ -642,7 +644,8 @@ void bread_picker_free(BreadPicker *pk){
  bread_picker_release(pk);
  free(pk->start);free(pk->select);free(pk->folder);free(pk->name);free(pk->extension);free(pk->encoding);
  if(pk->filter)for(char **f=pk->filter;*f;f++)free(*f);
- free(pk->filter);free(pk->path);free(pk->left);free(pk->chosen);free(pk->chosen_encoding);free(pk->mounts);free(pk);
+ free(pk->filter);free(pk->path);free(pk->left);free(pk->chosen);free(pk->chosen_encoding);free(pk->mounts);
+ free(pk->from);free(pk->to);free(pk->typed);free(pk->change_from);free(pk->change_to);free(pk);
 }
 uint32_t bread_picker_screen(const BreadPicker *pk){return pk->screen;}
 int bread_picker_is_open(const BreadPicker *pk){return pk&&pk->open;}
@@ -785,21 +788,101 @@ static void info(BreadPicker *pk,Browser *b,const BreadPickEntry *e){
  free(t.s);free(label);free(alias);free(path);
  push_layer(pk,ID_INFO,b->id,L_INFO,0,0);
 }
+/* RENAME: the firmware's value dialog with the full name, checked as Save As checks a name (an
+ * illegal character is refused, not dropped), a name taken asking the overwrite question first. */
+enum{THEN_NONE=0,THEN_RENAME};
+static void rename_dialog(BreadPicker *pk,Browser *b,const char *text){
+ push_layer(pk,ID_DIALOG,b->id,L_RENAME,0,brt_create_value(pk->native,ID_DIALOG,b->id,"Mess_Rename",text,
+  "Mess_Confirm","Mess_Cancel",0));
+}
+static void rename_entry(BreadPicker *pk,Browser *b,const BreadPickEntry *e){
+ if(read_only(b,b->dir)){message(pk,b->id,"Mess_ReadOnly",THEN_NONE);return;}
+ free(pk->from);pk->from=join(b->dir,e->name);
+ free(pk->typed);pk->typed=strdup(e->name);
+ pk->from_dir=e->is_dir;
+ if(!pk->from||!pk->typed){fprintf(stderr,"bread picker: out of memory\n");return;}
+ rename_dialog(pk,b,e->name);
+}
+/* Record a change for bread_app_file_change and the event that reports it. */
+static int changed(BreadPicker *pk,int kind,const char *from,const char *to,BreadEvent *out){
+ free(pk->change_from);free(pk->change_to);
+ pk->change_from=strdup(from);pk->change_to=strdup(to?to:"");pk->change=kind;
+ *out=(BreadEvent){BREAD_EVENT_FILE,pk->screen,(uint32_t)kind,0};
+ return 1;
+}
+static int do_rename(BreadPicker *pk,Browser *b,const char *to,BreadEvent *out){
+ const BreadPickPlatform *p=pk->p;
+ int (*move)(void*,const char*,const char*)=p->rename;
+ int result;
+ /* A change of case only goes through another name: the file system may not see case. */
+ const char *slash=strrchr(pk->from,'/'),*to_slash=strrchr(to,'/');
+ if(slash&&to_slash&&!lower_compare(slash+1,to_slash+1)&&strcmp(slash+1,to_slash+1)){
+  char *middle=malloc(strlen(pk->from)+16);
+  if(!middle){fprintf(stderr,"bread picker: out of memory\n");return 0;}
+  sprintf(middle,"%s.bread-rename",pk->from);
+  result=move?move(p->user,pk->from,middle):rename(pk->from,middle);
+  if(!result){result=move?move(p->user,middle,to):rename(middle,to);if(result){int saved=errno;(void)(move?move(p->user,middle,pk->from):rename(middle,pk->from));errno=saved;}}
+  free(middle);
+ }else result=move?move(p->user,pk->from,to):rename(pk->from,to);
+ if(result){
+  int saved=errno;
+  fprintf(stderr,"bread picker: rename %s: %s\n",pk->from,strerror(saved));
+  message(pk,b->id,saved==EROFS?"Mess_ReadOnly":"Mess_Error",THEN_NONE);return 0;
+ }
+ relist(pk,b,NULL);
+ return changed(pk,BREAD_FILE_RENAMED,pk->from,to,out);
+}
+/* The name the user confirmed (pk->typed). */
+static int renamed(BreadPicker *pk,Browser *b,BreadEvent *out){
+ const char *name=pk->typed;
+ int check=bread_picker_name(pk->p,name);
+ if(check==BREAD_NAME_EMPTY){free(pk->typed);pk->typed=strdup("");message(pk,b->id,"Mess_InvalidName",THEN_RENAME);return 0;}
+ if(check==BREAD_NAME_INVALID_CHARACTER){message(pk,b->id,"Mess_InvalidCharacter",THEN_RENAME);return 0;}
+ if(check!=BREAD_NAME_OK){message(pk,b->id,"Mess_InvalidName",THEN_RENAME);return 0;}
+ /* No extension given: a file keeps its own. */
+ const char *old=strrchr(pk->from,'/')+1,*old_dot=strrchr(old,'.'),*dot=strrchr(name,'.');
+ char *full;
+ if(!pk->from_dir&&old_dot&&old_dot!=old&&(!dot||dot==name)){
+  full=malloc(strlen(name)+strlen(old_dot)+1);if(full)sprintf(full,"%s%s",name,old_dot);
+ }else full=strdup(name);
+ if(!full){fprintf(stderr,"bread picker: out of memory\n");return 0;}
+ char *dir=strdup(pk->from);if(!dir){free(full);return 0;}
+ *strrchr(dir,'/')=0;
+ char *to=join(*dir?dir:"/",full);free(dir);free(full);
+ if(!to){fprintf(stderr,"bread picker: out of memory\n");return 0;}
+ if(!strcmp(to,pk->from)){free(to);return 0;}   /* unchanged */
+ free(pk->to);pk->to=to;
+ struct stat a,t;
+ if(!file_stat(to,&t)&&!(!file_stat(pk->from,&a)&&a.st_dev==t.st_dev&&a.st_ino==t.st_ino)){
+  if(pk->from_dir||S_ISDIR(t.st_mode)){message(pk,b->id,"Mess_FileFolderNameAlreadyExists",THEN_RENAME);return 0;}
+  push_layer(pk,ID_QUESTION,b->id,L_RENAME_OVERWRITE,0,
+   brt_create_question(pk->native,ID_QUESTION,b->id,"Mess_PasteOverwrite","Mess_Yes","Mess_No",0));
+  return 0;
+ }
+ return do_rename(pk,b,to,out);
+}
 static int entry_action(BreadPicker *pk,Browser *b,int action){
  BreadPickEntry *e=target(pk,b);
  if(!e){if(brt_feedback(pk->native,8)<0)fprintf(stderr,"bread picker: %s\n",brt_error());return 0;}
  switch(action){
   case M_INFO:info(pk,b,e);return 0;
+  case M_RENAME:rename_entry(pk,b,e);return 0;
   default:if(brt_feedback(pk->native,8)<0)fprintf(stderr,"bread picker: %s\n",brt_error());return 0;
  }
 }
 /* A layer closed or answered (already dropped): what follows from it. */
 static int layer_done(BreadPicker *pk,const Layer *l,const BrtEvent *e,BreadEvent *out){
- (void)out;
  Browser *b=&pk->browser;
  int answered=e->kind==BRT_EVENT_ANSWERED;
  switch(l->kind){
   case L_MENU:return answered?act(pk,b,(int)e->row):0;
+  case L_MESSAGE:
+   if(l->then==THEN_RENAME)rename_dialog(pk,b,pk->typed?pk->typed:"");
+   return 0;
+  case L_RENAME:return answered&&e->value==1&&pk->typed?renamed(pk,b,out):0;
+  case L_RENAME_OVERWRITE:
+   if(answered&&e->value==1&&pk->to)return do_rename(pk,b,pk->to,out);
+   rename_dialog(pk,b,pk->typed?pk->typed:"");return 0;
   case L_SORT:
    if(answered&&e->row<4){
     if(bread_picker_set_sort(pk->p,(int)e->row)<0)fprintf(stderr,"bread picker: %s\n",last_error);
@@ -838,6 +921,11 @@ int bread_picker_take(BreadPicker *pk,const BrtEvent *e,BreadEvent *out){
   (void)brt_close_container(pk->native,l->id);drop_layer(pk,l->id);return 0;
  }
  if(!l||(e->kind!=BRT_EVENT_CLOSED&&e->kind!=BRT_EVENT_ANSWERED))return 0;
+ if(l->kind==L_RENAME&&e->kind==BRT_EVENT_ANSWERED&&e->value==1){
+  int length=brt_value_text(pk->native,l->id,NULL,0);
+  char *text=length>=0?malloc((size_t)length+1):NULL;
+  if(text&&brt_value_text(pk->native,l->id,text,(size_t)length+1)==length){free(pk->typed);pk->typed=text;}else free(text);
+ }
  Layer done=*l;drop_layer(pk,done.id);
  return layer_done(pk,&done,e,out);
 }
@@ -917,4 +1005,14 @@ int bread_picker_text(const BreadPicker *pk,int what,char *buffer,size_t size){
   pk->chosen_encoding?pk->chosen_encoding:pk->encoding?pk->encoding:"";
  if(!text){fail("out of memory");return -1;}
  return copy_out(text,strlen(text),buffer,size);
+}
+int bread_picker_change(const BreadPicker *pk,char *from,size_t from_size,char *to,size_t to_size){
+ if(!pk->change)return 0;
+ if((!from&&from_size)||(!to&&to_size)){fail("invalid file change query");return -1;}
+ if(!pk->change_from||!pk->change_to){fail("out of memory");return -1;}
+ if(copy_out(pk->change_from,strlen(pk->change_from),from,from_size)<0||copy_out(pk->change_to,strlen(pk->change_to),to,to_size)<0)return -1;
+ return pk->change;
+}
+void bread_picker_forget_change(BreadPicker *pk){
+ pk->change=0;free(pk->change_from);free(pk->change_to);pk->change_from=pk->change_to=NULL;
 }

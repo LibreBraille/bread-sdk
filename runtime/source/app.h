@@ -292,9 +292,12 @@ uint32_t bread_app_top(BreadApp *);
  *   CHANGED    screen, value: a document's unsaved state, 1 changed / 0 clean, on each transition
  *              (typing, paste, bread_app_doc_set_changed); bread-app-runtime 0.4-1
  *   CURSOR     screen, value: a document's cursor (code points, saturating at INT32_MAX) after a
- *              key moved it; coalesced, the latest kept; 0.4-1 */
+ *              key moved it; coalesced, the latest kept; 0.4-1
+ *   FILE       screen, row: a file picker (BREAD_PICK_MANAGE) renamed (row BREAD_FILE_RENAMED) or
+ *              deleted (BREAD_FILE_DELETED) a file or folder; bread_app_file_change names it
+ *              (bread-app-runtime 0.4-2) */
 enum BreadEventKind{BREAD_EVENT_ACTIVATED=1,BREAD_EVENT_BACK,BREAD_EVENT_CLOSED,BREAD_EVENT_ANSWERED,BREAD_EVENT_FOCUSED,
- BREAD_EVENT_MENU,BREAD_EVENT_KEY,BREAD_EVENT_SYSTEM,BREAD_EVENT_CHANGED=9,BREAD_EVENT_CURSOR=10};
+ BREAD_EVENT_MENU,BREAD_EVENT_KEY,BREAD_EVENT_SYSTEM,BREAD_EVENT_CHANGED=9,BREAD_EVENT_CURSOR=10,BREAD_EVENT_FILE=11};
 typedef struct {enum BreadEventKind kind;uint32_t screen,row;int32_t value;} BreadEvent;
 /* 1 an event, 0 none. Read them all after each poll. A cursor move (FOCUSED, or a document's CURSOR)
  * replaces the one of its kind still queued for the same screen. Past 64 queued, superseded cursor moves and then keys are dropped (and
@@ -500,6 +503,12 @@ int bread_app_picked(BreadApp *,uint32_t screen,BreadPicked *);
  * (for SELECT next time). Like snprintf; -1 as bread_app_picked_path. */
 enum {BREAD_PICKED_FOLDER=1,BREAD_PICKED_NAME=2,BREAD_PICKED_ENCODING=3};
 int bread_app_picked_text(BreadApp *,uint32_t screen,int what,char *buffer,size_t size);
+/* The file or folder a picker renamed or deleted while open (BREAD_EVENT_FILE), until the next
+ * bread_app_poll: its path FROM and, for a rename, its new path TO, like snprintf. Returns
+ * BREAD_FILE_RENAMED or BREAD_FILE_DELETED, 0 when there is none, -1 on error. Follow a renamed
+ * open document; mark a deleted one as having no file. */
+enum {BREAD_FILE_RENAMED=1,BREAD_FILE_DELETED=2};
+int bread_app_file_change(BreadApp *,uint32_t screen,char *from,size_t from_size,char *to,size_t to_size);
 /* 0 closed; 1 native handlers still unwinding, poll and retry. While the app is focused it first
  * asks for the main menu and waits for the firmware to pause it.
  * SAVING STATE. The runtime installs no signal handlers: the process keeps the default actions
