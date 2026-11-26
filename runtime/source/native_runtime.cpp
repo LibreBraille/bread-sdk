@@ -361,6 +361,7 @@ struct BrtRuntime {
          * key during which its Exit was last reported (key_serial), so a key that reaches both the
          * runtime's Exit check and the firmware's exit function is reported once. */
         void *doc_prompt = nullptr;
+        size_t doc_offset = 0;          // a Doc: the content index of its text's first character (doc_calibrate)
         unsigned doc_flags = 0;
         uint64_t exit_key = UINT64_MAX;
     };
@@ -2291,6 +2292,7 @@ struct BrtRuntime {
         *reinterpret_cast<std::function<void()>*>(base + profile->doc_exit) =
             [this, owner] { if (auto doc = owner.lock()) doc_exited(doc); };
         node->doc_flags = flags;
+        doc_calibrate(*node, {0, 0, 0});
         add_node(node);
     }
     /* Strict UTF-8 (no overlong forms, surrogates, code points past U+10FFFF or NUL) as wide text,
@@ -2331,6 +2333,51 @@ struct BrtRuntime {
     void doc_position(void *doc, size_t cursor, size_t display) {
         auto at = [](size_t v) { return v == SIZE_MAX ? UINT_MAX : static_cast<unsigned>(std::min<size_t>(v, UINT_MAX - 1)); };
         symbol<void(*)(void*,unsigned,unsigned)>(libraries[0], "_ZN8Document13setDisplayPosEjj")(doc, at(display), at(cursor));
+    }
+    /* EditPrompt::getContent: the prompt's EditableContent (libBrailleDisplay), which holds the
+     * selection. */
+    void *doc_editable(void *prompt) {
+        return symbol<void*(*)(void*)>(libraries[0], "_ZN10EditPrompt10getContentEv")(prompt);
+    }
+    /* EditPrompt::setSelection(start, end), code point indices; the cursor goes to END. */
+    void doc_select(void *prompt, size_t start, size_t end) {
+        auto at = [](size_t v) { return static_cast<unsigned>(std::min<size_t>(v, UINT_MAX - 1)); };
+        symbol<void(*)(void*,unsigned,unsigned)>(libraries[0], "_ZN10EditPrompt12setSelectionEjj")(prompt, at(start), at(end));
+    }
+    /* The cursor and the selection, in code points. EditableContent::getSelStart / getSelEnd count
+     * content indices, which the label and the edit bracket shift by the node's doc_offset; with no
+     * selection both are the cursor. */
+    struct DocSpan { size_t start, end, cursor; };
+    DocSpan doc_span(const Container &node) {
+        size_t cursor = static_cast<size_t>(doc_cursor(node.native.get()));
+        void *content = doc_editable(node.doc_prompt);
+        if (!symbol<bool(*)(void*)>(RTLD_DEFAULT, "_ZN15EditableContent12hasSelectionEv")(content)) return {cursor, cursor, cursor};
+        auto value = [&](unsigned at) { return at > node.doc_offset ? at - node.doc_offset : 0; };
+        size_t start = value(symbol<unsigned(*)(void*)>(RTLD_DEFAULT, "_ZN15EditableContent11getSelStartEv")(content));
+        size_t end = value(symbol<unsigned(*)(void*)>(RTLD_DEFAULT, "_ZN15EditableContent9getSelEndEv")(content));
+        if (start > end) std::swap(start, end);
+        return {start, end, cursor};
+    }
+    /* Measure doc_offset: select the first character of a text and read where the content puts
+     * it (1 with the empty label: the edit bracket). An empty document is given "ab" for it and
+     * emptied again; otherwise the cursor and the selection WAS (read before whatever moved the
+     * offset) and the display are put back. */
+    void doc_calibrate(Container &node, const DocSpan &was) {
+        void *doc = node.native.get();
+        auto start = [&] { return symbol<unsigned(*)(void*)>(RTLD_DEFAULT, "_ZN15EditableContent11getSelStartEv")(doc_editable(node.doc_prompt)); };
+        if (doc_content(doc).empty()) {
+            doc_set_text(doc, "ab", 2, 0, SIZE_MAX);
+            doc_select(node.doc_prompt, 0, 1);
+            node.doc_offset = start();
+            doc_set_text(doc, std::string(), 0, 0, SIZE_MAX);
+            return;
+        }
+        size_t display = symbol<unsigned(*)(void*)>(libraries[0], "_ZN8Document18getDisplayStartPosEv")(doc);
+        doc_select(node.doc_prompt, 0, 1);
+        node.doc_offset = start();
+        if (was.start != was.end) { doc_select(node.doc_prompt, was.start, was.end); doc_position(doc, SIZE_MAX, display); return; }
+        symbol<void(*)(void*)>(libraries[0], "_ZN8Document15cancelSelectionEv")(doc);
+        doc_position(doc, was.cursor, display);
     }
     /* EnterValueContainer(parent, app, label, initial, confirm, cancel, forced braille, the
      * EditPromptBuilder's options...). A Container whose rows are the field (built by
@@ -3650,6 +3697,48 @@ extern "C" char *brt_doc_text(BrtRuntime *self, uint32_t id, size_t *size) {
         if (size) *size = text.size();
         return out;
     } catch (const std::exception &e) { error = e.what(); return nullptr; }
+}
+extern "C" int brt_doc_state(BrtRuntime *self, uint32_t id, BrtDocState *state) {
+    try {
+        error.clear(); if (!self || !state || state->size < sizeof(size_t)) throw std::runtime_error("invalid document state request");
+        self->check();
+        auto call = doc_call(self, id);
+        BrtDocState now{};
+        now.size = state->size;
+        now.length = self->doc_content(call.doc).size();
+        auto span = self->doc_span(*call.node);
+        now.cursor = span.cursor; now.selection_start = span.start; now.selection_end = span.end;
+        auto lib = self->libraries[0];
+        now.display_start = symbol<unsigned(*)(void*)>(lib, "_ZN8Document18getDisplayStartPosEv")(call.doc);
+        now.display_end = symbol<unsigned(*)(void*)>(lib, "_ZN8Document16getDisplayEndPosEv")(call.doc);
+        now.changed = symbol<bool(*)(void*)>(lib, "_ZN8Document17isChangedDocumentEv")(call.doc) ? 1 : 0;
+        now.read_only = static_cast<unsigned char*>(call.prompt)[self->profile->edit_readonly] ? 1 : 0;
+        now.crlf = symbol<bool(*)(void*)>(lib, "_ZN8Document21hadWindowsLineEndingsEv")(call.doc) ? 1 : 0;
+        std::memcpy(state, &now, std::min(state->size, sizeof now));
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_set_cursor(BrtRuntime *self, uint32_t id, size_t cursor, size_t display) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid document cursor");
+        self->check();
+        auto call = doc_call(self, id);
+        if (cursor != SIZE_MAX || display != SIZE_MAX) self->doc_position(call.doc, cursor, display);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_select(BrtRuntime *self, uint32_t id, size_t start, size_t end) {
+    try {
+        error.clear(); if (!self || start > end) throw std::runtime_error("invalid document selection");
+        self->check();
+        auto call = doc_call(self, id);
+        if (end > self->doc_content(call.doc).size()) throw std::runtime_error("selection out of range");
+        if (start == end) {
+            symbol<void(*)(void*)>(self->libraries[0], "_ZN8Document15cancelSelectionEv")(call.doc);
+            self->doc_position(call.doc, start, SIZE_MAX);
+        } else self->doc_select(call.prompt, start, end);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_create_value(BrtRuntime *self, uint32_t id, uint32_t parent, const char *label, const char *initial,
                                 const char *confirm, const char *cancel, unsigned flags) {

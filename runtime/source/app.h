@@ -446,6 +446,13 @@ int bread_app_doc_set_text(BreadApp *,uint32_t screen,const char *text,size_t si
 /* The whole text as a new NUL-terminated UTF-8 buffer (free() it), its byte length in *SIZE; NULL on
  * error. One copy, about 10 ms per MB. */
 char *bread_app_doc_text(BreadApp *,uint32_t screen,size_t *size);
+typedef struct {size_t size;            /* sizeof(BreadDocState), set by the caller (append-only) */
+ size_t length, cursor, selection_start, selection_end, display_start, display_end;
+ int changed, read_only, crlf;          /* crlf: the text set had Windows line endings */
+} BreadDocState;
+int bread_app_doc_state(BreadApp *,uint32_t screen,BreadDocState *);
+int bread_app_doc_set_cursor(BreadApp *,uint32_t screen,size_t cursor,size_t display); /* SIZE_MAX keeps */
+int bread_app_doc_select(BreadApp *,uint32_t screen,size_t start,size_t end);  /* start==end: none */
 #ifdef __cplusplus
 }
 #endif

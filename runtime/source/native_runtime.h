@@ -191,6 +191,22 @@ int brt_doc_set_text(BrtRuntime *, uint32_t container, const char *text, size_t 
 /* The whole text as a new NUL-terminated UTF-8 buffer (free() it), its byte length in *SIZE (may be
  * NULL); NULL on error. About 10 ms per MB. */
 char *brt_doc_text(BrtRuntime *, uint32_t container, size_t *size);
+/* A document's state. SIZE is set by the caller to the size of the struct it has (fields are only
+ * ever appended; the call fills those that fit). LENGTH is the text's code points; the selection
+ * is empty (both its ends the cursor) when there is none; the display shows DISPLAY_START up to
+ * DISPLAY_END; CHANGED is the firmware's unsaved-document flag; READ_ONLY whether the user can
+ * change the text; CRLF whether the text last set had Windows line endings (the firmware keeps
+ * \n). */
+typedef struct { size_t size;
+    size_t length, cursor, selection_start, selection_end, display_start, display_end;
+    int changed, read_only, crlf; } BrtDocState;
+int brt_doc_state(BrtRuntime *, uint32_t container, BrtDocState *);
+/* Put the cursor at CURSOR (clamped to the text; the selection goes) and the display at DISPLAY;
+ * SIZE_MAX keeps either. */
+int brt_doc_set_cursor(BrtRuntime *, uint32_t container, size_t cursor, size_t display);
+/* Select START up to END (START <= END <= the length); START == END: no selection, the cursor
+ * there. The cursor goes to END. */
+int brt_doc_select(BrtRuntime *, uint32_t container, size_t start, size_t end);
 /* The firmware's FormDialog: the widgets the app adds to it (brt_add_text, brt_add_toggle,
  * brt_add_choice, brt_add_status with its id, in order; not action rows), then a CONFIRM row and a
  * CANCEL row. Shown with a text field first, it opens editing it. Committing a field reports it

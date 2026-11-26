@@ -45,6 +45,7 @@ static void *parent_of_doc;
 static int cursor = 42;
 /* The document's content, as the firmware keeps it: wide text, the cursor, the display start. */
 static std::wstring text_model;
+static bool has_selection;
 static unsigned display_model;
 static int set_calls, position_calls;
 static unsigned last_display, last_cursor;
@@ -61,16 +62,44 @@ static std::wstring from_utf8(const std::string &s) {   // valid UTF-8 only, as 
 extern "C" bool fake_set_content(void *, const std::string &)
     __asm__("_ZN8Document18setDocumentContentERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
 extern "C" bool fake_set_content(void *, const std::string &utf8) {
-    ++set_calls; text_model = from_utf8(utf8); cursor = 0; display_model = 0; return true;
+    ++set_calls; text_model = from_utf8(utf8); cursor = 0; display_model = 0; has_selection = false; return true;
 }
 extern "C" std::wstring fake_get_content(void *) __asm__("_ZN8Document18getDocumentContentB5cxx11Ev");
 extern "C" std::wstring fake_get_content(void *) { return text_model; }
 extern "C" void fake_set_position(void *, unsigned, unsigned) __asm__("_ZN8Document13setDisplayPosEjj");
 extern "C" void fake_set_position(void *, unsigned display, unsigned at) {
     ++position_calls; last_display = display; last_cursor = at;
-    if (at != UINT_MAX) cursor = static_cast<int>(std::min<size_t>(at, text_model.size()));
+    if (at != UINT_MAX) { cursor = static_cast<int>(std::min<size_t>(at, text_model.size())); has_selection = false; }
     if (display != UINT_MAX) display_model = display;
 }
+/* The selection, as EditableContent keeps it: content indices, shifted by the label and the edit
+ * bracket (selection_shift; 1 with the empty label). The EditableContent is a separate object. */
+static unsigned selection_shift = 1, selection_start, selection_end;
+static bool changed_flag, crlf_flag;
+static unsigned char editable[8];
+extern "C" void *fake_get_content_object(void *) __asm__("_ZN10EditPrompt10getContentEv");
+extern "C" void *fake_get_content_object(void *) { return editable; }
+extern "C" void fake_select(void *, unsigned, unsigned) __asm__("_ZN10EditPrompt12setSelectionEjj");
+extern "C" void fake_select(void *, unsigned start, unsigned end) {
+    selection_start = start; selection_end = end; has_selection = start != end;
+    cursor = static_cast<int>(end);
+}
+extern "C" bool fake_has_selection(void *) __asm__("_ZN15EditableContent12hasSelectionEv");
+extern "C" bool fake_has_selection(void *content) { assert(content == editable); return has_selection; }
+extern "C" unsigned fake_selection_start(void *) __asm__("_ZN15EditableContent11getSelStartEv");
+extern "C" unsigned fake_selection_start(void *) { return selection_start + selection_shift; }
+extern "C" unsigned fake_selection_end(void *) __asm__("_ZN15EditableContent9getSelEndEv");
+extern "C" unsigned fake_selection_end(void *) { return selection_end + selection_shift; }
+extern "C" void fake_cancel_selection(void *) __asm__("_ZN8Document15cancelSelectionEv");
+extern "C" void fake_cancel_selection(void *) { has_selection = false; }
+extern "C" unsigned fake_display_start(void *) __asm__("_ZN8Document18getDisplayStartPosEv");
+extern "C" unsigned fake_display_start(void *) { return display_model; }
+extern "C" unsigned fake_display_end(void *) __asm__("_ZN8Document16getDisplayEndPosEv");
+extern "C" unsigned fake_display_end(void *) { return display_model + 20; }
+extern "C" bool fake_is_changed(void *) __asm__("_ZN8Document17isChangedDocumentEv");
+extern "C" bool fake_is_changed(void *) { return changed_flag; }
+extern "C" bool fake_crlf(void *) __asm__("_ZN8Document21hadWindowsLineEndingsEv");
+extern "C" bool fake_crlf(void *) { return crlf_flag; }
 static std::function<void()> &exit_function(void *doc) {
     return *reinterpret_cast<std::function<void()>*>(static_cast<char*>(doc) + host.doc_exit);
 }
@@ -227,6 +256,7 @@ int main() {
     assert(std::find(rt.nodes.begin(), rt.nodes.end(), doc) != rt.nodes.end() && !events_of(rt, BRT_EVENT_CLOSED));
 
     // 5. The context-menu key is MENU with the cursor; a key the app takes goes to it first.
+    cursor = 42;
     assert(BrtRuntime::doc_key(native, press(0xF813)) && key_calls == 3);
     assert(rt.events.size() == 1 && rt.events[0].kind == BRT_EVENT_MENU && rt.events[0].row == 0 && rt.events[0].value == 42);
     rt.events.clear();
@@ -241,6 +271,7 @@ int main() {
     firmware_handles = true; doc->key_flags = 0; rt.events.clear();
 
     // 8. Whole text: UTF-8 in (strictly checked) and out, the cursor and the display.
+    set_calls = position_calls = 0;
     const std::string sample = "a\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\nz";       // a é € 😀 \n z: 6 code points
     assert(brt_doc_set_text(&rt, 70, sample.data(), sample.size(), 0, SIZE_MAX) == 0);
     assert(set_calls == 1 && position_calls == 0 && text_model.size() == 6 && text_model[3] == 0x1F600);
@@ -273,6 +304,45 @@ int main() {
     assert(brt_destroy_container(&rt, 72) == 1);
     rt.pending.clear(); rt.native_depth = 0;
     assert(!brt_doc_text(&rt, 72, &size) && std::string(brt_error()) == "unknown container id");
+
+    // 9. Cursor, selection and state. The selection offset was measured when it was built.
+    assert(doc->doc_offset == 1);
+    const char hello[] = "hello world";
+    assert(brt_doc_set_text(&rt, 70, hello, 11, 0, SIZE_MAX) == 0);
+    assert(brt_doc_select(&rt, 70, 2, 5) == 0 && cursor == 5);
+    BrtDocState state{};
+    state.size = sizeof state;
+    changed_flag = true; crlf_flag = true; prompt[host.edit_readonly] = 1;
+    assert(brt_doc_state(&rt, 70, &state) == 0);
+    assert(state.size == sizeof state && state.length == 11 && state.cursor == 5 && state.selection_start == 2 &&
+           state.selection_end == 5 && state.display_start == 0 && state.display_end == 20 && state.changed == 1 &&
+           state.read_only == 1 && state.crlf == 1);
+    changed_flag = crlf_flag = false; prompt[host.edit_readonly] = 0;
+    assert(brt_doc_select(&rt, 70, 3, 3) == 0 && !has_selection && cursor == 3);
+    assert(brt_doc_state(&rt, 70, &state) == 0 && state.selection_start == 3 && state.selection_end == 3 && !state.changed);
+    assert(brt_doc_select(&rt, 70, 5, 2) == -1 && std::string(brt_error()) == "invalid document selection");
+    assert(brt_doc_select(&rt, 70, 0, 12) == -1 && std::string(brt_error()) == "selection out of range");
+    assert(brt_doc_set_cursor(&rt, 70, 7, SIZE_MAX) == 0 && cursor == 7 && last_display == UINT_MAX);
+    assert(brt_doc_set_cursor(&rt, 70, SIZE_MAX, 4) == 0 && cursor == 7 && display_model == 4 && last_cursor == UINT_MAX);
+    position_calls = 0;
+    assert(brt_doc_set_cursor(&rt, 70, SIZE_MAX, SIZE_MAX) == 0 && !position_calls);
+    // An older, smaller state: only the fields that fit are written.
+    BrtDocState small;
+    std::memset(&small, 0xaa, sizeof small);
+    small.size = offsetof(BrtDocState, cursor);
+    assert(brt_doc_state(&rt, 70, &small) == 0 && small.length == 11 && small.cursor == static_cast<size_t>(-1) / 0xff * 0xaa);
+    small.size = 0;
+    assert(brt_doc_state(&rt, 70, &small) == -1 && brt_doc_state(&rt, 70, nullptr) == -1);
+    // Measured again (the offset moved, with the begin and end brackets) on a text with a selection,
+    // read before, which is put back.
+    assert(brt_doc_select(&rt, 70, 2, 4) == 0);
+    auto was = rt.doc_span(*doc);
+    selection_shift = 7;
+    rt.doc_calibrate(*doc, was);
+    assert(doc->doc_offset == 7 && has_selection && selection_start == 2 && selection_end == 4);
+    assert(brt_doc_state(&rt, 70, &state) == 0 && state.selection_start == 2 && state.selection_end == 4 && state.length == 11);
+    was = rt.doc_span(*doc); selection_shift = 1; rt.doc_calibrate(*doc, was);
+    assert(doc->doc_offset == 1);
 
     // 6. Focus: the firmware's onFocus, then edit mode again if it was left.
     prompt[prompt_edit()] = 0;

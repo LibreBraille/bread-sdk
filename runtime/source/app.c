@@ -691,3 +691,15 @@ char *bread_app_doc_text(BreadApp *self,uint32_t screen,size_t *size){
  if(!self){error("invalid app");return NULL;}
  char *text=brt_doc_text(self->native,screen,size);if(!text)error(brt_error());return text;
 }
+/* BreadDocState is BrtDocState, field for field (both append-only). */
+_Static_assert(sizeof(BreadDocState)==sizeof(BrtDocState)&&offsetof(BreadDocState,crlf)==offsetof(BrtDocState,crlf)&&
+ offsetof(BreadDocState,display_end)==offsetof(BrtDocState,display_end),"BreadDocState layout");
+int bread_app_doc_state(BreadApp *self,uint32_t screen,BreadDocState *state){
+ return self?failed(brt_doc_state(self->native,screen,(BrtDocState *)state)):-1;
+}
+int bread_app_doc_set_cursor(BreadApp *self,uint32_t screen,size_t cursor,size_t display){
+ return self?failed(brt_doc_set_cursor(self->native,screen,cursor,display)):-1;
+}
+int bread_app_doc_select(BreadApp *self,uint32_t screen,size_t start,size_t end){
+ return self?failed(brt_doc_select(self->native,screen,start,end)):-1;
+}
