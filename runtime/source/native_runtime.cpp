@@ -4678,3 +4678,16 @@ extern "C" int brt_file_devices_changed(BrtRuntime *self) {
         return changed ? 1 : 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
+/* ID's plural form for N, as dngettext("br", ID, ID, N) gives it (the firmware's plural ids have
+ * msgid == msgid_plural); when the catalog has none, ID as brt_translate shows it. */
+extern "C" int brt_translate_plural(BrtRuntime *self, const char *id, unsigned long n, char *buffer, size_t size) {
+    try {
+        error.clear(); if (!self || !id || (!buffer && size)) throw std::runtime_error("invalid translation");
+        self->check();
+        const char *plural = dngettext("br", id, id, n);
+        std::string text = plural && std::strcmp(plural, id) ? std::string(plural) : self->translate_now(id, false);
+        if (text.size() > INT32_MAX) throw std::runtime_error("translation too long");
+        if (size) { size_t k = std::min(text.size(), size - 1); std::memcpy(buffer, text.data(), k); buffer[k] = 0; }
+        return static_cast<int>(text.size());
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}

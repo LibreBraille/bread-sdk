@@ -60,7 +60,7 @@ void bread_picker_free_entries(BreadPickEntry *list,size_t count){
  free(list);
 }
 static int native_translate(void *user,const char *id,unsigned long n,char *buffer,size_t size){
- (void)n;return brt_translate(user,id,0,buffer,size);
+ return n?brt_translate_plural(user,id,n,buffer,size):brt_translate(user,id,0,buffer,size);
 }
 static int native_name_check(void *user,const char *name){return brt_file_name_check(user,name);}
 static int native_devices(void *user,char *xml,size_t size){return brt_file_devices(user,xml,size);}

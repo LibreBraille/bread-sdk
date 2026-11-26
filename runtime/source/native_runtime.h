@@ -563,6 +563,8 @@ int brt_file_devices(BrtRuntime *, char *xml, size_t size);
 /* 1 if Baker signalled a medium coming or going (deviceDetect) since the last call, else 0. The
  * first call starts watching. */
 int brt_file_devices_changed(BrtRuntime *);
+/* As brt_translate (braille), the plural form for N of an id whose catalog entry has one. */
+int brt_translate_plural(BrtRuntime *, const char *id, unsigned long n, char *buffer, size_t size);
 #ifdef __cplusplus
 }
 #endif
