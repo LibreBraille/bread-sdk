@@ -143,7 +143,9 @@ int brt_editor_text(BrtRuntime *, uint32_t container, char *buffer, size_t size)
 /* The firmware's FormDialog: the widgets the app adds to it (brt_add_text, brt_add_toggle,
  * brt_add_choice, brt_add_status with its id, in order; not action rows), then a CONFIRM row and a
  * CANCEL row. Shown with a text field first, it opens editing it. Committing a field reports it
- * and moves to the next, as in any list. The confirm row answers 1; the cancel row or Exit
+ * and moves to the next, as in any list. From runtime 0.3-5 its widgets can be removed and moved
+ * (brt_remove_row, brt_move_row) and the cursor put on its confirm and cancel rows (brt_set_cursor
+ * with the number of widgets, and one more). The confirm row answers 1; the cancel row or Exit
  * answers 0; either returns to its PARENT (required). Cancelling does not undo values already
  * committed (each was reported as it was), so the app keeps what it needs to restore. TITLE is
  * only a silent name. */
@@ -215,6 +217,9 @@ int brt_set_label(BrtRuntime *, uint32_t container, size_t row, const char *);
  * another row); removing the focused row shows the row the cursor lands on. */
 int brt_insert_row(BrtRuntime *, uint32_t container, size_t index, uint32_t id, const char *label);
 int brt_remove_row(BrtRuntime *, uint32_t container, size_t index);
+/* Move the row (an action row or a widget) at display index FROM to TO, with the cursor staying
+ * on the row it was on; on lists, and on forms (where removing works too) from runtime 0.3-5. */
+int brt_move_row(BrtRuntime *, uint32_t container, size_t from, size_t to);
 /* Append a native ToggleValuePrompt row after the existing rows (a fresh brt_set_rows clears it
  * too); widget ids must be unique within the container. on_label/off_label are the
  * value text for the two states; initial != 0 starts in the first (on) state. Activating the
@@ -243,7 +248,10 @@ int brt_add_text(BrtRuntime *, uint32_t container, uint32_t id, const char *labe
 /* A multi-line text field (the firmware's MultilineEditPrompt), for notes and longer text: like
  * brt_add_text, but while editing Enter inserts a line break, so the value may span lines. */
 int brt_add_multiline(BrtRuntime *, uint32_t container, uint32_t id, const char *label, const char *initial);
-/* Replace the value. Fails (through the poll if queued) while the user is editing the field. */
+/* Replace the value. While the user is editing the field, it replaces what they are editing if
+ * they have typed nothing yet; otherwise it becomes the committed value (Exit puts it back, Enter
+ * commits what they typed). Before runtime 0.3-5 it failed (through the poll if queued) while the
+ * field was being edited. */
 int brt_set_text(BrtRuntime *, uint32_t container, uint32_t id, const char *value);
 /* The last committed value (UTF-8): copies up to SIZE-1 bytes and a NUL into BUFFER (which may
  * be NULL when SIZE is 0) and returns the full length, or -1. Uncommitted typing is not seen. */

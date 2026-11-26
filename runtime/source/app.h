@@ -148,6 +148,7 @@ int bread_app_rows(BreadApp *,uint32_t screen,const BrtRow *rows,size_t count);
 int bread_app_label(BreadApp *,uint32_t screen,size_t row,const char *text);
 int bread_app_insert_row(BreadApp *,uint32_t screen,size_t index,uint32_t id,const char *label);
 int bread_app_remove_row(BreadApp *,uint32_t screen,size_t index);
+int bread_app_move_row(BreadApp *,uint32_t screen,size_t from,size_t to);   /* runtime 0.3-5 */
 int bread_app_cursor(BreadApp *,uint32_t screen,size_t row);
 /* Whether Exit on the ROOT list goes back (app handles it, stays open) or leaves the app (default
  * on the top page). An app rendering its own pages on the root list sets this per page. */

@@ -409,6 +409,7 @@ int bread_app_system(BreadApp *self,int kind,const BrtSystemDialog *dialog,uint3
 int bread_app_system_close(BreadApp *self,uint32_t id){NATIVE(brt_system_close(self->native,id));}
 int bread_app_insert_row(BreadApp *self,uint32_t screen,size_t index,uint32_t id,const char *label){NATIVE(brt_insert_row(self->native,screen,index,id,label));}
 int bread_app_remove_row(BreadApp *self,uint32_t screen,size_t index){NATIVE(brt_remove_row(self->native,screen,index));}
+int bread_app_move_row(BreadApp *self,uint32_t screen,size_t from,size_t to){NATIVE(brt_move_row(self->native,screen,from,to));}
 int bread_app_add_toggle(BreadApp *self,uint32_t screen,uint32_t id,const char *label,const char *on,const char *off,int initial){NATIVE(brt_add_toggle(self->native,screen,id,label,on,off,initial));}
 int bread_app_set_toggle(BreadApp *self,uint32_t screen,uint32_t id,int state){NATIVE(brt_set_toggle(self->native,screen,id,state));}
 int bread_app_toggle_state(BreadApp *self,uint32_t screen,uint32_t id){NATIVE(brt_toggle_state(self->native,screen,id));}

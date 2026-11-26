@@ -1587,14 +1587,27 @@ struct BrtRuntime {
             "_ZN10EditPrompt8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb")(prompt, value, true);
     }
     void set_text_now(Container &node, uint32_t id, const std::string &value) {
-        void *p = nullptr; Shared keep;
+        void *p = nullptr; Shared keep; bool editing;
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             for (const auto &text : node.texts) if (text.id == id) { p = text.prompt; keep = text.ref; break; }
             if (!p) throw std::runtime_error("unknown text field id");
-            if (static_cast<unsigned char*>(p)[profile->edit_mode]) throw std::runtime_error("text field is being edited");
+            /* Being edited: the edit buffer is the key thread's, so it is replaced only while
+             * nothing has been typed into it (the field just landed on, as a form does when it
+             * becomes current). Otherwise the value is held as the committed one: Exit puts it
+             * back (root_discard), and Enter commits what was typed, reported as usual. */
+            editing = static_cast<unsigned char*>(p)[profile->edit_mode];
+            if (editing && symbol<bool(*)(void*)>(libraries[0], "_ZN10EditPrompt16isChangedContentEv")(p)) {
+                for (auto &text : node.texts) if (text.prompt == p) { text.value = value; break; }
+                return;
+            }
         }
         text_set_value(p, value);
+        if (editing) {   /* selected whole, as the field is when editing opens */
+            size_t length = 0;
+            for (unsigned char c : value) length += (c & 0xC0) != 0x80;
+            symbol<void(*)(void*,unsigned,unsigned)>(libraries[0], "_ZN10EditPrompt12setSelectionEjj")(p, 0, static_cast<unsigned>(length));
+        }
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             for (auto &text : node.texts) if (text.prompt == p) { text.value = value; break; }
@@ -1786,8 +1799,34 @@ struct BrtRuntime {
         }
         keep_focus(node, focus);
     }
+    /* removePrompt, then Container::addPrompt(prompt, TO) with the same prompt: on a form too,
+     * where TO stays before its confirm and cancel rows. The cursor stays on its row. */
+    void move_row_now(Container &node, size_t from, size_t to) {
+        void *p; Shared keep;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (from >= node.order.size() || to >= node.order.size()) throw std::runtime_error("invalid row");
+            p = node.order[from];
+            auto find = [&](const auto &rows) { for (const auto &row : rows) if (row.prompt == p) keep = row.ref; };
+            find(node.actions); find(node.toggles); find(node.texts); find(node.choices); find(node.statuses);
+            find(node.progresses);
+            if (!keep) throw std::runtime_error("invalid row");
+        }
+        if (from == to) return;
+        void *focus = focused_prompt(node);
+        symbol<void(*)(void*,void*)>(libraries[0], "_ZN9Container12removePromptEP6Prompt")(node.native.get(), p);
+        symbol<Shared(*)(void*,Shared,int)>(libraries[0], "_ZN9Container9addPromptESt10shared_ptrI6PromptEi")
+            (node.native.get(), keep, static_cast<int>(to));
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            node.order.erase(node.order.begin() + static_cast<long>(from));
+            node.order.insert(node.order.begin() + static_cast<long>(to), p);
+        }
+        keep_focus(node, focus);
+    }
+    /* A form's confirm and cancel rows follow its widgets. */
     void set_cursor_now(Container &node, size_t index) {
-        if (index >= row_count(node)) throw std::runtime_error("invalid cursor row");
+        if (index >= row_count(node) + (node.kind == ContainerKind::Form ? 2 : 0)) throw std::runtime_error("invalid cursor row");
         symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi")(node.native.get(), static_cast<int>(index));
         if (visible(node))
             symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(node.native.get(), true);
@@ -2703,7 +2742,8 @@ extern "C" int brt_set_cursor(BrtRuntime *self, uint32_t container, size_t index
         error.clear(); if (!self) throw std::runtime_error("invalid cursor row");
         self->check();
         uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
-            if (index >= node.items.size()) throw std::runtime_error("invalid cursor row");
+            if (index >= node.items.size() + (node.kind == ContainerKind::Form ? 2 : 0))
+                throw std::runtime_error("invalid cursor row");
         });
         return self->enqueue_on(serial, [self, index](const std::shared_ptr<Container> &node) {
             self->set_cursor_now(*node, index);
@@ -2729,12 +2769,26 @@ extern "C" int brt_remove_row(BrtRuntime *self, uint32_t container, size_t index
         error.clear(); if (!self) throw std::runtime_error("invalid row");
         self->check();
         uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
-            if (node.kind == ContainerKind::Form) throw std::runtime_error("a form holds widgets only, added in order");
             if (index >= node.items.size()) throw std::runtime_error("invalid row");
             node.items.erase(node.items.begin() + static_cast<long>(index));
         });
         return self->enqueue_on(serial, [self, index](const std::shared_ptr<Container> &node) {
             self->remove_row_now(*node, index);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_move_row(BrtRuntime *self, uint32_t container, size_t from, size_t to) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid row");
+        self->check();
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
+            if (from >= node.items.size() || to >= node.items.size()) throw std::runtime_error("invalid row");
+            auto item = node.items[from];
+            node.items.erase(node.items.begin() + static_cast<long>(from));
+            node.items.insert(node.items.begin() + static_cast<long>(to), item);
+        });
+        return self->enqueue_on(serial, [self, from, to](const std::shared_ptr<Container> &node) {
+            self->move_row_now(*node, from, to);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }

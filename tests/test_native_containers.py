@@ -217,6 +217,8 @@ int main() {
     assert(brt_remove_row(&rt, 5, 0) == 1);                                  // Middle, Two, (Wifi)
     assert(brt_set_cursor(&rt, 5, 2) == 1 && brt_set_cursor(&rt, 5, 3) == -1);
     assert(brt_remove_row(&rt, 5, 3) == -1);
+    assert(brt_move_row(&rt, 5, 0, 1) == 1 && brt_move_row(&rt, 5, 0, 3) == -1);   // Two, Middle, (Wifi)
+    assert(rt.projected_containers.back().items[0].id == 2 && rt.projected_containers.back().items[1].id == 3);
     rt.pending.clear(); rt.native_depth = 0;
 
     // Status rows and documents: sizes, validation, paragraphs.
@@ -295,7 +297,16 @@ int main() {
     assert(brt_add_toggle(&rt, 63, 1, "Wifi", "On", "Off", 0) == -1 || rt.profile->toggle_bytes);   // widgets: yes
     BrtRow form_row{1, "Row"};
     assert(brt_set_rows(&rt, 63, &form_row, 1) == -1 && std::string(brt_error()) == "a form holds widgets only, added in order");
-    assert(brt_insert_row(&rt, 63, 0, 2, "Row") == -1 && brt_remove_row(&rt, 63, 0) == -1);
+    assert(brt_insert_row(&rt, 63, 0, 2, "Row") == -1);
+    {   // widgets can be removed and moved (0.3-5); the cursor reaches the confirm and cancel rows
+        size_t widgets = brt_add_status(&rt, 63, 3, "Ready", 0) == 1 ? 1 : 0;
+        widgets += brt_add_text(&rt, 63, 4, "Name", "", 0) == 1;
+        if (rt.profile->toggle_bytes) ++widgets;
+        assert(brt_set_cursor(&rt, 63, widgets + 1) == 1 && brt_set_cursor(&rt, 63, widgets + 2) == -1);
+        if (widgets >= 2) assert(brt_move_row(&rt, 63, 0, widgets - 1) == 1);
+        assert(brt_remove_row(&rt, 63, 0) == (widgets ? 1 : -1));
+        assert(brt_move_row(&rt, 63, 0, widgets) == -1);
+    }
     assert(nls31->multiline_bytes == 376);
     assert(brt_create_editor(&rt, 65, BRT_NO_PARENT, "Notes", "hi") == -1);   // needs a parent
     assert(brt_create_editor(&rt, 65, 0, "Notes", "hi") == 1);
