@@ -53,7 +53,9 @@ int bread_app_state(BreadApp *,BrtState *);
  * ABI 1 runtimes have it from bread-app-runtime 0.2-6; ABI 2 runtimes from 0.3-2. */
 int bread_app_argument(BreadApp *,const char *key,char *value,size_t capacity);
 /* Draw the top screen when it is a surface (the root of a surface app, or a pushed surface) and
- * the app is in the foreground: 1 shown, 0 not now (draw again after the next state change). */
+ * the app is in the foreground: 1 shown, 0 not now (draw again after the next state change), -1
+ * never (TEXT NULL, not valid UTF-8, or over 65536 bytes; see bread_app_error; older runtimes
+ * return 0 for these too). */
 int bread_app_present(BreadApp *,const BreadAppFrame *,size_t *extent,size_t *occupied);
 /* Speak TEXT now, interrupting other speech, from any screen while the app is in the foreground:
  * 1 spoken, 0 not now, -1 error. Use it for what a screen's own text does not say ("selected").

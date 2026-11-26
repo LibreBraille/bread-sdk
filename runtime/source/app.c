@@ -2,6 +2,7 @@
 #include "app.h"
 #include "view.h"
 #include "translation.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -292,7 +293,12 @@ int bread_app_argument(BreadApp *self,const char *key,char *value,size_t capacit
 int bread_app_present(BreadApp *self,const BreadAppFrame *row,size_t *extent,size_t *occupied){
  if(extent)*extent=0;
  if(occupied)*occupied=0;
- if(!self||!row||!extent||!occupied||!(self->stack[self->depth-1].flags&SURFACE_SCREEN))return 0;
+ if(!self||!row||!extent||!occupied)return 0;
+ /* Text that can never be shown fails whatever the state, so the app does not retry it. */
+ if(bread_view_check_text(row->text)<0){
+  error(errno==E2BIG?"frame text is longer than 65536 bytes":"frame text is not valid UTF-8");return -1;
+ }
+ if(!(self->stack[self->depth-1].flags&SURFACE_SCREEN))return 0;
  BrtState state;if(brt_state(self->native,&state)||!state.focused||!state.surface_current||
   state.current!=self->stack[self->depth-1].id||state.native_depth||state.focus_transition)return 0;
  uint32_t revision;if(brt_translation_revision(self->native,&revision))return 0;

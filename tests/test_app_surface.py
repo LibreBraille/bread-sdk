@@ -1,0 +1,155 @@
+"""A surface app's typing, frames, lost input and opt-in state changes (app.c) over a fake runtime.
+
+Compiles the real app.c and view.c with stand-ins for the brt_* calls and the braille translator
+they make here. The fake runtime hands app.c queued key inputs, each with the display serial it
+was pressed on, and counts what it writes. Calls these cases never reach are left unresolved and
+abort if reached."""
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+import sanitizers
+
+ROOT = Path(__file__).resolve().parents[1]
+
+PROGRAM = r'''
+#include "app.c"
+#include <assert.h>
+
+static const char *fake_error = "";
+const char *brt_error(void) { return fake_error; }
+/* State: focused on the root surface (id 0) unless a case changes it. */
+static BrtState fake_state;
+int brt_state(BrtRuntime *r, BrtState *s) { (void)r; *s = fake_state; return 0; }
+/* Surface inputs, each with the display serial current when it was "pressed". */
+static struct { BrtInput input; uint64_t frame; } keys[64];
+static size_t key_count;
+static uint64_t display_serial, polled_frame;
+int brt_poll_input(BrtRuntime *r, int ms, BrtInput *in) {
+    (void)r; (void)ms; if (!key_count) return 0;
+    *in = keys[0].input; polled_frame = keys[0].frame;
+    memmove(keys, keys + 1, --key_count * sizeof *keys); return 1;
+}
+int brt_input_frame(BrtRuntime *r, uint64_t *frame) { (void)r; *frame = polled_frame; return 0; }
+int brt_frame_serial(BrtRuntime *r, uint64_t *frame) { (void)r; *frame = display_serial; return 0; }
+int brt_poll_event(BrtRuntime *r, int ms, BrtEvent *e) { (void)r; (void)ms; (void)e; return 0; }
+static uint64_t native_lost, native_overflows;
+int brt_lost(BrtRuntime *r, uint64_t *lost, uint64_t *overflows) {
+    (void)r; *lost = native_lost; if (overflows) *overflows = native_overflows; return 0;
+}
+static uint32_t revision = 7;
+int brt_translation_revision(BrtRuntime *r, uint32_t *out) { (void)r; *out = revision; return 0; }
+static unsigned surface_set;
+int brt_set_surface(BrtRuntime *r, const BrtSurfaceOptions *o) {
+    (void)r; if (o->flags & ~127u) { fake_error = "invalid surface options"; return -1; }
+    surface_set = o->flags; key_count = 0; return 0;
+}
+int brt_create_surface(BrtRuntime *r, uint32_t id, uint32_t parent, unsigned flags) { (void)r; (void)id; (void)parent; (void)flags; return 0; }
+int brt_show_container(BrtRuntime *r, uint32_t id) { (void)r; (void)id; return 0; }
+int brt_destroy_container(BrtRuntime *r, uint32_t id) { (void)r; (void)id; return 0; }
+static uint8_t written[40]; static int writes;
+int brt_surface_write(BrtRuntime *r, uint64_t lease, const uint8_t *cells, size_t width) {
+    (void)r; (void)lease; memcpy(written, cells, width); ++writes; ++display_serial; return 1;
+}
+int brt_speak(BrtRuntime *r, uint64_t lease, const char *text) { (void)r; (void)lease; (void)text; return 1; }
+/* The translator: each cell is a letter by its dots (dot 1 a, dots 1-2 b...), and the full cell
+ * (dots 1-6) spells "ab". Forward: one cell per character, its code minus 'a' plus 1. */
+int bread_translation_backward(BreadTranslation *t, unsigned dots, uint32_t *out, size_t cap) {
+    (void)t; if (dots == 0x3f) { if (cap < 2) return -1; out[0] = 'a'; out[1] = 'b'; return 2; }
+    if (dots == 0x3e) return 0;                  /* no text: the key is dropped */
+    if (!cap) return -1;
+    out[0] = 'a' + dots - 1; return 1;
+}
+static int cells_computer = -1; static size_t cells_count;
+long bread_translation_backward_cells(BreadTranslation *t, const uint8_t *cells, size_t count, int computer,
+                                      uint32_t *out, size_t cap) {
+    (void)t; (void)cells; cells_computer = computer; cells_count = count;
+    if (!count) return 0;
+    static const uint32_t the[] = {'t', 'h', 'e'};
+    if (cap >= 3) memcpy(out, the, sizeof the);
+    return 3;
+}
+int bread_translation_forward(void *t, const char *text, int computer, unsigned char **cells, size_t *count) {
+    (void)t; (void)computer; size_t n = strlen(text);
+    *cells = malloc(n + 1); for (size_t i = 0; i < n; i++) (*cells)[i] = (unsigned char)(text[i] - 'a' + 1);
+    *count = n; return 1;
+}
+
+static BreadApp *fresh(void) {
+    static BreadApp app;
+    if (app.view) bread_view_free(app.view);
+    free(app.events);
+    memset(&app, 0, sizeof app);
+    memset(&fake_state, 0, sizeof fake_state);
+    fake_state.focused = fake_state.root_current = fake_state.surface_current = 1; fake_state.current = 0;
+    fake_state.focus_epoch = 3; fake_state.generation = 9;
+    key_count = 0; display_serial = 0; native_lost = native_overflows = 0; writes = 0; revision = 7;
+    app.native = (BrtRuntime *)1; app.depth = 1; app.width = 20; app.stack[0].flags = SURFACE_SCREEN;
+    app.seen_focused = app.seen_root = app.seen_surface = 1; app.seen_epoch = 3;
+    BreadViewBackend backend = {&app, translated, current, commit, announce};
+    app.view = bread_view_new(&backend, 20); assert(app.view);
+    return &app;
+}
+
+int main(void) {
+    BreadApp *app;
+
+    app = fresh();
+    size_t extent, occupied;
+    BreadAppFrame frame = {.text = "ab"};
+
+    /* Text that can never be shown is -1 whatever the state, not "not now". */
+    char *huge = malloc(65538); memset(huge, 'a', 65537); huge[65537] = 0;
+    frame.text = huge;
+    assert(bread_app_present(app, &frame, &extent, &occupied) == -1 && strstr(bread_app_error(), "65536"));
+    huge[65536] = 0;                                 /* exactly the limit is accepted */
+    fake_state.focused = 0;
+    assert(bread_app_present(app, &frame, &extent, &occupied) == 0);
+    free(huge);
+    frame.text = "a\xff";
+    assert(bread_app_present(app, &frame, &extent, &occupied) == -1 && strstr(bread_app_error(), "UTF-8"));
+    frame.text = "\xed\xa0\x80";                     /* a surrogate */
+    assert(bread_app_present(app, &frame, &extent, &occupied) == -1);
+    frame.text = NULL;
+    assert(bread_app_present(app, &frame, &extent, &occupied) == -1);
+    frame.text = "a";
+    assert(bread_app_present(app, &frame, &extent, &occupied) == 0);   /* not focused: not now */
+
+    bread_view_free(app->view); app->view = NULL; free(app->events); app->events = NULL;
+    puts("app surface tests passed");
+    return 0;
+}
+'''
+
+
+@unittest.skipUnless(os.name == 'posix' and shutil.which('gcc') and shutil.which('nm'), 'requires Linux C toolchain')
+class AppSurface(unittest.TestCase):
+    def test_typing_frames_lost_input_and_state_changes(self):
+        sdk = ROOT / 'runtime/source'
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary = Path(temporary)
+            source, binary = temporary / 'surface.c', temporary / 'surface'
+            source.write_text(PROGRAM)
+            objects = []
+            for name, path in (('surface.o', source), ('view.o', sdk / 'view.c')):
+                objects.append(temporary / name)
+                subprocess.run(['gcc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', *sanitizers.flags(),
+                                '-I' + str(sdk), '-c', str(path), '-o', str(objects[-1])], check=True)
+            undefined = subprocess.run(['nm', '-u', str(objects[0])], capture_output=True, text=True,
+                                       check=True).stdout.split()
+            stubs = temporary / 'stubs.c'
+            stubs.write_text('#include <stdlib.h>\n' + ''.join(
+                f'void {name}(void) {{ abort(); }}\n' for name in undefined
+                if name.startswith(('brt_', 'bread_translation_'))))
+            subprocess.run(['gcc', *sanitizers.flags(), *map(str, objects), str(stubs), '-o', str(binary)], check=True)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60,
+                                    env=sanitizers.ENVIRONMENT)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('app surface tests passed', result.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()

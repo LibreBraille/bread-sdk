@@ -8,6 +8,7 @@ int bread_view_present(BreadView *view,const char *text,const char *speech_text,
 size_t bread_view_occupied(const BreadView *view){(void)view;return 0;}
 void bread_view_invalidate(BreadView *view){(void)view;}
 void bread_view_free(BreadView *view){(void)view;}
+int bread_view_check_text(const char *text){return text?0:-1;}
 BreadTranslation *bread_translation_open(void){return NULL;}
 void bread_translation_close(BreadTranslation *t){(void)t;}
 int bread_translation_forward(void *t,const char *text,int computer,unsigned char **cells,size_t *count){
