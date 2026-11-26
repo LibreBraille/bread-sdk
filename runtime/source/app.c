@@ -75,19 +75,31 @@ static int activity_of(int activity){
  if(activity)return activity;
  return bad||!v?-1:(int)v;
 }
+/* A name or service left NULL or "": the one bread-menu's launcher passed in VARIABLE (into BUFFER),
+ * else NULL. Read once and removed, as BREAD_ACTIVITY is. */
+static const char *launched_as(const char *given,const char *variable,char *buffer,size_t size){
+ const char *s=getenv(variable);int fits=s&&*s&&strlen(s)<size;
+ if(fits)snprintf(buffer,size,"%s",s);
+ unsetenv(variable);
+ if(given&&*given)return given;
+ return fits?buffer:NULL;
+}
 BreadApp *bread_app_open(const BreadAppOptions *options){
  if(failed_open){if(bread_app_close(failed_open)){snprintf(last_error,sizeof last_error,"prior failed open is still closing; original error: %.440s",failed_error);return NULL;}failed_open=NULL;}
  int activity=options?activity_of(options->activity):-1;
- if(!options||!options->name||!options->service_name||activity<=0||(options->flags&~(unsigned)BREAD_APP_WIDGETS)){error("invalid app metadata");return NULL;}
+ char name_buffer[128],service_buffer[128];
+ const char *name=options?launched_as(options->name,"BREAD_APP_NAME",name_buffer,sizeof name_buffer):NULL;
+ const char *service=options?launched_as(options->service_name,"BREAD_SERVICE",service_buffer,sizeof service_buffer):NULL;
+ if(!options||!name||!service||activity<=0||(options->flags&~(unsigned)BREAD_APP_WIDGETS)){error("invalid app metadata");return NULL;}
  size_t width=options->width?options->width:(size_t)bread_app_cells();
  if(width!=20&&width!=40){error("unsupported braille width");return NULL;}
  BreadApp *self=calloc(1,sizeof *self);if(!self)return NULL;self->width=width;
  self->widgets=(options->flags&BREAD_APP_WIDGETS)!=0;self->depth=1;
  if(!self->widgets)self->stack[0].flags=SURFACE_SCREEN;
- self->native=brt_open("/usr/lib",options->name,activity);
+ self->native=brt_open("/usr/lib",name,activity);
  if(!self->native){error(brt_error());free(self);return NULL;}
  fprintf(stderr,"shared app: claim stable service\n");
- if(brt_claim_name(self->native,options->service_name)){error(brt_error());close_failed_open(self);return NULL;}
+ if(brt_claim_name(self->native,service)){error(brt_error());close_failed_open(self);return NULL;}
  fprintf(stderr,"shared app: connect translator\n");
  self->translation=bread_translation_open();
  if(!self->translation){error("translator connection failed");close_failed_open(self);return NULL;}

@@ -61,7 +61,7 @@ int main(void) {
 
 | Call | Purpose |
 | --- | --- |
-| `bread_app_open` | Registers the application under its activity number and D-Bus service name, which must match its registry file. Activity 0 means the number Baker passes in `BREAD_ACTIVITY`. |
+| `bread_app_open` | Registers the application under its activity number and D-Bus service name, which must match its registry file. Activity 0 means the number Baker passes in `BREAD_ACTIVITY`. A name or service name left `NULL` or empty means the one bread-menu's launcher passes in `BREAD_APP_NAME` or `BREAD_SERVICE` (bread-menuext 0.3-2 and runtime 0.3-5), so an application needn't repeat its registry file. |
 | `bread_app_surface` | Declares the current view of a surface root and its input flags: `BRT_CAN_BACK`, `BRT_DISMISS_ANY`, `BRT_RAW_TERMINAL`, `BRT_EDITING`. |
 | `bread_app_poll` | Pumps the firmware and returns one input, waiting up to the given milliseconds for something to happen (a key, an event, a firmware callback finishing, a bus message, a timeout due) when there is none yet: -1 waits until something does, and 0 never waits. Returns 1 with an input, 0 otherwise, -1 on error. A signal also ends the wait. Before runtime 0.3-5 it slept the whole time, at most 1000 ms. |
 | `bread_app_poll_fds` | (Runtime 0.3-5.) For an application with descriptors of its own: the runtime's descriptors to `poll(2)` together with them, and the time until the runtime next has work due (-1: none). After the wait, call `bread_app_poll` with 0. |
@@ -232,7 +232,7 @@ service name with `_` replaced by `-`.
 
 | File | Contents |
 | --- | --- |
-| `/usr/bin/bread-<dash>` | Launcher that runs `exec`. |
+| `/usr/bin/bread-<dash>` | Launcher that runs `exec`, with the activity number in `BREAD_ACTIVITY`, `com.humanware.app.<service>` in `BREAD_SERVICE` and `name` in `BREAD_APP_NAME` (the last two from bread-menuext 0.3-2). |
 | `/mnt/profile/appsConfigs/<service>.xml` | Activity configuration naming the launcher. |
 | `/etc/dbus-1/system.d/<dash>.conf` | Lets the application own its service name. |
 | `appmenu.xml` and `userprofile/appmenu.xml` | One row before the clock in the reader's product. |

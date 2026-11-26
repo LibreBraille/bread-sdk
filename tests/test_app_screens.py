@@ -60,8 +60,10 @@ int brt_poll_event(BrtRuntime *r, int ms, BrtEvent *e) {
 }
 int brt_state(BrtRuntime *r, BrtState *s) { (void)r; memset(s, 0, sizeof *s); s->focused = 1; s->root_current = 1; return 0; }
 static int opened_activity;
+static char opened_name[128];
 BrtRuntime *brt_open(const char *d, const char *n, int activity) {
-    (void)d; (void)n; opened_activity = activity; fake_error = "no native runtime here"; return NULL;
+    (void)d; opened_activity = activity; snprintf(opened_name, sizeof opened_name, "%s", n);
+    fake_error = "no native runtime here"; return NULL;
 }
 
 static BreadApp *fresh(void) {
@@ -251,6 +253,22 @@ int main(void) {
             assert(!bread_app_open(&options) && !getenv("BREAD_ACTIVITY"));
             assert(opened_activity == (digits && v >= 1 && v <= 65535 ? (int)v : -1));
         }
+    }
+    /* A name or service left NULL or "" is the one bread-menu's launcher passed; both variables go,
+     * as BREAD_ACTIVITY does. One given wins over the launcher's. */
+    {
+        BreadAppOptions options = {NULL, "", 0, 20, 0};
+        setenv("BREAD_ACTIVITY", "2001", 1);
+        assert(!bread_app_open(&options) && !strcmp(bread_app_error(), "invalid app metadata"));   /* no launcher */
+        setenv("BREAD_ACTIVITY", "2001", 1); setenv("BREAD_APP_NAME", "notes (beta)", 1);
+        setenv("BREAD_SERVICE", "com.humanware.app.notes", 1);
+        opened_name[0] = 0;
+        assert(!bread_app_open(&options) && !strcmp(opened_name, "notes (beta)"));
+        assert(!getenv("BREAD_APP_NAME") && !getenv("BREAD_SERVICE") && !getenv("BREAD_ACTIVITY"));
+        options.name = "mine";
+        setenv("BREAD_ACTIVITY", "2001", 1); setenv("BREAD_APP_NAME", "notes", 1);
+        setenv("BREAD_SERVICE", "com.humanware.app.notes", 1);
+        assert(!bread_app_open(&options) && !strcmp(opened_name, "mine") && !getenv("BREAD_APP_NAME"));
     }
 
     puts("app screen tests passed");

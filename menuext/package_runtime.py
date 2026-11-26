@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import tarfile
 
 BASE = Path(__file__).resolve().parent
-VERSION = '0.3-1'
+VERSION = '0.3-2'
 INIT = b'''#!/bin/sh
 # Bread menu extension: managed startup dispatcher.
 [ -f /opt/lib/bread-menuext/boot-hook ] || exit 0
