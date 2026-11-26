@@ -146,9 +146,33 @@ int main(void) {
     press(0x2801);
     in = next(app); assert(in.kind == BRT_INPUT_TEXT && in.value == 'a');
 
+    /* Frame serials: each input names the frame shown when it was pressed, a cell spelled with
+       several characters names it for each, and a STATE names none. */
+    app = fresh();
+    display_serial = 4; press(0x2801);
+    display_serial = 5; press(0x283f);
+    display_serial = 6;
+    in = next(app); assert(in.value == 'a' && bread_app_input_frame(app) == 4);
+    in = next(app); assert(in.value == 'a' && bread_app_input_frame(app) == 5);
+    in = next(app); assert(in.value == 'b' && bread_app_input_frame(app) == 5);
+    assert(bread_app_frame_serial(app) == 6);
+    fake_state.focus_epoch = 6;
+    in = next(app); assert(in.kind == BRT_INPUT_STATE && bread_app_input_frame(app) == 0);
+
+    /* Presenting counts frames; an unchanged frame is not written again and keeps its serial. */
     app = fresh();
     size_t extent, occupied;
     BreadAppFrame frame = {.text = "ab"};
+    assert(bread_app_present(app, &frame, &extent, &occupied) == 1 && extent == 2 && writes == 1);
+    assert(bread_app_frame_serial(app) == 1 && written[0] == 1 && written[1] == 2);
+    assert(bread_app_present(app, &frame, &extent, &occupied) == 1 && writes == 1 && bread_app_frame_serial(app) == 1);
+    frame.text = "ba";
+    assert(bread_app_present(app, &frame, &extent, &occupied) == 1 && bread_app_frame_serial(app) == 2);
+    /* A route pressed on frame 2, polled after frame 3 is shown, still names frame 2. */
+    press(0); keys[0].input.kind = BRT_INPUT_ROUTE; keys[0].input.type = 2; keys[0].input.value = 1;
+    frame.text = "abc";
+    assert(bread_app_present(app, &frame, &extent, &occupied) == 1 && bread_app_frame_serial(app) == 3);
+    in = next(app); assert(in.kind == BRT_INPUT_ROUTE && in.value == 1 && bread_app_input_frame(app) == 2);
 
     /* Text that can never be shown is -1 whatever the state, not "not now". */
     char *huge = malloc(65538); memset(huge, 'a', 65537); huge[65537] = 0;

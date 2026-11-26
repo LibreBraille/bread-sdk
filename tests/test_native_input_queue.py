@@ -62,11 +62,34 @@ int main() {
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_inputs_carry_the_display_serial_they_were_pressed_on(self):
+        self.run_program(r'''
+int main() {
+    BrtRuntime runtime; surface(runtime, BRT_RAW_TERMINAL);
+    uint64_t frame = 9;
+    assert(!brt_frame_serial(&runtime, &frame) && frame == 0);
+    assert(!brt_input_frame(&runtime, &frame) && frame == 0);
+    uint32_t event[5] = {1, 1, 0, 'a', 1};
+    runtime.display_serial = 4; assert(runtime.surface_key(event, runtime.surface_flags));
+    runtime.display_serial = 5; assert(runtime.surface_key(event, runtime.surface_flags));
+    runtime.display_serial = 6;
+    BrtInput input{};
+    assert(brt_poll_input(&runtime, 0, &input) == 1 && !brt_input_frame(&runtime, &frame) && frame == 4);
+    assert(brt_poll_input(&runtime, 0, &input) == 1 && !brt_input_frame(&runtime, &frame) && frame == 5);
+    assert(!brt_frame_serial(&runtime, &frame) && frame == 6);
+    // A queue discarded by a surface change takes its frames with it.
+    assert(runtime.surface_key(event, runtime.surface_flags) && runtime.surface_key(event, runtime.surface_flags));
+    BrtSurfaceOptions options{BRT_RAW_TERMINAL | BRT_EDITING};
+    assert(!brt_set_surface(&runtime, &options));
+    assert(runtime.inputs.empty() && runtime.input_frames.empty());
+}
+''')
+
     def test_edit_keys_keep_editor_bindings_raw_and_input_command_names_them(self):
         self.run_program(r'''
 static BrtInput classify(BrtRuntime &runtime, unsigned flags, uint32_t code) {
     uint32_t event[5] = {2, 255, 7, code, 3};
-    runtime.inputs.clear();
+    runtime.inputs.clear(); runtime.input_frames.clear();
     if (!runtime.surface_key(event, flags)) return BrtInput{};   // left to the firmware
     BrtInput input{};
     assert(brt_poll_input(&runtime, 0, &input) == 1);

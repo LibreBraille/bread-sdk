@@ -406,7 +406,12 @@ struct BrtRuntime {
     void *current = nullptr;    // BaseApp's current Container, as of the last native callback or switch
     uint64_t show = 0;          // container to make current once the queue is applied (serial)
     std::vector<BrtInput> inputs;
+    std::vector<uint64_t> input_frames;  // display_serial when each of inputs was pressed
     bool input_overflow = false;
+    uint64_t display_serial = 0;    // frames brt_surface_write has written (ui_mutex)
+    uint64_t input_frame = 0;       // display_serial of the input brt_poll_input returned last
+    /* Discard the unread surface inputs. Caller holds ui_mutex. */
+    void drop_inputs() { inputs.clear(); input_frames.clear(); }
     bool surface = false;
     unsigned surface_flags = 0;
     uint64_t surface_epoch = 0;
@@ -579,9 +584,9 @@ struct BrtRuntime {
          * subsequent keys also prevents native fallback from acting on them. */
         if (input_overflow) return true;
         if (inputs.size() == 128) {
-            inputs.clear(); input_overflow = true; return true;
+            drop_inputs(); input_overflow = true; return true;
         }
-        input.focus_epoch=focus_epoch;inputs.push_back(input); return true;
+        input.focus_epoch=focus_epoch;inputs.push_back(input);input_frames.push_back(display_serial); return true;
     }
     static void key(void *observer, const void *event) {
         auto self = instance; if (!self) return;
@@ -668,7 +673,7 @@ struct BrtRuntime {
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             ++self->native_depth; ++self->generation; ++self->focus_epoch;
-            self->inputs.clear(); ++self->surface_epoch;
+            self->drop_inputs(); ++self->surface_epoch;
         }
         try {
             self->original_document_focus(container);
@@ -782,7 +787,7 @@ struct BrtRuntime {
             ++self->focus_transition; ++self->generation;
             ++self->focus_epoch;
             serial = ++self->focus_serial;
-            self->inputs.clear(); ++self->surface_epoch;
+            self->drop_inputs(); ++self->surface_epoch;
             /* An empty argument leaves this focus without arguments; a non-empty
              * one reaches focus_arguments through native onFocusGetWithArgument. */
             self->arguments.clear(); self->argument_serial = serial; self->argument_pending = false;
@@ -814,7 +819,7 @@ struct BrtRuntime {
             ++self->focus_transition; ++self->generation;
             ++self->focus_epoch;
             ++self->focus_serial;
-            self->inputs.clear(); ++self->surface_epoch;
+            self->drop_inputs(); ++self->surface_epoch;
         }
         /* Native pause resets the Condition used by modal waitForMessage.
          * Deliver it even during closing, without waiting for a key handler. */
@@ -827,7 +832,7 @@ struct BrtRuntime {
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             ++self->native_depth; ++self->generation; ++self->focus_epoch;
-            self->inputs.clear(); ++self->surface_epoch;
+            self->drop_inputs(); ++self->surface_epoch;
         }
         self->restore_uncommitted(container);
         try {self->original_root_focus(container); self->enable_editor(container);}
@@ -3391,7 +3396,7 @@ extern "C" int brt_set_surface(BrtRuntime *self, const BrtSurfaceOptions *option
         self->check(); std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
         self->surface=true; self->surface_flags=options->flags;
         self->surface_current=self->surface_native(self->current);
-        self->inputs.clear(); ++self->surface_epoch; ++self->generation;
+        self->drop_inputs(); ++self->surface_epoch; ++self->generation;
         return 0;
     } catch (const std::exception &e) { error=e.what(); return -1; }
 }
@@ -3408,6 +3413,7 @@ extern "C" int brt_poll_input(BrtRuntime *self, int milliseconds, BrtInput *inpu
             if (self->input_overflow) throw std::runtime_error("native input queue overflow; restart application");
             if (!self->inputs.empty() && !self->native_depth && !self->focus_transition) {
                 *input=self->inputs.front(); self->inputs.erase(self->inputs.begin());
+                self->input_frame=self->input_frames.front(); self->input_frames.erase(self->input_frames.begin());
                 input->generation=self->generation; return 1;
             }
         }
@@ -3428,7 +3434,22 @@ extern "C" int brt_surface_write(BrtRuntime *self, uint64_t lease, const uint8_t
         /* Exactly one nonblocking driver write. No RPC, native UI call, retry
          * loop, translation, or speech runs under the short snapshot lock. */
         ssize_t written=write(self->display_fd,cells,width);
-        return written==static_cast<ssize_t>(width) ? 1 : 0;
+        if (written!=static_cast<ssize_t>(width)) return 0;
+        ++self->display_serial; return 1;
+    } catch (const std::exception &e) { error=e.what(); return -1; }
+}
+extern "C" int brt_frame_serial(BrtRuntime *self, uint64_t *frame) {
+    try {
+        error.clear(); if (!self || !frame) throw std::runtime_error("invalid frame serial");
+        self->check(); std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+        *frame=self->display_serial; return 0;
+    } catch (const std::exception &e) { error=e.what(); return -1; }
+}
+extern "C" int brt_input_frame(BrtRuntime *self, uint64_t *frame) {
+    try {
+        error.clear(); if (!self || !frame) throw std::runtime_error("invalid frame serial");
+        self->check(); std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+        *frame=self->input_frame; return 0;
     } catch (const std::exception &e) { error=e.what(); return -1; }
 }
 /* Speak TEXT with the firmware's own speech, interrupting what it is saying (INTERRUPT) or after it,
@@ -3533,7 +3554,7 @@ extern "C" int brt_try_close(BrtRuntime *self) {
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             self->closing = true; self->focused = false; ++self->generation;
-            self->inputs.clear(); ++self->surface_epoch;
+            self->drop_inputs(); ++self->surface_epoch;
             if (self->native_depth || self->focus_transition) {
                 error = "native callbacks active; close deferred"; return 1;
             }

@@ -384,6 +384,11 @@ int brt_set_surface(BrtRuntime *, const BrtSurfaceOptions *);
 int brt_poll_input(BrtRuntime *, int milliseconds, BrtInput *);
 /* 1 applied, 0 deferred/stale, -1 invalid/error. No native RPC holds a state lock. */
 int brt_surface_write(BrtRuntime *, uint64_t lease, const uint8_t *cells, size_t width);
+/* Display serials: brt_surface_write counts the frames it writes (the first is 1). FRAME is the
+ * count now (0 before any). brt_input_frame gives the count when the key that brt_poll_input last
+ * returned was pressed (0 before any input). 0, or -1. */
+int brt_frame_serial(BrtRuntime *, uint64_t *frame);
+int brt_input_frame(BrtRuntime *, uint64_t *frame);
 int brt_speak(BrtRuntime *, uint64_t lease, const char *text);
 /* Speak TEXT now, interrupting the firmware's speech, while any of the app's containers is current
  * in the foreground (not only a surface): 1 spoken, 0 not now (in the background, during a

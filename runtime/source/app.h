@@ -55,8 +55,19 @@ int bread_app_argument(BreadApp *,const char *key,char *value,size_t capacity);
 /* Draw the top screen when it is a surface (the root of a surface app, or a pushed surface) and
  * the app is in the foreground: 1 shown, 0 not now (draw again after the next state change), -1
  * never (TEXT NULL, not valid UTF-8, or over 65536 bytes; see bread_app_error; older runtimes
- * return 0 for these too). */
+ * return 0 for these too). To keep ROUTE inputs matched to what was
+ * shown, present at most once per poll, after handling that poll's input, or compare
+ * bread_app_input_frame with bread_app_frame_serial. */
 int bread_app_present(BreadApp *,const BreadAppFrame *,size_t *extent,size_t *occupied);
+/* FRAME SERIALS. bread_app_frame_serial is the serial of the last frame
+ * written to the display (0 before any): read it right after bread_app_present to name the frame
+ * the app mapped. An unchanged frame presented again keeps its serial. bread_app_input_frame is
+ * the serial of the frame that was on the display when the input bread_app_poll last returned was
+ * pressed (0 for a STATE input, or before any). A ROUTE input names a cell of that frame: if the
+ * app may have presented another since, ignore or remap a route whose frame is older than the
+ * one it mapped. */
+uint64_t bread_app_frame_serial(BreadApp *);
+uint64_t bread_app_input_frame(BreadApp *);
 /* Speak TEXT now, interrupting other speech, from any screen while the app is in the foreground:
  * 1 spoken, 0 not now, -1 error. Use it for what a screen's own text does not say ("selected").
  * A surface's frame speech and the native widgets' speech are automatic. */

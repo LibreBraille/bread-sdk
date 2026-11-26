@@ -14,6 +14,9 @@ struct BreadApp {
  unsigned flags;int has_view,started,has_frame,seen_focused,seen_root,seen_surface,cursor_visible,home_requested,has_dots;
  size_t cursor;uint32_t seen_current;
  uint8_t frame[40],dots[40];BrtInput pending[32],queued;size_t pending_read,pending_count;int has_queued;
+ /* Display serials (brt_frame_serial) of the keys behind pending[] and queued, and of the input
+  * bread_app_poll returned last. */
+ uint64_t pending_frame,queued_frame,input_frame;
  /* stack[0] is the root (container 0), and SURFACE_SCREEN marks the screens the app draws (the
   * root of a surface app, pushed surfaces). events is a ring filled by bread_app_poll. */
  int widgets;struct {uint32_t id;unsigned flags;} stack[32];size_t depth;
@@ -239,7 +242,7 @@ static unsigned surface_flags(BreadApp *self,uint32_t screen){
 /* A typed cell (U+2800 plus dots; the firmware may also set 0x10000) as the app takes it: raw with
  * BRT_RAW_CELLS, else ' ', SELECT, BACKSPACE or its computer braille text. 1 an input, 0 none
  * now (the rest of a cell's text waits in pending[]). */
-static int decode_text(BreadApp *self,BrtInput *input,const BrtState *state){
+static int decode_text(BreadApp *self,BrtInput *input,const BrtState *state,uint64_t frame){
  if(input->kind!=BRT_INPUT_TEXT)return 1;
  uint32_t cell=input->value&~0x10000u;
  if(cell<0x2800||cell>0x28ff)return 1;
@@ -250,7 +253,7 @@ static int decode_text(BreadApp *self,BrtInput *input,const BrtState *state){
  uint32_t chars[32];int count=bread_translation_backward(self->translation,dots,chars,32);if(count<=0)return 0;
  BrtState after;if(brt_state(self->native,&after)||!after.focused||!after.surface_current||after.focus_epoch!=state->focus_epoch)return 0;
  input->generation=after.generation;
- self->pending_read=0;self->pending_count=(size_t)count;self->pending_epoch=state->focus_epoch;
+ self->pending_read=0;self->pending_count=(size_t)count;self->pending_epoch=state->focus_epoch;self->pending_frame=frame;
  for(int i=0;i<count;i++){self->pending[i]=*input;self->pending[i].value=chars[i];}
  if(after.native_depth||after.focus_transition)return 0;
  *input=self->pending[self->pending_read++];return 1;
@@ -265,6 +268,8 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
   int result=gather(self,ms);if(result<0)return result;
  }else ready=brt_poll_input(self->native,ms,input);
  if(ready<0)return ready;
+ uint64_t frame=0;
+ if(ready&&brt_input_frame(self->native,&frame))frame=0;
  if(gather(self,0)<0){error(brt_error());return -1;}
  BrtState state;
  if(brt_state(self->native,&state))return -1;
@@ -278,25 +283,30 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
   * be refused by bread_app_present and never told again. Until then, keep the change and any key
   * for later. */
  if(changed&&(state.native_depth||state.focus_transition)){
-  if(ready){self->queued=*input;self->queued_epoch=input->focus_epoch;self->has_queued=1;}
+  if(ready){self->queued=*input;self->queued_epoch=input->focus_epoch;self->queued_frame=frame;self->has_queued=1;}
   return 0;
  }
  if(changed){
   self->seen_epoch=state.focus_epoch;self->seen_focused=state.focused;self->seen_root=state.root_current;
   self->seen_surface=state.surface_current;self->seen_current=state.current;
-  if(ready&&state.focused&&state.surface_current){self->queued=*input;self->queued_epoch=state.focus_epoch;self->has_queued=1;}
+  if(ready&&state.focused&&state.surface_current){self->queued=*input;self->queued_epoch=state.focus_epoch;self->queued_frame=frame;self->has_queued=1;}
+  self->input_frame=0;
   *input=(BrtInput){.kind=BRT_INPUT_STATE,.generation=state.generation,.focus_epoch=state.focus_epoch};return 1;
  }
  if(!state.focused||!state.surface_current)return 0;
  if(state.native_depth||state.focus_transition){
-  if(ready){self->queued=*input;self->queued_epoch=input->focus_epoch;self->has_queued=1;}
+  if(ready){self->queued=*input;self->queued_epoch=input->focus_epoch;self->queued_frame=frame;self->has_queued=1;}
   return 0;
  }
- if(self->pending_read<self->pending_count){*input=self->pending[self->pending_read++];input->generation=state.generation;return 1;}
- if(self->has_queued){*input=self->queued;self->has_queued=0;ready=1;}
+ if(self->pending_read<self->pending_count){
+  *input=self->pending[self->pending_read++];input->generation=state.generation;self->input_frame=self->pending_frame;return 1;
+ }
+ if(self->has_queued){*input=self->queued;frame=self->queued_frame;self->has_queued=0;ready=1;}
  if(!ready)return 0;
  input->generation=state.generation;
- return decode_text(self,input,&state);
+ int decoded=decode_text(self,input,&state,frame);
+ if(decoded)self->input_frame=frame;
+ return decoded;
 }
 int bread_app_state(BreadApp *self,BrtState *state){return self?brt_state(self->native,state):-1;}
 int bread_app_argument(BreadApp *self,const char *key,char *value,size_t capacity){
@@ -334,6 +344,10 @@ int bread_app_backtranslate_cells(BreadApp *self,const uint8_t *cells,size_t cou
  }
  return (int)needed;
 }
+uint64_t bread_app_frame_serial(BreadApp *self){
+ uint64_t frame=0;if(self&&brt_frame_serial(self->native,&frame))frame=0;return frame;
+}
+uint64_t bread_app_input_frame(BreadApp *self){return self?self->input_frame:0;}
 int bread_app_speak(BreadApp *self,const char *text){
  if(!self||!text){error("invalid speech");return -1;}
  int result=brt_say(self->native,text);if(result<0)error(brt_error());return result;
