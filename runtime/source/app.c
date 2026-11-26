@@ -17,6 +17,9 @@ struct BreadApp {
  /* Display serials (brt_frame_serial) of the keys behind pending[] and queued, and of the input
   * bread_app_poll returned last. */
  uint64_t pending_frame,queued_frame,input_frame;
+ /* Set by the first bread_app_translation_revision: report a state change when the firmware's
+  * translation revision moves from seen_revision. */
+ int watch_revision;uint32_t seen_revision;
  /* stack[0] is the root (container 0), and SURFACE_SCREEN marks the screens the app draws (the
   * root of a surface app, pushed surfaces). events is a ring filled by bread_app_poll. */
  int widgets;struct {uint32_t id;unsigned flags;} stack[32];size_t depth;
@@ -276,8 +279,11 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
  if(ready&&input->focus_epoch!=state.focus_epoch)ready=0;
  if(self->has_queued&&(!state.focused||!state.surface_current||state.focus_epoch!=self->queued_epoch))self->has_queued=0;
  if(!state.focused||!state.surface_current||state.focus_epoch!=self->pending_epoch)self->pending_read=self->pending_count=0;
+ /* Opt-in state change: the translation revision (watch_revision). */
+ uint32_t revision=0;
+ int revised=self->watch_revision&&!brt_translation_revision(self->native,&revision)&&revision!=self->seen_revision;
  int changed=state.focus_epoch!=self->seen_epoch||state.focused!=self->seen_focused||state.root_current!=self->seen_root||
-    state.surface_current!=self->seen_surface||state.current!=self->seen_current;
+    state.surface_current!=self->seen_surface||state.current!=self->seen_current||revised;
  /* Report a state change only once the firmware has settled (no native callback in flight, no focus
   * transition), which is when the app can draw. Reported earlier, an app that draws on STATE would
   * be refused by bread_app_present and never told again. Until then, keep the change and any key
@@ -289,6 +295,7 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
  if(changed){
   self->seen_epoch=state.focus_epoch;self->seen_focused=state.focused;self->seen_root=state.root_current;
   self->seen_surface=state.surface_current;self->seen_current=state.current;
+  if(revised)self->seen_revision=revision;
   if(ready&&state.focused&&state.surface_current){self->queued=*input;self->queued_epoch=state.focus_epoch;self->queued_frame=frame;self->has_queued=1;}
   self->input_frame=0;
   *input=(BrtInput){.kind=BRT_INPUT_STATE,.generation=state.generation,.focus_epoch=state.focus_epoch};return 1;
@@ -343,6 +350,12 @@ int bread_app_backtranslate_cells(BreadApp *self,const uint8_t *cells,size_t cou
   snprintf(last_error,sizeof last_error,"back-translation needs %ld code points",needed);return -1;
  }
  return (int)needed;
+}
+int bread_app_translation_revision(BreadApp *self,uint32_t *revision){
+ if(!self||!revision){error("invalid revision");return -1;}
+ if(brt_translation_revision(self->native,revision)){error(brt_error());return -1;}
+ if(!self->watch_revision){self->watch_revision=1;self->seen_revision=*revision;}
+ return 0;
 }
 uint64_t bread_app_frame_serial(BreadApp *self){
  uint64_t frame=0;if(self&&brt_frame_serial(self->native,&frame))frame=0;return frame;

@@ -191,6 +191,22 @@ int main(void) {
     frame.text = "a";
     assert(bread_app_present(app, &frame, &extent, &occupied) == 0);   /* not focused: not now */
 
+    /* The translation revision reports a state change only once the app has asked for it. */
+    app = fresh();
+    revision = 8; none(app);
+    uint32_t seen = 0;
+    assert(bread_app_translation_revision(app, &seen) == 0 && seen == 8);
+    none(app);
+    revision = 9;
+    in = next(app); assert(in.kind == BRT_INPUT_STATE);
+    none(app);
+    /* Unsettled, the change waits like any other. */
+    revision = 10; fake_state.native_depth = 1;
+    none(app);
+    fake_state.native_depth = 0;
+    in = next(app); assert(in.kind == BRT_INPUT_STATE);
+    none(app);
+
     /* Back-translating cells uses the display table unless asked for computer braille, and a
        buffer too small names the size needed. */
     app = fresh();

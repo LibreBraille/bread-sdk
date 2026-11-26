@@ -68,6 +68,11 @@ int bread_app_present(BreadApp *,const BreadAppFrame *,size_t *extent,size_t *oc
  * one it mapped. */
 uint64_t bread_app_frame_serial(BreadApp *);
 uint64_t bread_app_input_frame(BreadApp *);
+/* The firmware's translation revision into REVISION: it changes when the braille table, grade or
+ * language does, and on other display-profile changes. 0, or -1 (bread_app_error). The first call
+ * also opts in: from then on bread_app_poll reports a BRT_INPUT_STATE when the revision changes,
+ * so anything the app translated or measured itself must be done again. */
+int bread_app_translation_revision(BreadApp *,uint32_t *revision);
 /* Speak TEXT now, interrupting other speech, from any screen while the app is in the foreground:
  * 1 spoken, 0 not now, -1 error. Use it for what a screen's own text does not say ("selected").
  * A surface's frame speech and the native widgets' speech are automatic. */
