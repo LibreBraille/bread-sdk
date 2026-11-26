@@ -377,7 +377,7 @@ int bread_app_push(BreadApp *self,uint32_t screen,unsigned flags){
 }
 int bread_app_push_surface(BreadApp *self,uint32_t screen,unsigned flags){
  if(!room(self))return -1;
- if(flags&~31u){error("invalid surface flags");return -1;}
+ if(flags&~63u){error("invalid surface flags");return -1;}
  return over(self,screen,SURFACE_SCREEN|flags,brt_create_surface(self->native,screen,top(self),flags));
 }
 int bread_app_message(BreadApp *self,uint32_t screen,const char *text,unsigned timeout_ms,int feedback){
@@ -437,6 +437,7 @@ int bread_app_cursor(BreadApp *self,uint32_t screen,size_t row){NATIVE(brt_set_c
 int bread_app_can_back(BreadApp *self,uint32_t screen,int can_back){NATIVE(brt_set_can_back(self->native,screen,can_back));}
 int bread_app_keys(BreadApp *self,uint32_t screen,const uint32_t *codes,size_t count,unsigned flags){NATIVE(brt_set_keys(self->native,screen,codes,count,flags));}
 int bread_app_key_command(BreadApp *self,uint32_t code,const char *context,char *buffer,size_t size){NATIVE(brt_key_command(self->native,code,context,buffer,size));}
+int bread_app_input_command(BreadApp *self,const BrtInput *input,const char *context,char *buffer,size_t size){NATIVE(brt_input_command(self->native,input,context,buffer,size));}
 int bread_app_system(BreadApp *self,int kind,const BrtSystemDialog *dialog,uint32_t *id){NATIVE(brt_system_dialog(self->native,kind,dialog,id));}
 int bread_app_system_close(BreadApp *self,uint32_t id){NATIVE(brt_system_close(self->native,id));}
 int bread_app_insert_row(BreadApp *self,uint32_t screen,size_t index,uint32_t id,const char *label){NATIVE(brt_insert_row(self->native,screen,index,id,label));}

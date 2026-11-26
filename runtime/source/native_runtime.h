@@ -12,12 +12,16 @@ typedef struct { uint32_t id; const char *label; } BrtRow;
 typedef struct { uint64_t generation; int focused; int root_current;
     unsigned native_depth, focus_transition; uint64_t focus_epoch;
     int surface_current; uint32_t current; } BrtState;
-/* BRT_RAW_CELLS is an opt-in addition; older runtimes refuse it with
- * -1, so setting it also probes for it.
+/* BRT_RAW_CELLS and BRT_EDIT_KEYS are opt-in additions; older
+ * runtimes refuse them with -1, so setting one also probes for it.
  *   BRT_RAW_CELLS         typed braille cells reach the app untranslated (see bread_app_poll in
- *                         app.h); the native layer delivers them as it always does. */
+ *                         app.h); the native layer delivers them as it always does.
+ *   BRT_EDIT_KEYS         with BRT_EDITING: a key the EditPrompt keymap binds to anything but
+ *                         BackSpace, DeleteChar, Tab, Enter, BrailleSpace or QwertySpace stays RAW
+ *                         (so BRT_RAW_TERMINAL delivers it) instead of being resolved as a
+ *                         Container, Prompt or BasicAction command. Ignored without BRT_EDITING. */
 enum BrtSurfaceFlags { BRT_CAN_BACK=1, BRT_DISMISS_ANY=2, BRT_RAW_TERMINAL=4, BRT_EDITING=8,
-    BRT_RAW_CELLS=16 };
+    BRT_RAW_CELLS=16, BRT_EDIT_KEYS=32 };
 typedef struct { unsigned flags; } BrtSurfaceOptions;
 enum BrtInputKind { BRT_INPUT_COMMAND=1, BRT_INPUT_TEXT=2, BRT_INPUT_RAW=3, BRT_INPUT_STATE=4,
     BRT_INPUT_ROUTE=5 };
@@ -27,9 +31,30 @@ enum BrtCommand { BRT_COMMAND_NONE=0, BRT_COMMAND_PREVIOUS, BRT_COMMAND_NEXT,
     BRT_COMMAND_BACKSPACE, BRT_COMMAND_DELETE, BRT_COMMAND_TAB };
 typedef struct { enum BrtInputKind kind; enum BrtCommand command;
     unsigned char type, state, aux, source; uint32_t value; uint64_t generation,focus_epoch; } BrtInput;
-/* ROUTE value is a zero-based physical cell index. The surface consumer checks
- * its current width and occupied cells. RAW retains normalized terminal metadata;
- * duplicate type0 reports and non-ordinary releases never reach a C surface. */
+/* A surface input, from the firmware's key event (five words: type, state, aux, value, source).
+ *   TYPE    the event type: 1 a typed character, 2 a key combination; 0 for BRT_INPUT_STATE.
+ *   STATE   the press state, 1 or 255. Releases, held keys and type 0 (duplicate) reports are
+ *           never delivered.
+ *   AUX, SOURCE  the low 8 bits of the event's words 2 and 4, as the firmware sent them. Their
+ *           meaning (and which values a braille keyboard, the thumb keys or a QWERTY keyboard
+ *           send) is not established; do not rely on them.
+ *   VALUE   COMMAND and RAW: the key's code (see KEYS), even once a command is resolved, so
+ *           brt_input_command / brt_key_command can name its binding in any keymap context.
+ *           ROUTE: a zero-based physical cell index (0-126); the consumer checks it against its
+ *           width and occupied cells. TEXT: a code point (the native layer gives a typed
+ *           character as U+2800 plus its dots; the SDK's app.c translates it, see app.h).
+ *   GENERATION  the runtime generation when the input was polled, not when it was pressed.
+ *   FOCUS_EPOCH the focus epoch when the key was pressed.
+ * Keys bound to the firmware's global commands (PlatformBaseApp, BaseApp, baker) are never
+ * delivered. A combination is resolved in this order: Exit with BRT_CAN_BACK (an EditPrompt Exit
+ * binding outranks Container's under BRT_EDITING); a routing key (ROUTE); with BRT_EDITING the
+ * EditPrompt keys BackSpace, DeleteChar, Tab and Enter (BACKSPACE, DELETE, TAB, SELECT) and
+ * BrailleSpace / QwertySpace (TEXT ' '); then Container PrevLine / NextLine / MoveFirst /
+ * MoveLast (PREVIOUS, NEXT, FIRST, LAST), Prompt PanLeft / PanRight and BasicAction Enter
+ * (SELECT), skipped under BRT_EDITING|BRT_EDIT_KEYS for a key EditPrompt binds otherwise; anything
+ * else is RAW with BRT_RAW_TERMINAL, or left to the firmware. Which physical keys produce each
+ * command depends on the device's keymap. A typed character is TEXT. With BRT_DISMISS_ANY, TEXT,
+ * and a key that would be left to the firmware, arrive as DISMISS. */
 /* Pure file inspection. It neither loads vendor code nor connects to D-Bus. */
 const char *brt_probe(const char *library_directory);
 /* Construction has native configuration/service side effects; never implicit. */
@@ -329,6 +354,10 @@ int brt_system_close(BrtRuntime *, uint32_t uid);
 enum BrtKeyFlags { BRT_KEYS_UNHANDLED = 1 };
 int brt_set_keys(BrtRuntime *, uint32_t container, const uint32_t *codes, size_t count, unsigned flags);
 int brt_key_command(BrtRuntime *, uint32_t code, const char *context, char *out, size_t size);
+/* As brt_key_command, for a COMMAND or RAW input from brt_poll_input, rebuilt from its own TYPE,
+ * STATE, AUX, VALUE and SOURCE rather than a synthesized press (brt_key_command sends aux 0 and
+ * source 1). -1 for any other kind of input. */
+int brt_input_command(BrtRuntime *, const BrtInput *, const char *context, char *out, size_t size);
 /* A root (parentless) list that handles Exit itself (BRT_EVENT_EXIT, app stays) vs lets the app close. */
 int brt_set_can_back(BrtRuntime *, uint32_t container, int can_back);
 /* Current state of a toggle row by id: 1 = first/on, 0 = second/off, -1 unknown/error.

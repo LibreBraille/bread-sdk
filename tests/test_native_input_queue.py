@@ -50,6 +50,92 @@ int main() {
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def run_program(self, body):
+        sdk = ROOT / 'runtime/source'
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'queue.cpp'
+            binary = Path(temporary) / 'queue'
+            source.write_text(PRELUDE + body)
+            subprocess.run(['g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-subobject-linkage',
+                            '-I' + str(sdk), str(source), str(sdk / 'native_keys.cpp'),
+                            '-ldl', '-pthread', '-o', str(binary)], check=True)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_edit_keys_keep_editor_bindings_raw_and_input_command_names_them(self):
+        self.run_program(r'''
+static BrtInput classify(BrtRuntime &runtime, unsigned flags, uint32_t code) {
+    uint32_t event[5] = {2, 255, 7, code, 3};
+    runtime.inputs.clear();
+    if (!runtime.surface_key(event, flags)) return BrtInput{};   // left to the firmware
+    BrtInput input{};
+    assert(brt_poll_input(&runtime, 0, &input) == 1);
+    return input;
+}
+int main() {
+    BrtRuntime runtime; surface(runtime, 0);
+    runtime.combination_ctor = copy_event; runtime.combination_destroy = no_destroy; runtime.command = keymap;
+    const unsigned editing = BRT_EDITING | BRT_RAW_TERMINAL;
+    // A word move EditPrompt binds, which Container binds to NextLine: NEXT as before ...
+    BrtInput input = classify(runtime, editing, WORD);
+    assert(input.kind == BRT_INPUT_COMMAND && input.command == BRT_COMMAND_NEXT && input.value == WORD);
+    // ... RAW with BRT_EDIT_KEYS, still carrying its code and event words ...
+    input = classify(runtime, editing | BRT_EDIT_KEYS, WORD);
+    assert(input.kind == BRT_INPUT_RAW && input.value == WORD && input.type == 2 && input.state == 255 &&
+           input.aux == 7 && input.source == 3);
+    // ... and left to the firmware without BRT_RAW_TERMINAL.
+    assert(classify(runtime, BRT_EDITING | BRT_EDIT_KEYS, WORD).kind == 0);
+    // Keys EditPrompt does not bind, and its mapped editing keys, are unchanged.
+    input = classify(runtime, editing | BRT_EDIT_KEYS, LINE);
+    assert(input.kind == BRT_INPUT_COMMAND && input.command == BRT_COMMAND_NEXT);
+    input = classify(runtime, editing | BRT_EDIT_KEYS, BACK);
+    assert(input.kind == BRT_INPUT_COMMAND && input.command == BRT_COMMAND_BACKSPACE);
+    // Without BRT_EDITING the flag does nothing.
+    input = classify(runtime, BRT_RAW_TERMINAL | BRT_EDIT_KEYS, WORD);
+    assert(input.kind == BRT_INPUT_COMMAND && input.command == BRT_COMMAND_NEXT);
+
+    // brt_input_command resolves the input as it arrived, all five words.
+    input = classify(runtime, editing | BRT_EDIT_KEYS, WORD);
+    char name[32];
+    assert(brt_input_command(&runtime, &input, "EditPrompt", name, sizeof name) == 1 && !std::strcmp(name, "NextWord"));
+    assert(seen[0] == 2 && seen[1] == 255 && seen[2] == 7 && seen[3] == WORD && seen[4] == 3);
+    assert(brt_input_command(&runtime, &input, "Container", name, sizeof name) == 1 && !std::strcmp(name, "NextLine"));
+    assert(brt_input_command(&runtime, &input, "Prompt", name, sizeof name) == 0 && !*name);
+    // brt_key_command synthesizes aux 0 and source 1.
+    assert(brt_key_command(&runtime, WORD, "EditPrompt", name, sizeof name) == 1 && seen[2] == 0 && seen[4] == 1);
+    BrtInput text{}; text.kind = BRT_INPUT_TEXT; text.type = 1; text.state = 1; text.value = 'a';
+    assert(brt_input_command(&runtime, &text, "EditPrompt", name, sizeof name) == -1);
+    BrtInput state{}; state.kind = BRT_INPUT_RAW;
+    assert(brt_input_command(&runtime, &state, "EditPrompt", name, sizeof name) == -1);
+}
+''')
+
+
+PRELUDE = r'''
+#include "native_runtime.cpp"
+#include <cassert>
+#include <cstring>
+static bool dispatch(void *) { return false; }
+static void surface(BrtRuntime &runtime, unsigned flags) {
+    runtime.surface = runtime.focused = runtime.running = true;
+    runtime.surface_flags = flags;
+    runtime.dispatch = dispatch;
+}
+/* A fake keymap over a KeyCombinationEvent that is a copy of the event's five words. */
+enum : uint32_t { WORD = 0xF801, LINE = 0xF802, BACK = 0xF840 };
+static uint32_t seen[5];
+[[maybe_unused]] static void copy_event(void *combo, const void *event) { std::memcpy(combo, event, 20); }
+[[maybe_unused]] static void no_destroy(void *) {}
+[[maybe_unused]] static int keymap(void *, const void *combo, const char *context, char *out, size_t size) {
+    std::memcpy(seen, combo, sizeof seen);
+    const char *name = "";
+    if (!std::strcmp(context, "EditPrompt")) name = seen[3] == WORD ? "NextWord" : seen[3] == BACK ? "BackSpace" : "";
+    else if (!std::strcmp(context, "Container")) name = seen[3] == WORD || seen[3] == LINE ? "NextLine" : "";
+    std::snprintf(out, size, "%s", name);
+    return *name ? 1 : 0;
+}
+'''
+
 
 @unittest.skipUnless(os.name == 'posix' and shutil.which('g++') and shutil.which('gcc'),
                      'requires Linux C/C++ toolchain')

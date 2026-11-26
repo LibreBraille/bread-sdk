@@ -548,13 +548,16 @@ struct BrtRuntime {
                         input.kind=BRT_INPUT_TEXT;input.value=' ';
                     }
                 }
+                /* BRT_EDIT_KEYS: any other EditPrompt binding (a word or paragraph move, a
+                 * selection) outranks the list bindings below, and the key stays RAW. */
+                const bool edit_owned=(flags & BRT_EDITING) && (flags & BRT_EDIT_KEYS) && *edit;
                 struct Mapping { const char *context,*native; BrtCommand command; };
                 const Mapping mapping[]={{"Container","PrevLine",BRT_COMMAND_PREVIOUS},
                     {"Container","NextLine",BRT_COMMAND_NEXT},{"Container","MoveFirst",BRT_COMMAND_FIRST},
                     {"Container","MoveLast",BRT_COMMAND_LAST},{"Prompt","PanLeft",BRT_COMMAND_PAN_LEFT},
                     {"Prompt","PanRight",BRT_COMMAND_PAN_RIGHT},{"BasicAction","Enter",BRT_COMMAND_SELECT}};
                 for (const auto &m : mapping) {
-                    if (input.kind!=BRT_INPUT_RAW) break;
+                    if (input.kind!=BRT_INPUT_RAW || edit_owned) break;
                     char native[96]{};
                     int result=command(app,combo,m.context,native,sizeof native);
                     if (result < 0) return false;
@@ -2698,6 +2701,20 @@ extern "C" int brt_key_command(BrtRuntime *self, uint32_t code, const char *cont
         return result;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
+extern "C" int brt_input_command(BrtRuntime *self, const BrtInput *input, const char *context, char *out, size_t size) {
+    try {
+        error.clear(); if (!self || !input || !context || !*context || !out || !size) throw std::runtime_error("invalid key lookup");
+        self->check();
+        *out = 0;
+        if ((input->kind != BRT_INPUT_COMMAND && input->kind != BRT_INPUT_RAW) || (input->type != 1 && input->type != 2))
+            throw std::runtime_error("not a key input");
+        /* The Keys::Event as it arrived (its words 2 and 4 as BrtInput keeps them). */
+        uint32_t event[5] = {input->type, input->state, input->aux, input->value, input->source};
+        int result = self->resolve(event, context, out, size);
+        if (result < 0) throw std::runtime_error("key lookup unavailable");
+        return result;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
 extern "C" int brt_set_cursor(BrtRuntime *self, uint32_t container, size_t index) {
     try {
         error.clear(); if (!self) throw std::runtime_error("invalid cursor row");
@@ -2877,7 +2894,7 @@ extern "C" int brt_create_container(BrtRuntime *self, uint32_t id, uint32_t pare
 }
 extern "C" int brt_create_surface(BrtRuntime *self, uint32_t id, uint32_t parent, unsigned flags) {
     try {
-        error.clear(); if (!self || (flags & ~31u)) throw std::runtime_error("invalid surface");
+        error.clear(); if (!self || (flags & ~63u)) throw std::runtime_error("invalid surface");
         self->check();
         return create_container(self, id, ContainerKind::Surface, parent, [self, id, parent, flags](uint64_t serial) {
             self->create_surface_now(serial, id, parent, flags);
@@ -3370,7 +3387,7 @@ extern "C" int brt_poll_event(BrtRuntime *self, int milliseconds, BrtEvent *even
 }
 extern "C" int brt_set_surface(BrtRuntime *self, const BrtSurfaceOptions *options) {
     try {
-        error.clear(); if (!self || !options || (options->flags & ~31u)) throw std::runtime_error("invalid surface options");
+        error.clear(); if (!self || !options || (options->flags & ~63u)) throw std::runtime_error("invalid surface options");
         self->check(); std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
         self->surface=true; self->surface_flags=options->flags;
         self->surface_current=self->surface_native(self->current);

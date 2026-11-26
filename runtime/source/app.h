@@ -98,8 +98,8 @@ int bread_app_push(BreadApp *,uint32_t screen,unsigned flags);
 /* A surface screen: the app draws it with bread_app_present and gets its keys from bread_app_poll,
  * as on a surface root, while it is the top screen; it has no rows or widgets. FLAGS are
  * BrtSurfaceFlags (BRT_CAN_BACK, BRT_DISMISS_ANY, BRT_RAW_TERMINAL, BRT_EDITING; also
- * BRT_RAW_CELLS, which older runtimes refuse with -1), fixed for
- * the screen's life. Exit closes it
+ * BRT_RAW_CELLS, BRT_EDIT_KEYS, which older runtimes refuse with
+ * -1), fixed for the screen's life. Exit closes it
  * (BREAD_EVENT_CLOSED) unless BRT_CAN_BACK makes Exit a BRT_COMMAND_BACK input for the app. A
  * state change (BRT_INPUT_STATE) from bread_app_poll means draw the top screen again. */
 int bread_app_push_surface(BreadApp *,uint32_t screen,unsigned flags);
@@ -177,6 +177,12 @@ int bread_app_can_back(BreadApp *,uint32_t screen,int can_back);
 int bread_app_keys(BreadApp *,uint32_t screen,const uint32_t *codes,size_t count,unsigned flags);
 /* What CODE means in the firmware's keymap CONTEXT: 1 with its command name, 0 none, -1 error. */
 int bread_app_key_command(BreadApp *,uint32_t code,const char *context,char *buffer,size_t size);
+/* What INPUT, a COMMAND or RAW input from bread_app_poll, means in the firmware's keymap CONTEXT
+ * ("EditPrompt", "Container", "Prompt"...), resolved from the event's own fields rather than a
+ * synthesized press as bread_app_key_command does: 1 with the command name, 0 none, -1 error
+ * (any other kind of input included). An editor can name its keys this way, for example a RAW
+ * word move under BRT_EDITING|BRT_EDIT_KEYS|BRT_RAW_TERMINAL. */
+int bread_app_input_command(BreadApp *,const BrtInput *,const char *context,char *buffer,size_t size);
 /* A system dialog from the firmware's notification centre, shown over whatever is current, also
  * while the app is in the background (see brt_system_dialog): KIND BRT_SYSTEM_MESSAGE or
  * BRT_SYSTEM_QUESTION. A question's answer is BREAD_EVENT_SYSTEM with its ID as row. */
