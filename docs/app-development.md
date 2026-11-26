@@ -128,7 +128,7 @@ names its screen and, where it applies, a row id and a value. The queue holds
 | `BREAD_EVENT_CLOSED` | A screen was closed by Exit, or a message timed out. It is already popped. |
 | `BREAD_EVENT_ANSWERED` | A question, choice list, value dialog or form was answered. It is already popped. |
 | `BREAD_EVENT_FOCUSED` | The cursor moved to another row. |
-| `BREAD_EVENT_MENU` | The context-menu key, with the focused row. Answer it with a menu such as `bread_app_ask_choice`. |
+| `BREAD_EVENT_MENU` | The context-menu key, with the focused row, on a list screen or (from runtime 0.3-5) a form. Answer it with a menu such as `bread_app_ask_choice`. |
 | `BREAD_EVENT_KEY` | A key the screen takes with `bread_app_keys`. |
 | `BREAD_EVENT_SYSTEM` | The answer to a system question from `bread_app_system`. |
 

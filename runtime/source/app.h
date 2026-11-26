@@ -128,9 +128,9 @@ uint32_t bread_app_top(BreadApp *);
  *              popped
  *   FOCUSED    screen, row, value: the row (id) now focused on the display, and its index
  *   MENU       screen, row, value: the context-menu key (Space+M; Space+H on the NLS eReader;
- *              Ctrl+M on a QWERTY keyboard) on a list screen, with the focused row's id and
- *              index (0 and -1 on an empty screen); answer it with a menu such as
- *              bread_app_ask_choice
+ *              Ctrl+M on a QWERTY keyboard) on a list screen or a form (from runtime 0.3-5), with
+ *              the focused row's id and index (0 and -1 on an empty screen, and on a form's
+ *              confirm and cancel rows); answer it with a menu such as bread_app_ask_choice
  *   KEY        screen, row, value: a key the screen takes (bread_app_keys), with the focused
  *              row's id, and the key code as value
  *   SYSTEM     -, row, value: a system question's answer (bread_app_system): its id as row,

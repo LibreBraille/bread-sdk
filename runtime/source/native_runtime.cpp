@@ -1186,7 +1186,7 @@ struct BrtRuntime {
      * with a menu of its own; not while a text field is being edited. */
     bool menu_key(const std::shared_ptr<Container> &node, const void *event) noexcept {
         try {
-            if (node->kind != ContainerKind::List || !event) return false;
+            if ((node->kind != ContainerKind::List && node->kind != ContainerKind::Form) || !event) return false;
             std::array<uint32_t,5> raw{}; std::memcpy(raw.data(), event, 20);
             if (raw[0] != 2 || (raw[1] != 1 && raw[1] != 255)) return false;
             char name[96]{};

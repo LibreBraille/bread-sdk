@@ -169,10 +169,11 @@ int brt_destroy_container(BrtRuntime *, uint32_t container);
  *              the user (moving, first-letter navigation) or a container becoming current
  *              (Prompt::onFocus). Rows the firmware makes itself (a choice row's list, a
  *              question's rows) are not reported.
- *   MENU       container, row, value: the device's context-menu key in a list container (Space+M;
- *              Space+H on the NLS eReader, where Space+M is the main menu; Ctrl+M on a QWERTY
- *              keyboard), with the focused row's id and display index (row 0 and -1 when it has
- *              no rows); not while a text field is being edited. The firmware has no general
+ *   MENU       container, row, value: the device's context-menu key in a list container or a form
+ *              (Space+M; Space+H on the NLS eReader, where Space+M is the main menu; Ctrl+M on a
+ *              QWERTY keyboard), with the focused row's id and display index (row 0 and -1 when
+ *              it has no rows; on a form's confirm or cancel row, row 0 and -1); not while a text
+ *              field is being edited. The firmware has no general
  *              context menu of its own (its apps each build theirs): answer it with a menu, such
  *              as brt_create_ask_choice
  *   KEY        container, row, value: a key the container takes (brt_set_keys), with the focused
