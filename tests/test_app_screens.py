@@ -187,6 +187,20 @@ int main(void) {
     assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_BACK && e.screen == 30);
     assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_MENU && e.screen == 30);
     assert(bread_app_event(app, &e) == 0 && bread_app_top(app) == 30 && find(30) >= 0);
+    /* CHANGED and CURSOR: cursor moves on one document are one event (the latest), not merged
+       with a row's FOCUSED; each CHANGED is kept. */
+    native(BRT_EVENT_CHANGED, 30, 0); queued_events[queued_count - 1].value = 1;
+    native(BRT_EVENT_CURSOR, 30, 4); native(BRT_EVENT_CURSOR, 30, 7);
+    native(BRT_EVENT_FOCUSED, 30, 2); native(BRT_EVENT_CURSOR, 30, 9);
+    native(BRT_EVENT_CHANGED, 30, 0);
+    assert(bread_app_poll(app, 0, &input) == 0);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_CHANGED && e.screen == 30 && e.value == 1);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_CURSOR && e.value == 7);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_FOCUSED);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_CURSOR && e.value == 9);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_CHANGED && e.value == 0);
+    assert(bread_app_event(app, &e) == 0);
+    assert(BREAD_EVENT_CHANGED == 9 && BREAD_EVENT_CURSOR == 10 && BREAD_APP_ABI_VERSION == 2);
     assert(bread_app_doc(app, 30, 0) == -1);                    /* one screen per id */
     size_t length = 0; char *text = bread_app_doc_text(app, 30, &length);  /* the caller frees it */
     assert(text && length == 5 && !strcmp(text, "hello")); free(text);

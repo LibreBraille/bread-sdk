@@ -364,6 +364,10 @@ struct BrtRuntime {
         size_t doc_offset = 0;          // a Doc: the content index of its text's first character (doc_calibrate)
         unsigned doc_flags = 0;
         uint64_t exit_key = UINT64_MAX;
+        /* The cursor last reported (or set by the app), and whether the unsaved callback is muted
+         * (while the app replaces the whole text, which clears the changed state unreported). */
+        size_t last_cursor = 0;
+        bool doc_mute = false;
     };
     /* shared_ptr(new ...) not make_shared: the fused make_shared control block pulls in
      * std::_Sp_make_shared_tag::_S_eq@GLIBCXX_3.4.26, a symbol the device's libstdc++ 6.0.24 lacks
@@ -867,7 +871,7 @@ struct BrtRuntime {
             handled = node && (self->app_key(node, event, false) || self->doc_command(node, event));
             if (!handled) {
                 handled = self->original_doc_key(container, event);
-                if (node) self->doc_reopen(node, container);
+                if (node) { self->doc_reopen(node, container); self->doc_moved(*node); }
                 if (!handled && node) handled = self->app_key(node, event, true);
             }
         }
@@ -1194,24 +1198,25 @@ struct BrtRuntime {
         for (const auto &node : nodes) if (node->native.get() == current) return true;
         return false;
     }
-    /* Queue EVENT for brt_poll_event. A cursor move replaces the one still queued for the same
-     * container. Past 256 queued, the oldest superseded cursor move, else the oldest key, else this
-     * event if it is a key, is dropped (and counted and logged); anything else is kept, up to a
-     * hard 4096. */
+    /* Queue EVENT for brt_poll_event. A cursor move (a row's FOCUSED, a document's CURSOR) replaces
+     * the one of its kind still queued for the same container. Past 256 queued, the oldest
+     * superseded cursor move, else the oldest key, else this event if it is a key, is dropped (and
+     * counted and logged); anything else is kept, up to a hard 4096. */
+    static bool moves(const BrtEvent &event) { return event.kind == BRT_EVENT_FOCUSED || event.kind == BRT_EVENT_CURSOR; }
     void report(const BrtEvent &event) {
         /* Reported inside a firmware callback, the app is woken when the callback finishes
          * (finish_native): until then the firmware refuses its speech and sounds. */
         bool in_callback;
         { std::lock_guard<std::recursive_mutex> lock(ui_mutex); in_callback = native_depth || focus_transition; }
         std::lock_guard<std::mutex> lock(activated_mutex);
-        if (event.kind == BRT_EVENT_FOCUSED && !events.empty() && events.back().kind == BRT_EVENT_FOCUSED &&
+        if (moves(event) && !events.empty() && events.back().kind == event.kind &&
             events.back().container == event.container) { events.back() = event; return; }
         if (events.size() >= 256) {
             auto stale = [&](std::vector<BrtEvent>::iterator at) {
-                if (at->kind != BRT_EVENT_FOCUSED) return false;
-                if (event.kind == BRT_EVENT_FOCUSED && event.container == at->container) return true;
+                if (!moves(*at)) return false;
+                if (event.kind == at->kind && event.container == at->container) return true;
                 return std::any_of(at + 1, events.end(), [&](const BrtEvent &later) {
-                    return later.kind == BRT_EVENT_FOCUSED && later.container == at->container; });
+                    return later.kind == at->kind && later.container == at->container; });
             };
             auto old = events.end();
             for (auto at = events.begin(); at != events.end() && old == events.end(); ++at) if (stale(at)) old = at;
@@ -2296,7 +2301,12 @@ struct BrtRuntime {
         std::weak_ptr<Container> owner = node;
         *reinterpret_cast<std::function<void()>*>(base + profile->doc_exit) =
             [this, owner] { if (auto doc = owner.lock()) doc_exited(doc); };
-        doc_apply(*node, flags, doc_known);
+        doc_callback(node);
+        {
+            DocMute mute(*this, *node);
+            doc_apply(*node, flags, doc_known);
+        }
+        doc_settle(*node);
         add_node(node);
     }
     /* Strict UTF-8 (no overlong forms, surrogates, code points past U+10FFFF or NUL) as wide text,
@@ -2362,6 +2372,47 @@ struct BrtRuntime {
         if (start > end) std::swap(start, end);
         return {start, end, cursor};
     }
+    /* Document::setUnsavedDocumentCallback: the firmware's unsaved-document flag, which its
+     * EditableContent sets on each edit and calls back only when the flag changes, on the thread
+     * that changed it (the key thread for typing, the opening thread for the app's calls), is
+     * reported as CHANGED. It only reports: it never calls the app or waits, and takes no gate. */
+    void doc_callback(const std::shared_ptr<Container> &node) {
+        std::weak_ptr<Container> owner = node;
+        symbol<void(*)(void*,const std::function<void(bool)>&)>(libraries[0], "_ZN8Document26setUnsavedDocumentCallbackERKSt8functionIFvbEE")
+            (node->native.get(), std::function<void(bool)>([this, owner](bool changed) { doc_changed(owner, changed); }));
+    }
+    void doc_changed(const std::weak_ptr<Container> &owner, bool changed) noexcept {
+        try {
+            auto node = owner.lock();
+            if (!node) return;
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (closing || node->doc_mute) return;
+            report({BRT_EVENT_CHANGED, node->id, 0, changed ? 1 : 0});
+        } catch (...) {}
+    }
+    /* The unsaved callback muted for a scope. */
+    struct DocMute {
+        BrtRuntime &self; Container &node;
+        DocMute(BrtRuntime &s, Container &n) : self(s), node(n) { std::lock_guard<std::recursive_mutex> lock(self.ui_mutex); node.doc_mute = true; }
+        ~DocMute() { std::lock_guard<std::recursive_mutex> lock(self.ui_mutex); node.doc_mute = false; }
+    };
+    /* After a key (on the key thread, once the firmware has handled it): the cursor, if it moved, is
+     * reported as CURSOR (saturated at INT32_MAX), one queued per document. */
+    void doc_moved(Container &node) noexcept {
+        try {
+            int32_t at = doc_cursor(node.native.get());
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (closing || static_cast<size_t>(at) == node.last_cursor) return;
+            node.last_cursor = static_cast<size_t>(at);
+            report({BRT_EVENT_CURSOR, node.id, 0, at});
+        } catch (...) {}
+    }
+    /* After an app call that moved the cursor: noted, not reported (the app knows). */
+    void doc_settle(Container &node) {
+        int32_t at = doc_cursor(node.native.get());
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        node.last_cursor = static_cast<size_t>(at);
+    }
     /* Measure doc_offset: select the first character of a text and read where the content puts
      * it (1 with the empty label: the edit bracket). An empty document is given "ab" for it and
      * emptied again; otherwise the cursor and the selection WAS (read before whatever moved the
@@ -2415,6 +2466,7 @@ struct BrtRuntime {
         if (mask & BRT_DOC_CONFIRM_DELETE) prompt[profile->multiline_confirm] = (flags & BRT_DOC_CONFIRM_DELETE) ? 1 : 0;
         if (mask & BRT_DOC_BRACKETS) {
             DocSpan was = doc_span(node);
+            DocMute mute(*this, node);
             symbol<void(*)(void*,bool)>(libraries[0], "_ZN19MultilineEditPrompt26setDisplayBeginEndBracketsEb")
                 (prompt, flags & BRT_DOC_BRACKETS);
             doc_calibrate(node, was);
@@ -3722,7 +3774,11 @@ extern "C" int brt_doc_set_text(BrtRuntime *self, uint32_t id, const char *text,
         if (!BrtRuntime::wide(text, size, checked)) throw std::runtime_error("document text is not valid UTF-8");
         self->check();
         auto call = doc_call(self, id);
-        self->doc_set_text(call.doc, std::string(text, size), checked.size(), cursor, display);
+        {
+            BrtRuntime::DocMute mute(*self, *call.node);
+            self->doc_set_text(call.doc, std::string(text, size), checked.size(), cursor, display);
+        }
+        self->doc_settle(*call.node);
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
@@ -3765,6 +3821,7 @@ extern "C" int brt_doc_set_cursor(BrtRuntime *self, uint32_t id, size_t cursor, 
         self->check();
         auto call = doc_call(self, id);
         if (cursor != SIZE_MAX || display != SIZE_MAX) self->doc_position(call.doc, cursor, display);
+        self->doc_settle(*call.node);
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
@@ -3778,6 +3835,7 @@ extern "C" int brt_doc_select(BrtRuntime *self, uint32_t id, size_t start, size_
             symbol<void(*)(void*)>(self->libraries[0], "_ZN8Document15cancelSelectionEv")(call.doc);
             self->doc_position(call.doc, start, SIZE_MAX);
         } else self->doc_select(call.prompt, start, end);
+        self->doc_settle(*call.node);
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
@@ -3790,6 +3848,7 @@ extern "C" int brt_doc_replace(BrtRuntime *self, uint32_t id, const char *text, 
         self->check();
         auto call = doc_call(self, id);
         self->doc_replace(*call.node, checked);
+        self->doc_settle(*call.node);
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
@@ -3829,6 +3888,7 @@ extern "C" int brt_doc_command(BrtRuntime *self, uint32_t id, int command) {
         if ((command == BRT_DOC_FIND || command == BRT_DOC_REPLACE) && !self->visible(*call.node))
             throw std::runtime_error("document is not showing");
         symbol<void(*)(void*)>(self->libraries[0], doc_commands[command])(call.doc);
+        self->doc_settle(*call.node);
         void *now = self->current_container ? self->current_container(self->app) : nullptr;
         std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
         self->note_current(now);

@@ -193,14 +193,16 @@ static void forget_answered(BreadApp *self){
 }
 /* The K-th queued event, oldest first. */
 static BreadEvent *queued(BreadApp *self,size_t k){return &self->events[k];}
-/* Whether queued event K is a cursor move that a later one for the same screen supersedes (OUT,
- * the event being queued, included). */
+/* A cursor move: a row focused, or a document's cursor. */
+static int move(enum BreadEventKind kind){return kind==BREAD_EVENT_FOCUSED||kind==BREAD_EVENT_CURSOR;}
+/* Whether queued event K is a cursor move that a later one of its kind for the same screen
+ * supersedes (OUT, the event being queued, included). */
 static int stale_focus(BreadApp *self,size_t k,const BreadEvent *out){
  const BreadEvent *e=queued(self,k);
- if(e->kind!=BREAD_EVENT_FOCUSED)return 0;
- if(out->kind==BREAD_EVENT_FOCUSED&&out->screen==e->screen)return 1;
+ if(!move(e->kind))return 0;
+ if(out->kind==e->kind&&out->screen==e->screen)return 1;
  for(size_t j=k+1;j<self->event_count;j++)
-  if(queued(self,j)->kind==BREAD_EVENT_FOCUSED&&queued(self,j)->screen==e->screen)return 1;
+  if(queued(self,j)->kind==e->kind&&queued(self,j)->screen==e->screen)return 1;
  return 0;
 }
 static void take(BreadApp *self,const BrtEvent *e){
@@ -213,16 +215,18 @@ static void take(BreadApp *self,const BrtEvent *e){
   case BRT_EVENT_FOCUSED:out.kind=BREAD_EVENT_FOCUSED;break;
   case BRT_EVENT_MENU:out.kind=BREAD_EVENT_MENU;break;
   case BRT_EVENT_KEY:out.kind=BREAD_EVENT_KEY;break;
+  case BRT_EVENT_CHANGED:out.kind=BREAD_EVENT_CHANGED;break;
+  case BRT_EVENT_CURSOR:out.kind=BREAD_EVENT_CURSOR;break;
   case BRT_EVENT_CLOSED:case BRT_EVENT_ANSWERED:
    out.kind=e->kind==BRT_EVENT_CLOSED?BREAD_EVENT_CLOSED:BREAD_EVENT_ANSWERED;
    if(i>0&&unstack(self,(size_t)i,1)<0)fprintf(stderr,"bread app: %s\n",last_error);
    break;
   default:return;
  }
- /* The cursor moving again on the same screen replaces the move still queued. */
- if(out.kind==BREAD_EVENT_FOCUSED&&self->event_count){
+ /* The cursor moving again on the same screen replaces the move of its kind still queued. */
+ if(move(out.kind)&&self->event_count){
   BreadEvent *last=queued(self,self->event_count-1);
-  if(last->kind==BREAD_EVENT_FOCUSED&&last->screen==out.screen){*last=out;return;}
+  if(last->kind==out.kind&&last->screen==out.screen){*last=out;return;}
  }
  if(self->event_count>=64){
   /* 64 queued: drop the oldest superseded cursor move, else the oldest key, else this event if it

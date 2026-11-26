@@ -286,12 +286,16 @@ uint32_t bread_app_top(BreadApp *);
  *   KEY        screen, row, value: a key the screen takes (bread_app_keys), with the focused
  *              row's id, and the key code as value
  *   SYSTEM     -, row, value: a system question's answer (bread_app_system): its id as row,
- *              value 1 (the first answer), 0 (the second) or -1 (refused) */
+ *              value 1 (the first answer), 0 (the second) or -1 (refused)
+ *   CHANGED    screen, value: a document's unsaved state, 1 changed / 0 clean, on each transition
+ *              (typing, paste, bread_app_doc_set_changed); bread-app-runtime 0.4-1
+ *   CURSOR     screen, value: a document's cursor (code points, saturating at INT32_MAX) after a
+ *              key moved it; coalesced, the latest kept; 0.4-1 */
 enum BreadEventKind{BREAD_EVENT_ACTIVATED=1,BREAD_EVENT_BACK,BREAD_EVENT_CLOSED,BREAD_EVENT_ANSWERED,BREAD_EVENT_FOCUSED,
- BREAD_EVENT_MENU,BREAD_EVENT_KEY,BREAD_EVENT_SYSTEM};
+ BREAD_EVENT_MENU,BREAD_EVENT_KEY,BREAD_EVENT_SYSTEM,BREAD_EVENT_CHANGED=9,BREAD_EVENT_CURSOR=10};
 typedef struct {enum BreadEventKind kind;uint32_t screen,row;int32_t value;} BreadEvent;
-/* 1 an event, 0 none. Read them all after each poll. A cursor move replaces the one still queued
- * for the same screen. Past 64 queued, superseded cursor moves and then keys are dropped (and
+/* 1 an event, 0 none. Read them all after each poll. A cursor move (FOCUSED, or a document's CURSOR)
+ * replaces the one of its kind still queued for the same screen. Past 64 queued, superseded cursor moves and then keys are dropped (and
  * logged); other events, and each screen's latest cursor position, are always kept. */
 int bread_app_event(BreadApp *,BreadEvent *);
 /* ROWS AND WIDGETS of a list screen (the widget root, or one from bread_app_push); see the

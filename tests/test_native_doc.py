@@ -47,6 +47,7 @@ static int cursor = 42;
 /* The document's content, as the firmware keeps it: wide text, the cursor, the display start. */
 static std::wstring text_model;
 static bool has_selection;
+static void flag(bool changed);
 static unsigned display_model;
 static int set_calls, position_calls;
 static unsigned last_display, last_cursor;
@@ -63,7 +64,7 @@ static std::wstring from_utf8(const std::string &s) {   // valid UTF-8 only, as 
 extern "C" bool fake_set_content(void *, const std::string &)
     __asm__("_ZN8Document18setDocumentContentERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
 extern "C" bool fake_set_content(void *, const std::string &utf8) {
-    ++set_calls; text_model = from_utf8(utf8); cursor = 0; display_model = 0; has_selection = false; return true;
+    ++set_calls; text_model = from_utf8(utf8); cursor = 0; display_model = 0; has_selection = false; flag(false); return true;
 }
 extern "C" std::wstring fake_get_content(void *) __asm__("_ZN8Document18getDocumentContentB5cxx11Ev");
 extern "C" std::wstring fake_get_content(void *) { return text_model; }
@@ -101,6 +102,12 @@ extern "C" bool fake_is_changed(void *) __asm__("_ZN8Document17isChangedDocument
 extern "C" bool fake_is_changed(void *) { return changed_flag; }
 extern "C" bool fake_crlf(void *) __asm__("_ZN8Document21hadWindowsLineEndingsEv");
 extern "C" bool fake_crlf(void *) { return crlf_flag; }
+static std::function<void(bool)> unsaved;          // the runtime's, as setUnsavedDocumentCallback keeps it
+extern "C" void fake_unsaved(void *, const std::function<void(bool)> &)
+    __asm__("_ZN8Document26setUnsavedDocumentCallbackERKSt8functionIFvbEE");
+extern "C" void fake_unsaved(void *, const std::function<void(bool)> &callback) { unsaved = callback; }
+static void flag(bool changed) { if (changed != changed_flag) { changed_flag = changed; if (unsaved) unsaved(changed); } }
+static int moved_to = -1;                           // where the firmware's next key puts the cursor
 static std::vector<int> changed_calls;
 static int read_mode_calls, brackets_calls;
 extern "C" void fake_replace(void *, std::wstring, bool)
@@ -112,7 +119,7 @@ extern "C" void fake_replace(void *p, std::wstring text, bool) {
     cursor = static_cast<int>(start); has_selection = false;
 }
 extern "C" void fake_set_changed(void *, bool) __asm__("_ZN8Document12setIsChangedEb");
-extern "C" void fake_set_changed(void *, bool changed) { changed_calls.push_back(changed); changed_flag = changed; }
+extern "C" void fake_set_changed(void *, bool changed) { changed_calls.push_back(changed); flag(changed); }
 extern "C" void fake_read_mode(void *, bool) __asm__("_ZN8Document11setReadModeEb");
 extern "C" void fake_read_mode(void *, bool on) { ++read_mode_calls; prompt[host.edit_readonly] = on; }
 extern "C" void fake_brackets(void *, bool) __asm__("_ZN19MultilineEditPrompt26setDisplayBeginEndBracketsEb");
@@ -139,6 +146,7 @@ static bool fake_key(void *doc, const void *) {
     ++key_calls;
     if (firmware_exits) exit_function(doc)();
     if (firmware_closes) fake_current = parent_of_doc;
+    if (moved_to >= 0) cursor = moved_to;
     return firmware_handles;
 }
 extern "C" void *fake_doc_vtable[48] __asm__("_ZTV17SpeakableDocument");
@@ -248,7 +256,7 @@ int main() {
     assert(*static_cast<void***>(native) == rt.doc_table.data() + 2);
     assert(rt.doc_table[33] == reinterpret_cast<void*>(BrtRuntime::doc_key) &&
            rt.doc_table[30] == reinterpret_cast<void*>(BrtRuntime::doc_focus) && rt.doc_table[6] == fake_doc_vtable[6]);
-    assert(doc->doc_prompt == prompt && exit_function(native));
+    assert(doc->doc_prompt == prompt && exit_function(native) && unsaved);
     for (size_t i = host.doc_words; i < rt.doc_table.size(); ++i) assert(!rt.doc_table[i]);
 
     // 4. Exit is EXIT (BREAD_EVENT_BACK), once per key, and never closes the document.
@@ -283,7 +291,7 @@ int main() {
     assert(std::find(rt.nodes.begin(), rt.nodes.end(), doc) != rt.nodes.end() && !events_of(rt, BRT_EVENT_CLOSED));
 
     // 5. The context-menu key is MENU with the cursor; a key the app takes goes to it first.
-    cursor = 42;
+    cursor = 42; doc->last_cursor = 42;
     assert(BrtRuntime::doc_key(native, press(0xF813)) && key_calls == 3);
     assert(rt.events.size() == 1 && rt.events[0].kind == BRT_EVENT_MENU && rt.events[0].row == 0 && rt.events[0].value == 42);
     rt.events.clear();
@@ -410,12 +418,48 @@ int main() {
     // Flags given at creation are applied as it is built.
     rt.projected_containers.push_back({6, 73, K::Doc, 0, {}});
     read_mode_calls = brackets_calls = 0;
+    auto unsaved_70 = unsaved;              // the fake keeps one callback: document 70's comes back after
     rt.create_doc_now(6, 73, 0, BRT_DOC_READ_ONLY | BRT_DOC_BRACKETS);
     assert(read_mode_calls == 1 && brackets_calls == 1 && rt.nodes.back()->doc_flags == (BRT_DOC_READ_ONLY | BRT_DOC_BRACKETS) &&
            rt.nodes.back()->doc_offset == 2);
     { auto extra = rt.nodes.back(); rt.destroy_node(extra); }
-    rt.retired.clear(); rt.projected_containers.pop_back();
+    rt.retired.clear(); rt.projected_containers.pop_back(); unsaved = unsaved_70;
     d0_calls = 0; selection_shift = 1; prompt[host.edit_readonly] = 0;
+
+    // 11. CHANGED on each transition of the unsaved flag, never for a whole new text; CURSOR after a
+    // key moved the cursor, one queued per document.
+    flag(false); rt.events.clear();
+    assert(brt_doc_set_changed(&rt, 70, 1) == 0 && brt_doc_set_changed(&rt, 70, 1) == 0);
+    assert(rt.events.size() == 1 && rt.events[0].kind == BRT_EVENT_CHANGED && rt.events[0].container == 70 && rt.events[0].value == 1);
+    assert(brt_doc_set_changed(&rt, 70, 0) == 0 && rt.events.size() == 2 && rt.events[1].value == 0);
+    rt.events.clear();
+    flag(true);                                     // typing, on the key thread
+    assert(rt.events.size() == 1 && rt.events[0].value == 1);
+    rt.events.clear();
+    assert(brt_doc_set_text(&rt, 70, hello, 11, 0, SIZE_MAX) == 0 && !changed_flag && rt.events.empty());
+    assert(!doc->doc_mute);
+    moved_to = 4;
+    assert(BrtRuntime::doc_key(native, press(0x2801)) && cursor == 4);
+    assert(rt.events.size() == 1 && rt.events[0].kind == BRT_EVENT_CURSOR && rt.events[0].value == 4);
+    moved_to = 6; BrtRuntime::doc_key(native, press(0x2801));
+    assert(rt.events.size() == 1 && rt.events[0].value == 6);           // the latest replaces it
+    BrtRuntime::doc_key(native, press(0x2801));                        // not moved: nothing
+    assert(rt.events.size() == 1);
+    rt.report({BRT_EVENT_FOCUSED, 70, 1, 1});
+    moved_to = 2; BrtRuntime::doc_key(native, press(0x2801));
+    assert(rt.events.size() == 3 && rt.events[2].kind == BRT_EVENT_CURSOR && rt.events[2].value == 2);
+    rt.events.clear();
+    // The app's own moves are not reported, and a key that leaves the cursor where the app put it
+    // reports nothing.
+    moved_to = -1;
+    assert(brt_doc_set_cursor(&rt, 70, 9, SIZE_MAX) == 0 && rt.events.empty());
+    BrtRuntime::doc_key(native, press(0x2801));
+    assert(rt.events.empty());
+    // Past 256 queued, a document's superseded cursor moves go first, as rows' do.
+    for (uint32_t i = 0; i < 300; ++i) rt.report({BRT_EVENT_KEY, 70, 0, static_cast<int32_t>(i)});
+    rt.report({BRT_EVENT_CURSOR, 70, 0, 5});
+    assert(rt.events.size() == 256 && rt.events.back().kind == BRT_EVENT_CURSOR);
+    rt.events.clear();
 
     // 6. Focus: the firmware's onFocus, then edit mode again if it was left.
     prompt[prompt_edit()] = 0;

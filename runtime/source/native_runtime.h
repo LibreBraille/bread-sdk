@@ -269,9 +269,13 @@ int brt_destroy_container(BrtRuntime *, uint32_t container);
  *              row's id (0 when none, or not a list), and the key's code as value
  *   SYSTEM     BRT_NO_PARENT, row, value: a system question's answer (brt_system_dialog), its id
  *              as row, value 1, 0 or -1 (refused)
+ *   CHANGED    container, value: a document's unsaved state, 1 changed or 0 clean, on each change
+ *              (typing, paste, brt_doc_set_changed; not brt_doc_set_text, which clears it)
+ *   CURSOR     container, value: a document's cursor (code points, saturated at INT32_MAX) after a
+ *              key moved it; one queued per document, the latest
  * brt_poll returns only ACTIVATED rows and discards the other kinds; use one or the other. */
 enum BrtEventKind { BRT_EVENT_ACTIVATED = 1, BRT_EVENT_CLOSED, BRT_EVENT_EXIT, BRT_EVENT_ANSWERED,
-    BRT_EVENT_FOCUSED, BRT_EVENT_MENU, BRT_EVENT_KEY, BRT_EVENT_SYSTEM };
+    BRT_EVENT_FOCUSED, BRT_EVENT_MENU, BRT_EVENT_KEY, BRT_EVENT_SYSTEM, BRT_EVENT_CHANGED, BRT_EVENT_CURSOR };
 enum BrtCloseReason { BRT_CLOSED_BY_USER = 0, BRT_CLOSED_BY_TIMEOUT = 1 };
 typedef struct { enum BrtEventKind kind; uint32_t container; uint32_t row; int32_t value; } BrtEvent;
 int brt_poll_event(BrtRuntime *, int milliseconds, BrtEvent *);
