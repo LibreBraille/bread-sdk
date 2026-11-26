@@ -684,6 +684,58 @@ static void limits(void) {
     poll_app(app);
 }
 
+/* Fake deviceDetect: 1 once after a medium came or went; -1 unwatched (the mounts file then). */
+static int fake_changed;
+static int fake_devices_changed(void *user) { (void)user; int c = fake_changed; if (c > 0) fake_changed = 0; return c; }
+
+static void hotplug(void) {
+    BreadApp *app = fresh();
+    platform.devices_changed = fake_devices_changed;
+    mkdirs("usb/sub"); touch("usb/one.txt", 1, 0); touch("usb/sub/two.txt", 1, 0);
+    BreadPick r = request(BREAD_PICK_OPEN);
+    fake_devices = "<ExternDevice></ExternDevice>"; fake_changed = 0;
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    back(app); back(app); expect_rows(40, "[Mess_Storage]");
+    /* Inserted at the storage list: rebuilt, the cursor still on its medium. */
+    fake_devices = usb_xml; fake_changed = 1; poll_app(app);
+    expect_rows(40, "[Mess_Storage]|Mess_USB");
+    send(app, BRT_EVENT_FOCUSED, 40, 0x80000001u, 1); fake(40)->cursor = 1;
+    fake_changed = 1; poll_app(app); expect_rows(40, "Mess_Storage|[Mess_USB]");
+    enter(app, "Mess_USB"); expect_rows(40, "[" FOLDER "sub]|one.txt|Mess_GoToParent");
+    /* Inserted elsewhere: nothing changes. */
+    fake_changed = 1; poll_app(app); expect_rows(40, "[" FOLDER "sub]|one.txt|Mess_GoToParent");
+    enter(app, "sub"); expect_rows(40, "[two.txt]|Mess_GoToParent");
+    /* Removed while inside it: the storage list, on storage, without the medium. */
+    fake_devices = "<ExternDevice></ExternDevice>"; fake_changed = 1; poll_app(app);
+    expect_rows(40, "[Mess_Storage]"); assert(fake_current == 40 && seen_count == 0);
+    /* ...also with one of the picker's screens over the browser, which closes. */
+    fake_devices = usb_xml; fake_changed = 1; poll_app(app);
+    enter(app, "Mess_USB"); mkdirs("usb/gone"); enter(app, "Mess_GoToParent"); enter(app, "Mess_USB");
+    char gone[700]; snprintf(gone, sizeof gone, "%s/gone", usb_root);
+    expect_rows(40, "[" FOLDER "gone]|" FOLDER "sub|one.txt|Mess_GoToParent");
+    assert(!rmdir(gone)); enter(app, "gone");
+    assert(fake_current == BREAD_PICKER_FIRST_ID + 5);
+    fake_devices = "<ExternDevice></ExternDevice>"; fake_changed = 1; poll_app(app);
+    assert(fake_current == 40 && !fake(BREAD_PICKER_FIRST_ID + 5)); expect_rows(40, "[Mess_Storage]");
+    /* Internal storage stays where it is when a medium goes. */
+    enter(app, "Mess_Storage"); fake_changed = 1; poll_app(app);
+    expect_rows(40, "[" FOLDER "books]|" FOLDER "documents|" FOLDER "release-notes|" FOLDER "x|Mess_GoToParent");
+    assert(bread_app_pop(app, 40) == 0); no_fakes_left();
+    /* Without the signal, the mounts file, read at most once a second. */
+    static char mounts[700]; snprintf(mounts, sizeof mounts, "%s/mounts", root); platform.mounts = mounts;
+    put("mounts", "/dev/root / ext4 rw 0 0\n");
+    fake_changed = -1;
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    back(app); back(app); poll_app(app); expect_rows(40, "[Mess_Storage]");
+    fake_devices = usb_xml; put("mounts", "/dev/root / ext4 rw 0 0\n/dev/sda1 /mnt/usb vfat ro 0 0\n");
+    time_t until = time(NULL) + 3;
+    while (fake(40)->rows < 2 && time(NULL) < until) { struct timespec t = {0, 50000000}; nanosleep(&t, NULL); poll_app(app); }
+    expect_rows(40, "[Mess_Storage]|Mess_USB");
+    assert(bread_app_pop(app, 40) == 0); no_fakes_left();
+    fake_devices = "<ExternDevice></ExternDevice>"; fake_changed = 0; platform.mounts = NULL;
+    platform.devices_changed = NULL;
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     snprintf(root, sizeof root, "%s", argv[1]);
@@ -708,6 +760,7 @@ int main(int argc, char **argv) {
     sorted_listing();
     picker_api();
     limits();
+    hotplug();
     puts("app picker tests passed");
     return 0;
 }

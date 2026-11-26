@@ -138,6 +138,15 @@ struct SystemBus {
     struct Answer { std::string app; bool yes; };
     std::vector<Answer> answers;
     std::vector<std::pair<uint32_t, std::string>> failed;   // id, why
+    /* Baker's deviceDetect signals (a medium came or went) since the file picker last asked, once it
+     * watches them. */
+    unsigned device_signals = 0; bool watching_devices = false;
+    void watch_devices() {
+        if (watching_devices) return;
+        if (!open()) throw std::runtime_error("storage media unavailable: no system bus");
+        add_match(connection, "type='signal',path='/Hardware',interface='hwcommon.hardware',member='deviceDetect'", nullptr);
+        watching_devices = true;
+    }
     bool open() {
         if (connection) return true;
         void *lib = dlopen("libdbus-1.so.3", RTLD_NOW);
@@ -177,6 +186,7 @@ struct SystemBus {
     static int filter(void *, void *message, void *self) {
         auto bus = static_cast<SystemBus*>(self);
         Iter it{};
+        if (bus->is_signal(message, "hwcommon.hardware", "deviceDetect")) { ++bus->device_signals; return 1; }
         if (!bus->is_signal(message, interface, "modalDialogAnswer") || !bus->iter_init(message, &it))
             return 1;                                                      // DBUS_HANDLER_RESULT_NOT_YET_HANDLED
         Answer a{{}, false};
@@ -4655,5 +4665,16 @@ extern "C" int brt_file_devices(BrtRuntime *self, char *xml, size_t size) {
         if (text.size() > INT32_MAX) throw std::runtime_error("device list too long");
         if (size) { size_t n = std::min(text.size(), size - 1); std::memcpy(xml, text.data(), n); xml[n] = 0; }
         return static_cast<int>(text.size());
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_file_devices_changed(BrtRuntime *self) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid device query");
+        self->check();
+        self->system_bus.watch_devices();
+        self->system_bus.poll();
+        bool changed = self->system_bus.device_signals != 0;
+        self->system_bus.device_signals = 0;
+        return changed ? 1 : 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }

@@ -560,6 +560,9 @@ int brt_file_name_check(BrtRuntime *, const char *name);
 /* The storage media Baker has mounted: its getDevices XML (com.humanware.service.baker, /Hardware,
  * hwcommon.hardware), like snprintf. Internal storage is never in it. */
 int brt_file_devices(BrtRuntime *, char *xml, size_t size);
+/* 1 if Baker signalled a medium coming or going (deviceDetect) since the last call, else 0. The
+ * first call starts watching. */
+int brt_file_devices_changed(BrtRuntime *);
 #ifdef __cplusplus
 }
 #endif

@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <time.h>
 #include <unistd.h>
 static char last_error[512];
 static void fail(const char *format,...){va_list a;va_start(a,format);vsnprintf(last_error,sizeof last_error,format,a);va_end(a);}
@@ -63,9 +64,10 @@ static int native_translate(void *user,const char *id,unsigned long n,char *buff
 }
 static int native_name_check(void *user,const char *name){return brt_file_name_check(user,name);}
 static int native_devices(void *user,char *xml,size_t size){return brt_file_devices(user,xml,size);}
+static int native_devices_changed(void *user){return brt_file_devices_changed(user);}
 static BreadPickPlatform runtime_platform={NULL,"/mnt/user/userdata","/mnt/user/userdata/documents",
  "/mnt/profile/userprofile/filemanager_config.xml","/proc/mounts",posix_list,native_name_check,native_devices,
- NULL,NULL,native_translate,NULL,NULL};
+ native_devices_changed,NULL,native_translate,NULL,NULL};
 #ifdef BREAD_PICKER_TESTING
 const BreadPickPlatform *bread_picker_test_platform;
 #endif
@@ -351,6 +353,7 @@ struct BreadPicker{
  Layer layers[LAYERS];size_t layer_count;
  int open,answered,answer,focus_known,focused;
  char *path,*left,*chosen,*chosen_encoding;BreadPicked picked;
+ char *mounts;time_t mounts_read;   /* the mounts file as last read, and when */
 };
 /* Where the last OPEN picker of this process was left (SAVE's default destination). */
 static char last_open_folder[PATH_MAX];
@@ -635,7 +638,7 @@ void bread_picker_free(BreadPicker *pk){
  bread_picker_release(pk);
  free(pk->start);free(pk->select);free(pk->folder);free(pk->name);free(pk->extension);free(pk->encoding);
  if(pk->filter)for(char **f=pk->filter;*f;f++)free(*f);
- free(pk->filter);free(pk->path);free(pk->left);free(pk->chosen);free(pk->chosen_encoding);free(pk);
+ free(pk->filter);free(pk->path);free(pk->left);free(pk->chosen);free(pk->chosen_encoding);free(pk->mounts);free(pk);
 }
 uint32_t bread_picker_screen(const BreadPicker *pk){return pk->screen;}
 int bread_picker_is_open(const BreadPicker *pk){return pk&&pk->open;}
@@ -668,9 +671,44 @@ int bread_picker_take(BreadPicker *pk,const BrtEvent *e,BreadEvent *out){
  Layer done=*l;drop_layer(pk,done.id);
  return layer_done(pk,&done,e,out);
 }
+/* HOTPLUG. Baker's deviceDetect signal, or else (unwatched) the mounts file read at most once a
+ * second, says a medium came or went; the media are then fetched afresh. */
+static int media_moved(BreadPicker *pk){
+ const BreadPickPlatform *p=pk->p;
+ int signalled=p->devices_changed?p->devices_changed(p->user):-1;
+ if(signalled>0)return 1;
+ if(!p->mounts||(signalled==0&&!pk->mounts))return 0;
+ time_t now=time(NULL);
+ if(pk->mounts&&now==pk->mounts_read)return 0;
+ pk->mounts_read=now;
+ size_t size;char *text=read_file(p->mounts,&size);if(!text)return 0;
+ int moved=pk->mounts&&strcmp(pk->mounts,text);
+ free(pk->mounts);pk->mounts=text;
+ return moved;
+}
+/* The media changed under browser B: the storage list is rebuilt with the cursor on its medium; a
+ * browser on a medium that is gone goes to the storage list, on internal storage, closing
+ * everything over it. */
+static void follow_media(BreadPicker *pk,Browser *b){
+ char was[PATH_MAX]="";
+ if(b->at_list&&b->cursor<b->media_count)snprintf(was,sizeof was,"%s",b->media[b->cursor].root);
+ refresh_media(pk,b);
+ if(b->at_list){
+  size_t cursor=0;
+  for(size_t i=0;i<b->media_count;i++)if(!strcmp(b->media[i].root,was))cursor=i;
+  set_rows(pk,b,cursor);return;
+ }
+ int m=medium_of(b->media,b->media_count,b->dir);
+ if(m<0||(m==0&&b->medium>0)){
+  while(pk->layer_count){uint32_t id=pk->layers[pk->layer_count-1].id;(void)brt_close_container(pk->native,id);drop_layer(pk,id);}
+  show_media(pk,b,0);return;
+ }
+ b->medium=m;
+}
 void bread_picker_tick(BreadPicker *pk){
  if(!pk->open)return;
  Browser *b=&pk->browser;
+ if(media_moved(pk))follow_media(pk,b);
  if(b->pending){
   char *dir=b->pending,*select=b->pending_select;b->pending=b->pending_select=NULL;
   list(pk,b,dir,select,0);
