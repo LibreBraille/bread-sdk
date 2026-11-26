@@ -231,7 +231,8 @@ int brt_set_label(BrtRuntime *, uint32_t container, size_t row, const char *);
 int brt_insert_row(BrtRuntime *, uint32_t container, size_t index, uint32_t id, const char *label);
 int brt_remove_row(BrtRuntime *, uint32_t container, size_t index);
 /* Move the row (an action row or a widget) at display index FROM to TO, with the cursor staying
- * on the row it was on; on lists, and on forms (where removing works too) from runtime 0.3-5. */
+ * on the row it was on, on a list or a form (runtime 0.3-5; from then, a form's widgets can be
+ * removed too). */
 int brt_move_row(BrtRuntime *, uint32_t container, size_t from, size_t to);
 /* Append a native ToggleValuePrompt row after the existing rows (a fresh brt_set_rows clears it
  * too); widget ids must be unique within the container. on_label/off_label are the
