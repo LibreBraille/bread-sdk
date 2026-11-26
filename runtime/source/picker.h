@@ -1,0 +1,57 @@
+#ifndef BREAD_PICKER_H
+#define BREAD_PICKER_H
+/* The runtime's file helpers and file picker (picker.c), behind the bread_app_file_* calls in
+ * app.c. Internal: not installed, not part of app.h. Everything runs on the opening thread. */
+#include "app.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* The picker's own screens use these ids; app.c refuses them for the app's (BRT_NO_PARENT, the
+ * one above, is no screen). */
+#define BREAD_PICKER_FIRST_ID 0xFFFFFF00u
+#define BREAD_PICKER_LAST_ID 0xFFFFFFFEu
+/* One directory entry as listed: NAME its raw bytes, IS_DIR after following symlinks. */
+typedef struct {char *name;int is_dir;int64_t size,mtime;long mtime_ns;} BreadPickEntry;
+/* What the helpers and the picker do with the file system and the firmware. The runtime's own
+ * (bread_picker_platform) uses POSIX and the native runtime; the host tests replace it. Paths
+ * have no trailing slash. A NULL function uses the built-in (POSIX or the firmware's rules). */
+typedef struct {
+ void *user;
+ const char *internal_root,*documents,*sort_file,*mounts;
+ /* Every entry of DIR but "." and "..", with stat(): 0, or -1 with errno. Free with
+  * bread_picker_free_entries. */
+ int (*list)(void*,const char *dir,BreadPickEntry **out,size_t *count);
+ /* BREAD_NAME_*, or -1 when the firmware's rules are unavailable (the built-in ones apply). */
+ int (*name_check)(void*,const char *name);
+ /* The firmware's getDevices XML, like snprintf; -1 unavailable. */
+ int (*devices)(void*,char *xml,size_t size);
+ /* 1 once after a medium came or went, 0 none, -1 not watched (the mounts file is watched). */
+ int (*devices_changed)(void*);
+ /* The user's date and time of T, like snprintf; -1 (a fixed format then). */
+ int (*date_time)(void*,int64_t t,char *buffer,size_t size);
+ /* ID as the firmware shows it, its plural form for N (0: the singular, gettext), like snprintf. */
+ int (*translate)(void*,const char *id,unsigned long n,char *buffer,size_t size);
+ /* 0, or -1 with errno. */
+ int (*rename)(void*,const char *from,const char *to);
+ int (*remove)(void*,const char *path,int recursive);
+} BreadPickPlatform;
+const BreadPickPlatform *bread_picker_platform(BrtRuntime *);
+const char *bread_picker_error(void);
+void bread_picker_free_entries(BreadPickEntry *,size_t count);
+/* The helpers behind bread_app_file_name, bread_app_file_sort, bread_app_set_file_sort,
+ * bread_app_storage and bread_app_file_alias. */
+int bread_picker_name(const BreadPickPlatform *,const char *name);
+int bread_picker_name_rule(const char *name);
+int bread_picker_sort(const BreadPickPlatform *);
+int bread_picker_set_sort(const BreadPickPlatform *,int order);
+int bread_picker_storage(const BreadPickPlatform *,size_t index,char *path,size_t path_size,char *label,
+ size_t label_size,unsigned *flags);
+int bread_picker_alias(const BreadPickPlatform *,const char *path,char *buffer,size_t size);
+#ifdef BREAD_PICKER_TESTING
+/* Host tests: the platform bread_picker_platform returns instead of the runtime's. */
+extern const BreadPickPlatform *bread_picker_test_platform;
+#endif
+#ifdef __cplusplus
+}
+#endif
+#endif

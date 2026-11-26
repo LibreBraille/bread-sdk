@@ -4583,3 +4583,48 @@ extern "C" int brt_try_close(BrtRuntime *self) {
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" void brt_close(BrtRuntime *self) { (void)brt_try_close(self); }
+/* FILE HELPERS for the SDK's file picker: the firmware's own rules and services, looked up when
+ * first used. Each answers -1 when this firmware lacks them, and picker.c falls back on its own. */
+namespace {
+constexpr const char *string_t = "NSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE";
+std::string mangled(const char *prefix, const char *suffix) { return std::string(prefix) + string_t + suffix; }
+/* ExcludedCharacters, which has no exported constructor: its illegal characters at +0 and its
+ * illegal words at +0x18, two std::strings, in at least 0x30 bytes (LOADXML fills both). */
+struct ExcludedCharacters { std::string characters, words; char spare[64]{}; };
+}
+extern "C" int brt_file_name_check(BrtRuntime *self, const char *name) {
+    try {
+        error.clear(); if (!self || !name) throw std::runtime_error("invalid file name");
+        self->check();
+        void *library = self->libraries[2];
+        auto legal = reinterpret_cast<bool(*)(const std::string&, const void*)>(
+            dlsym(library, mangled("_ZN8hwcommon8fileUtil15isLegalFileNameERK", "RK18ExcludedCharacters").c_str()));
+        auto remove = reinterpret_cast<std::string(*)(std::string, const void*)>(
+            dlsym(library, mangled("_ZN8hwcommon8fileUtil18removeIllegalCharsE", "RK18ExcludedCharacters").c_str()));
+        if (!legal || !remove) return -1;
+        /* Keypad's own defaults (keypad/ExcludedCharacters.cpp), unless the settings file loads. */
+        static ExcludedCharacters *table = nullptr;
+        if (!table) {
+            auto made = std::make_unique<ExcludedCharacters>();
+            made->characters = ":/\\|?*<>\"";
+            made->words = "CON,PRN,AUX,NUL,COM1,COM2,COM3,COM4,COM5,COM6,COM7,COM8,COM9,"
+                          "LPT1,LPT2,LPT3,LPT4,LPT5,LPT6,LPT7,LPT8,LPT9";
+            auto load = reinterpret_cast<int(*)(void*, std::string)>(
+                dlsym(library, mangled("_ZN18ExcludedCharacters7LOADXMLE", "").c_str()));
+            auto directory = reinterpret_cast<std::string(*)(bool, bool, bool)>(
+                dlsym(library, "_Z18GetConfigDirectoryB5cxx11bbb"));
+            if (load && directory) {
+                ExcludedCharacters loaded;
+                loaded.characters = made->characters; loaded.words = made->words;
+                if (load(&loaded, directory(true, false, false) + "ExcludedCharacters.xml") == 1) {
+                    made->characters = loaded.characters; made->words = loaded.words;
+                }
+            }
+            table = made.release();
+        }
+        std::string text(name);
+        if (text.find_first_not_of(" \t\n\r\v\f") == std::string::npos) return 1;
+        if (text.find('/') != std::string::npos || remove(text, table) != text) return 2;
+        return legal(text, table) ? 0 : 3;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}

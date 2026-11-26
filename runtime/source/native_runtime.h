@@ -551,6 +551,12 @@ void brt_close(BrtRuntime *);
  * A deferred runtime may still pump native focus ACKs; app events are suppressed. */
 int brt_try_close(BrtRuntime *);
 const char *brt_error(void);
+/* FILE HELPERS, internal to the SDK's file picker (picker.c): the firmware's own rules and
+ * services, each -1 when this firmware lacks them (the picker then uses its built-in ones).
+ * brt_file_name_check: NAME as fileUtil::removeIllegalChars and fileUtil::isLegalFileName judge it,
+ * with Keypad's ExcludedCharacters defaults unless the firmware's ExcludedCharacters.xml loads:
+ * 0 acceptable, 1 empty (blank), 2 an illegal character, 3 an illegal name. */
+int brt_file_name_check(BrtRuntime *, const char *name);
 #ifdef __cplusplus
 }
 #endif

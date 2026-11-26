@@ -426,6 +426,14 @@ int bread_app_toast(BreadApp *,const char *text,int feedback,unsigned flags);
  * (SPEECH 1), in the device's language, like snprintf: see brt_translate. An unchanged result
  * means this firmware has no such id. */
 int bread_app_translate(BreadApp *,const char *id,int speech,char *buffer,size_t size);
+/* FILE HELPERS with the firmware's rules (bread-app-runtime 0.4-2).
+ * bread_app_file_name: whether NAME (a file or folder name, no '/') is acceptable as the stock
+ * editors judge it: BREAD_NAME_OK, BREAD_NAME_EMPTY (nothing but spaces), BREAD_NAME_INVALID_CHARACTER
+ * (it holds one of the firmware's illegal characters, such as ? * : / \ | < > "), BREAD_NAME_INVALID
+ * (a reserved name such as "con" or "LPT1.txt", only dots, or no name before the extension), or
+ * -1. */
+enum {BREAD_NAME_OK=0,BREAD_NAME_EMPTY=1,BREAD_NAME_INVALID_CHARACTER=2,BREAD_NAME_INVALID=3};
+int bread_app_file_name(BreadApp *,const char *name);
 /* 0 closed; 1 native handlers still unwinding, poll and retry. While the app is focused it first
  * asks for the main menu and waits for the firmware to pause it.
  * SAVING STATE. The runtime installs no signal handlers: the process keeps the default actions

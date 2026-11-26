@@ -281,7 +281,7 @@ class AppSurface(unittest.TestCase):
             stubs = temporary / 'stubs.c'
             stubs.write_text('#include <stdlib.h>\n' + ''.join(
                 f'void {name}(void) {{ abort(); }}\n' for name in undefined
-                if name.startswith(('brt_', 'bread_translation_'))))
+                if name.startswith(('brt_', 'bread_translation_', 'bread_picker_'))))
             subprocess.run(['gcc', *sanitizers.flags(), *map(str, objects), str(stubs), '-o', str(binary)], check=True)
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60,
                                     env=sanitizers.ENVIRONMENT)

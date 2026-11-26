@@ -2,6 +2,7 @@
 #include "app.h"
 #include "view.h"
 #include "translation.h"
+#include "picker.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -749,4 +750,10 @@ int bread_app_doc_bookmarks(BreadApp *self,uint32_t screen,BreadBookmark *list,s
 }
 int bread_app_doc_set_bookmarks(BreadApp *self,uint32_t screen,const BreadBookmark *list,size_t count){
  return self?failed(brt_doc_set_bookmarks(self->native,screen,(const BrtBookmark *)list,count)):-1;
+}
+/* FILE HELPERS AND THE FILE PICKER (picker.c). */
+static int picker_failed(int result){if(result<0)error(bread_picker_error());return result;}
+int bread_app_file_name(BreadApp *self,const char *name){
+ if(!self){error("invalid app");return -1;}
+ return picker_failed(bread_picker_name(bread_picker_platform(self->native),name));
 }

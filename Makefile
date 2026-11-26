@@ -45,10 +45,10 @@ $(OBJ)/menuext-compat.o: build/menuext-compat.c
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) $(ARMFLAGS) -fPIC -c $< -o $@
 
-$(DIST)/libbread-app.so: $(RUNTIME_SOURCES) $(OBJ)/app.o $(OBJ)/view.o $(OBJ)/translation.o $(OBJ)/glibc-compat.o $(OBJ)/imports/libdl.so.2 build/check-target-abi.py build/elf_info.py
+$(DIST)/libbread-app.so: $(RUNTIME_SOURCES) $(OBJ)/app.o $(OBJ)/view.o $(OBJ)/translation.o $(OBJ)/picker.o $(OBJ)/glibc-compat.o $(OBJ)/imports/libdl.so.2 build/check-target-abi.py build/elf_info.py
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -fPIC -fno-rtti -pthread $(ARMFLAGS) \
 	    -shared $(SDK)/native_runtime.cpp $(SDK)/native_keys.cpp \
-	    $(OBJ)/app.o $(OBJ)/view.o $(OBJ)/translation.o \
+	    $(OBJ)/app.o $(OBJ)/view.o $(OBJ)/translation.o $(OBJ)/picker.o \
 	    $(OBJ)/glibc-compat.o $(WRAP) \
 	    -Wl,-soname,libbread-app.so -Wl,--enable-new-dtags,-rpath,/opt/lib/bread-app-runtime \
 	    $(IMPORTS) -Wl,--no-as-needed -l:libdl.so.2 -l:libpthread.so.0 -Wl,--as-needed -o $@
