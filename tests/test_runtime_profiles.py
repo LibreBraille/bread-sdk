@@ -23,13 +23,20 @@ FIELDS = ('ui baker hwlabel container_bytes prompt_bytes action_words activate_s
           'question_bytes question_confirm edit_words choice_words status_bytes status_words '
           'diff_bytes diff_words document_bytes document_words wait_bytes wait_progress wait_words '
           'value_bytes value_confirm value_cancel form_bytes form_confirm multiline_bytes '
-          'loading_bytes dial_bytes dismiss_bytes primary_slots focus_get_slot focus_args_slot').split()
+          'loading_bytes dial_bytes dismiss_bytes primary_slots focus_get_slot focus_args_slot '
+          'doc_bytes doc_prompt doc_exit doc_read_mode doc_unsaved doc_words '
+          'edit_readonly edit_braille_table multiline_confirm content_unsaved multiline_words').split()
+PRIMARY = FIELDS.index('primary_slots')
+DOCUMENT = FIELDS[FIELDS.index('doc_bytes'):]
 # Profile vtable-word fields, each mapped to the class whose _ZTV symbol size it records (zero
 # means the class is absent).
 VTABLES = {'action_words': '_ZTV11BasicAction', 'toggle_words': '_ZTV17ToggleValuePrompt',
            'edit_words': '_ZTV10EditPrompt', 'choice_words': '_ZTV19MultipleValuePrompt',
            'status_words': '_ZTV6Prompt', 'diff_words': '_ZTV10DiffPrompt',
-           'document_words': '_ZTV23DocumentReaderContainer', 'wait_words': '_ZTV19PleaseWaitContainer'}
+           'document_words': '_ZTV23DocumentReaderContainer', 'wait_words': '_ZTV19PleaseWaitContainer',
+           'doc_words': '_ZTV17SpeakableDocument', 'multiline_words': '_ZTV19MultilineEditPrompt'}
+# Fields whose 0 means the class is not characterized on that firmware, though it exists there.
+OPTIONAL = {'doc_words'}
 SET_VALUE = '19EnterValueContainer8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb'
 
 
@@ -40,7 +47,9 @@ def profiles():
                        r'\s*"\w+",([^}]*)\}')
     result = {}
     for match in entry.finditer(text):
-        numbers = [int(value.strip(), 0) for value in match.group(6).split(',')[-3:]]
+        # The three primary-vtable fields, which later fields follow.
+        values = match.group(6).split(',')[-len(FIELDS):]
+        numbers = [int(value.strip(), 0) for value in values[PRIMARY:PRIMARY + 3]]
         result[match.group(1)] = (match.group(3), *numbers)
     return result
 
@@ -72,12 +81,29 @@ class ProfileTable(unittest.TestCase):
     def test_nls_301_widgets_are_characterized(self):
         fields = widget_fields()['nls'][1]
         two_six = widget_fields()['braille-reader-2.6'][1]
-        for field in FIELDS[7:-3]:
+        for field in FIELDS[7:PRIMARY]:
             with self.subTest(field=field):
                 if field == 'choice_bytes':
                     self.assertEqual(fields[field], 192)
                 else:
                     self.assertEqual(fields[field], two_six[field])
+
+    def test_document_fields(self):
+        # SpeakableDocument and its MultilineEditPrompt: 2.6's Document fields are 3.1's minus 8.
+        expected = {'nls-3.1': (384, 0xf4, 0xfc, 0x10c, 0x15c, 48, 0xa4, 0xa6, 0x161, 0xc0, 110),
+                    'braille-reader-2.6': (376, 0xec, 0xf4, 0x104, 0x154, 48, 0x9c, 0x9e, 0x159, 0xa8, 107)}
+        table = widget_fields()
+        for name, values in expected.items():
+            with self.subTest(name=name):
+                self.assertEqual(tuple(table[name][1][field] for field in DOCUMENT), values)
+        three = table['nls-3.1'][1]
+        two_six = table['braille-reader-2.6'][1]
+        for field in ('doc_prompt', 'doc_exit', 'doc_read_mode', 'doc_unsaved'):
+            self.assertEqual(three[field] - 8, two_six[field], field)
+        # NLS 3.0.1's document is not characterized: refused there.
+        nls = table['nls'][1]
+        self.assertEqual([nls[field] for field in DOCUMENT if field != 'multiline_words'], [0] * (len(DOCUMENT) - 1))
+        self.assertTrue(nls['multiline_words'])
 
 
 class Elf32:
@@ -168,7 +194,14 @@ class PrimaryVtableProfiles(unittest.TestCase):
                 for name in names:
                     fields = table[name][1]
                     for field, vtable in VTABLES.items():
+                        if field in OPTIONAL and not fields[field]:
+                            continue
                         self.assertEqual(fields[field], sizes.get(vtable, 0) // 4, f'{name} {field}')
+                    if fields['doc_words']:
+                        # The words the runtime's copy overrides: onFocus (30) and onKey (33).
+                        start, _ = elf.symbol('_ZTV17SpeakableDocument')
+                        self.assertEqual(elf.target(start + 4 * 30), '_ZN9Container7onFocusEv', name)
+                        self.assertTrue((elf.target(start + 4 * 33) or '').startswith('_ZN17SpeakableDocument5onKey'), name)
                     self.assertTrue('_ZNK' + SET_VALUE in sizes or '_ZN' + SET_VALUE in sizes, name)
                     checked.add(name)
         self.assertEqual(checked, {'nls', 'braille-reader-2.6', 'nls-3.1'})
