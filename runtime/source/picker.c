@@ -341,7 +341,7 @@ int bread_picker_alias(const BreadPickPlatform *p,const char *path,char *buffer,
 enum{ENTRY_ROWS=16382,WAIT_ABOVE=2000,LAYERS=8,MESSAGE_MS=5000};
 enum{ROW_PARENT=0xFFFFFFF0u,ROW_SELECT=0xFFFFFFF1u,ROW_MEDIUM=0x80000000u};
 enum{ID_CHOOSER=BREAD_PICKER_FIRST_ID,ID_MENU,ID_DIALOG,ID_QUESTION,ID_INFO,ID_MESSAGE,ID_WAIT};
-enum{L_WAIT=1,L_MESSAGE,L_MENU,L_SORT,L_DRIVE,L_INFO,L_RENAME,L_RENAME_OVERWRITE,L_DELETE};
+enum{L_WAIT=1,L_MESSAGE,L_MENU,L_SORT,L_DRIVE,L_INFO,L_RENAME,L_RENAME_OVERWRITE,L_DELETE,L_ENCODING};
 typedef struct {uint32_t id,parent;int kind,then;} Layer;
 typedef struct {
  uint32_t id;int folders,at_list,medium;
@@ -606,7 +606,7 @@ int bread_picker_open(BreadPicker **out,BrtRuntime *native,const BreadPickPlatfo
  for(size_t i=sizeof(BreadPick);i<request->size;i++)
   if(((const unsigned char*)request)[i]){fail("file picker request has fields this runtime does not know");return -1;}
  if(request->mode!=BREAD_PICK_OPEN&&request->mode!=BREAD_PICK_FOLDER){fail("invalid file picker mode");return -1;}
- if(request->flags&~(unsigned)BREAD_PICK_MANAGE){fail("invalid file picker flags");return -1;}
+ if(request->flags&~(unsigned)(BREAD_PICK_MANAGE|BREAD_PICK_ENCODING|BREAD_PICK_BRAILLE)){fail("invalid file picker flags");return -1;}
  if((request->start&&request->start[0]!='/')||(request->folder&&request->folder[0]!='/')){fail("file picker folders must be absolute");return -1;}
  BreadPicker *pk=calloc(1,sizeof *pk);if(!pk){fail("out of memory");return -1;}
  pk->native=native;pk->p=p;pk->screen=screen;pk->mode=request->mode;pk->flags=request->flags;
@@ -712,6 +712,29 @@ static void where(BreadPicker *pk,Browser *b){
  message(pk,b->id,alias,0);free(alias);
 }
 static int entry_action(BreadPicker *pk,Browser *b,int action);
+/* SELECT ENCODING (BREAD_PICK_ENCODING): the stock editors' text encodings, in the firmware's order
+ * (Encodings::getEncodingsMap; its value type is not established, so the entries the stock editor
+ * shows are fixed here), or with BREAD_PICK_BRAILLE the braille editor's. */
+static const struct {const char *id,*name;} text_encodings[]={{"Mess_UTF-16","UTF-16"},{"Mess_UTF-8","UTF-8"},
+ {"Mess_Windows-1252","Windows-1252"}},braille_encodings[]={{"Mess_DefaultBrfEncoding","BRF"},{"Mess_Octobraille","Octobraille"}};
+enum{ENCODING_CLOSE=100};
+static void choose_encoding(BreadPicker *pk,Browser *b){
+ int braille=(pk->flags&BREAD_PICK_BRAILLE)!=0;
+ size_t n=braille?2:3,initial=0;BrtRow rows[4];
+ const char *current=pk->chosen_encoding?pk->chosen_encoding:pk->encoding;
+ for(size_t i=0;i<n;i++){
+  const char *id=braille?braille_encodings[i].id:text_encodings[i].id,*name=braille?braille_encodings[i].name:text_encodings[i].name;
+  rows[i]=(BrtRow){(uint32_t)i,id};
+  if(current&&!lower_compare(current,name))initial=i;
+ }
+ rows[n]=(BrtRow){ENCODING_CLOSE,"Mess_Close"};
+ push_layer(pk,ID_DIALOG,b->id,L_ENCODING,0,brt_create_ask_choice(pk->native,ID_DIALOG,b->id,"bread picker encodings",rows,n+1,initial));
+}
+static void encoding_chosen(BreadPicker *pk,uint32_t row){
+ int braille=(pk->flags&BREAD_PICK_BRAILLE)!=0;
+ if(row>=(braille?2u:3u))return;
+ free(pk->chosen_encoding);pk->chosen_encoding=strdup(braille?braille_encodings[row].name:text_encodings[row].name);
+}
 static int act(BreadPicker *pk,Browser *b,int action){
  switch(action){
   case M_SORT:{
@@ -721,7 +744,8 @@ static int act(BreadPicker *pk,Browser *b,int action){
   }
   case M_WHERE:where(pk,b);return 0;
   case M_DRIVE:choose_drive(pk,b);return 0;
-  case M_INFO:case M_RENAME:case M_DELETE:case M_ENCODING:return entry_action(pk,b,action);
+  case M_ENCODING:choose_encoding(pk,b);return 0;
+  case M_INFO:case M_RENAME:case M_DELETE:return entry_action(pk,b,action);
   default:return 0;
  }
 }
@@ -922,6 +946,7 @@ static int layer_done(BreadPicker *pk,const Layer *l,const BrtEvent *e,BreadEven
    if(l->then==THEN_RENAME)rename_dialog(pk,b,pk->typed?pk->typed:"");
    return 0;
   case L_RENAME:return answered&&e->value==1&&pk->typed?renamed(pk,b,out):0;
+  case L_ENCODING:if(answered)encoding_chosen(pk,e->row);return 0;
   case L_DELETE:return deleted(pk,b,answered&&e->value==1,out);
   case L_RENAME_OVERWRITE:
    if(answered&&e->value==1&&pk->to)return do_rename(pk,b,pk->to,out);

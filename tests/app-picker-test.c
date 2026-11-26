@@ -1097,6 +1097,43 @@ static void deleting(void) {
     fake_devices = "<ExternDevice></ExternDevice>";
 }
 
+static void encodings(void) {
+    BreadApp *app = fresh();
+    BreadPick r = request(BREAD_PICK_OPEN); r.flags = BREAD_PICK_MANAGE | BREAD_PICK_ENCODING; r.encoding = "UTF-8";
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    menu(app);
+    expect_rows(MENU, "[Mess_CommandFileInfo]|Mess_CommandRenameFileFolder|Mess_CommandSortFileFolder|"
+        "Mess_CommandWhereAmI|Mess_CommandSelectDrive|Mess_CommandDeleteFileFolder|Mess_SelectEncoding|Mess_Close");
+    choose(app, MENU, "Mess_SelectEncoding");
+    expect_rows(DIALOG, "Mess_UTF-16|[Mess_UTF-8]|Mess_Windows-1252|Mess_Close");
+    choose(app, DIALOG, "Mess_Windows-1252"); assert(fake_current == 40);
+    /* The menu again: the cursor on the one chosen; close and Exit leave it. */
+    menu(app); choose(app, MENU, "Mess_SelectEncoding"); expect_rows(DIALOG, "Mess_UTF-16|Mess_UTF-8|[Mess_Windows-1252]|Mess_Close");
+    choose(app, DIALOG, "Mess_Close");
+    menu(app); choose(app, MENU, "Mess_SelectEncoding"); send(app, BRT_EVENT_CLOSED, DIALOG, 0, 0); assert(fake_current == 40);
+    /* Reported even when cancelled. */
+    back(app); back(app); back(app);
+    assert(seen_count == 1 && seen[0].kind == BREAD_EVENT_ANSWERED && seen[0].value == 0);
+    char text[64];
+    assert(bread_app_picked_text(app, 40, BREAD_PICKED_ENCODING, text, sizeof text) == 12 && !strcmp(text, "Windows-1252"));
+    poll_app(app);
+    /* Not chosen: the request's. The braille editor's list. Without the flag, no row. */
+    assert(bread_app_pick_file(app, 40, &r) == 0); enter(app, "a.txt");
+    assert(bread_app_picked_text(app, 40, BREAD_PICKED_ENCODING, text, sizeof text) == 5 && !strcmp(text, "UTF-8"));
+    poll_app(app);
+    r.flags |= BREAD_PICK_BRAILLE; r.encoding = "octobraille";
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    menu(app); choose(app, MENU, "Mess_SelectEncoding"); expect_rows(DIALOG, "Mess_DefaultBrfEncoding|[Mess_Octobraille]|Mess_Close");
+    choose(app, DIALOG, "Mess_DefaultBrfEncoding"); enter(app, "a.txt");
+    assert(bread_app_picked_text(app, 40, BREAD_PICKED_ENCODING, text, sizeof text) == 3 && !strcmp(text, "BRF"));
+    poll_app(app);
+    r.flags = BREAD_PICK_MANAGE; r.encoding = NULL;
+    assert(bread_app_pick_file(app, 40, &r) == 0); menu(app); expect_rows(MENU, menu_rows); choose(app, MENU, "Mess_Close");
+    enter(app, "a.txt");
+    assert(bread_app_picked_text(app, 40, BREAD_PICKED_ENCODING, text, sizeof text) == 0 && !*text);
+    poll_app(app); no_fakes_left();
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     snprintf(root, sizeof root, "%s", argv[1]);
@@ -1126,6 +1163,7 @@ int main(int argc, char **argv) {
     information();
     renaming();
     deleting();
+    encodings();
     puts("app picker tests passed");
     return 0;
 }
