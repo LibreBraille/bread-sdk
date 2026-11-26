@@ -179,7 +179,12 @@ int brt_editor_text(BrtRuntime *, uint32_t container, char *buffer, size_t size)
  * panning). It needs a PARENT, and is never closed by the firmware: Exit (also from inside the
  * editor) is BRT_EVENT_EXIT, the context-menu key BRT_EVENT_MENU (row 0, the cursor as value), and
  * the app closes or destroys it. brt_set_keys applies to it. FLAGS are BrtDocFlags. Refused on a
- * firmware profile whose document is not characterized (NLS eReader 3.0.1). */
+ * firmware profile whose document is not characterized (NLS eReader 3.0.1).
+ *   BRT_DOC_READ_ONLY       the user cannot change the text (Document::setReadMode); the app still
+ *                           can, and the keymap's ReadingMode key, which would toggle it, is held
+ *   BRT_DOC_CONFIRM_DELETE  the firmware's delete confirmation (the stock "require confirmation")
+ *   BRT_DOC_BRACKETS        the stock begin and end of text brackets */
+enum BrtDocFlags { BRT_DOC_READ_ONLY = 1, BRT_DOC_CONFIRM_DELETE = 8, BRT_DOC_BRACKETS = 16 };
 int brt_create_doc(BrtRuntime *, uint32_t container, uint32_t parent, unsigned flags);
 /* The brt_doc_* calls act at once (they are not queued), on the opening thread; a document
  * created in the same turn is built first, once no native callback is in flight, and until then
@@ -207,6 +212,20 @@ int brt_doc_set_cursor(BrtRuntime *, uint32_t container, size_t cursor, size_t d
 /* Select START up to END (START <= END <= the length); START == END: no selection, the cursor
  * there. The cursor goes to END. */
 int brt_doc_select(BrtRuntime *, uint32_t container, size_t start, size_t end);
+/* Replace the selection (or insert at the cursor) with SIZE bytes of UTF-8, also in a read-only
+ * document; the cursor is left at its start, and the changed state set. */
+int brt_doc_replace(BrtRuntime *, uint32_t container, const char *text, size_t size);
+/* Set or clear the changed state (after a save): BRT_EVENT_CHANGED reports it when it changes. */
+int brt_doc_set_changed(BrtRuntime *, uint32_t container, int changed);
+/* Set the BrtDocFlags in MASK to those in FLAGS. */
+int brt_doc_set_flags(BrtRuntime *, uint32_t container, unsigned flags, unsigned mask);
+/* A firmware editing command, as the stock editors' menus run them (Document::performFind and
+ * the others): FIND and REPLACE open the firmware's dialog over the document, so it must be
+ * showing; MARK starts or ends a selection at the cursor. */
+enum BrtDocCommand { BRT_DOC_FIND = 1, BRT_DOC_FIND_NEXT, BRT_DOC_FIND_PREVIOUS, BRT_DOC_REPLACE, BRT_DOC_COPY,
+    BRT_DOC_CUT, BRT_DOC_PASTE, BRT_DOC_SELECT_ALL, BRT_DOC_MARK, BRT_DOC_CANCEL_SELECTION, BRT_DOC_INSERT_DATE,
+    BRT_DOC_INSERT_TIME };
+int brt_doc_command(BrtRuntime *, uint32_t container, int command);
 /* The firmware's FormDialog: the widgets the app adds to it (brt_add_text, brt_add_toggle,
  * brt_add_choice, brt_add_status with its id, in order; not action rows), then a CONFIRM row and a
  * CANCEL row. Shown with a text field first, it opens editing it. Committing a field reports it

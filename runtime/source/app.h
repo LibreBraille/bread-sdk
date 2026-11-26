@@ -433,12 +433,17 @@ const char *bread_app_error(void);
  * the app decides (ask to save, then bread_app_pop). The context-menu key is BREAD_EVENT_MENU, row 0
  * with the cursor as value; bread_app_keys applies. Older runtimes lack these calls, so an app that
  * uses them needs 0.4-1. On a firmware whose document is not characterized (NLS eReader 3.0.1)
- * bread_app_doc fails with "document unavailable for this firmware profile". FLAGS: 0.
+ * bread_app_doc fails with "document unavailable for this firmware profile".
  * It edits UTF-8 text of any size the device holds (1 MB loads in about 1 s); the app loads and
  * saves files itself. Positions are code points, as bread_app_braille's. Every bread_app_doc_* call
  * is synchronous and may fail with "document busy" (also for a document pushed in the same turn,
  * until it is built); retry after the next bread_app_poll. Text calls take about 1 s per MB: push
- * bread_app_wait first for large files. */
+ * bread_app_wait first for large files.
+ * FLAGS:
+ *   READ_ONLY       the user cannot change the text (the app still can); the read-mode key is held
+ *   CONFIRM_DELETE  the firmware's delete confirmation (the stock "require confirmation")
+ *   BRACKETS        the stock begin/end-of-text brackets */
+enum {BREAD_DOC_READ_ONLY=1,BREAD_DOC_CONFIRM_DELETE=8,BREAD_DOC_BRACKETS=16};
 int bread_app_doc(BreadApp *,uint32_t screen,unsigned flags);
 /* Replace the whole text (SIZE bytes of UTF-8, no NUL), with the cursor at CURSOR and the display
  * starting at DISPLAY (SIZE_MAX: the cursor's line). Clears the changed state. */
@@ -453,6 +458,16 @@ typedef struct {size_t size;            /* sizeof(BreadDocState), set by the cal
 int bread_app_doc_state(BreadApp *,uint32_t screen,BreadDocState *);
 int bread_app_doc_set_cursor(BreadApp *,uint32_t screen,size_t cursor,size_t display); /* SIZE_MAX keeps */
 int bread_app_doc_select(BreadApp *,uint32_t screen,size_t start,size_t end);  /* start==end: none */
+/* Replace the selection (or insert at the cursor) with SIZE bytes of UTF-8; sets changed. */
+int bread_app_doc_replace(BreadApp *,uint32_t screen,const char *text,size_t size);
+int bread_app_doc_set_changed(BreadApp *,uint32_t screen,int changed);          /* after a save */
+int bread_app_doc_set_flags(BreadApp *,uint32_t screen,unsigned flags,unsigned mask);
+/* A firmware editing command, as the stock menus run them. FIND and REPLACE open the firmware's
+ * dialog over the document, which must be showing. */
+enum {BREAD_DOC_FIND=1,BREAD_DOC_FIND_NEXT,BREAD_DOC_FIND_PREVIOUS,BREAD_DOC_REPLACE,
+ BREAD_DOC_COPY,BREAD_DOC_CUT,BREAD_DOC_PASTE,BREAD_DOC_SELECT_ALL,BREAD_DOC_MARK,
+ BREAD_DOC_CANCEL_SELECTION,BREAD_DOC_INSERT_DATE,BREAD_DOC_INSERT_TIME};
+int bread_app_doc_command(BreadApp *,uint32_t screen,int command);
 #ifdef __cplusplus
 }
 #endif

@@ -25,6 +25,7 @@ PROGRAM = r'''
 #include <cassert>
 #include <cstring>
 #include <new>
+#include <vector>
 using C = BrtRuntime::Container;
 using K = BrtRuntime::ContainerKind;
 static const bread_native::Profile *find(const char *name) {
@@ -100,6 +101,31 @@ extern "C" bool fake_is_changed(void *) __asm__("_ZN8Document17isChangedDocument
 extern "C" bool fake_is_changed(void *) { return changed_flag; }
 extern "C" bool fake_crlf(void *) __asm__("_ZN8Document21hadWindowsLineEndingsEv");
 extern "C" bool fake_crlf(void *) { return crlf_flag; }
+static std::vector<int> changed_calls;
+static int read_mode_calls, brackets_calls;
+extern "C" void fake_replace(void *, std::wstring, bool)
+    __asm__("_ZN10EditPrompt24replaceSelectionWithTextENSt7__cxx1112basic_stringIwSt11char_traitsIwESaIwEEEb");
+extern "C" void fake_replace(void *p, std::wstring text, bool) {
+    if (static_cast<unsigned char*>(p)[host.edit_readonly]) return;        // the firmware refuses it then
+    size_t start = has_selection ? selection_start : static_cast<size_t>(cursor), end = has_selection ? selection_end : start;
+    text_model.replace(start, end - start, text);
+    cursor = static_cast<int>(start); has_selection = false;
+}
+extern "C" void fake_set_changed(void *, bool) __asm__("_ZN8Document12setIsChangedEb");
+extern "C" void fake_set_changed(void *, bool changed) { changed_calls.push_back(changed); changed_flag = changed; }
+extern "C" void fake_read_mode(void *, bool) __asm__("_ZN8Document11setReadModeEb");
+extern "C" void fake_read_mode(void *, bool on) { ++read_mode_calls; prompt[host.edit_readonly] = on; }
+extern "C" void fake_brackets(void *, bool) __asm__("_ZN19MultilineEditPrompt26setDisplayBeginEndBracketsEb");
+extern "C" void fake_brackets(void *, bool on) { ++brackets_calls; selection_shift = on ? 2 : 1; }
+static int command_calls[13];
+#define COMMAND(n, name) extern "C" void fake_command##n(void *) __asm__(name); \
+    extern "C" void fake_command##n(void *) { ++command_calls[n]; }
+COMMAND(1, "_ZN8Document11performFindEv") COMMAND(2, "_ZN8Document15performFindNextEv")
+COMMAND(3, "_ZN8Document19performFindPreviousEv") COMMAND(4, "_ZN8Document14performReplaceEv")
+COMMAND(5, "_ZN8Document11performCopyEv") COMMAND(6, "_ZN8Document10performCutEv")
+COMMAND(7, "_ZN8Document12performPasteEv") COMMAND(8, "_ZN8Document16performSelectAllEv")
+COMMAND(9, "_ZN8Document15handleSelectionEv") COMMAND(11, "_ZN8Document17performInsertDateEv")
+COMMAND(12, "_ZN8Document17performInsertTimeEv")
 static std::function<void()> &exit_function(void *doc) {
     return *reinterpret_cast<std::function<void()>*>(static_cast<char*>(doc) + host.doc_exit);
 }
@@ -145,6 +171,7 @@ static int keymap(void *, const void *combo, const char *context, char *out, siz
     if (code == 0xF811) name = !std::strcmp(context, "Container") ? "Exit" : edit && edit_exit_bound ? "Exit" : "";
     else if (code == 0xF840) name = !std::strcmp(context, "Container") ? "Exit" : edit ? "BackSpace" : "";
     else if (code == 0xF813) name = !std::strcmp(context, "BaseBookshelf") ? "ContextualMenu" : "";
+    else if (code == 0xF852) name = multi ? "ReadingMode" : "";
     (void)multi;
     std::snprintf(out, size, "%s", name);
     return *name ? 1 : 0;
@@ -343,6 +370,52 @@ int main() {
     assert(brt_doc_state(&rt, 70, &state) == 0 && state.selection_start == 2 && state.selection_end == 4 && state.length == 11);
     was = rt.doc_span(*doc); selection_shift = 1; rt.doc_calibrate(*doc, was);
     assert(doc->doc_offset == 1);
+
+    // 10. Replace (also in a read-only document), the changed state, flags and commands.
+    assert(brt_doc_set_text(&rt, 70, hello, 11, 0, SIZE_MAX) == 0 && brt_doc_select(&rt, 70, 0, 5) == 0);
+    changed_calls.clear(); read_mode_calls = brackets_calls = 0;
+    const char hey[] = "h\xc3\xa9y";
+    assert(brt_doc_replace(&rt, 70, hey, sizeof hey - 1) == 0);
+    assert(text_model == L"h\u00e9y world" && cursor == 0 && changed_calls == std::vector<int>{1});
+    assert(brt_doc_replace(&rt, 70, "\xff", 1) == -1 && std::string(brt_error()) == "document text is not valid UTF-8");
+    assert(brt_doc_set_changed(&rt, 70, 0) == 0 && changed_calls.back() == 0);
+    assert(brt_doc_set_flags(&rt, 70, BRT_DOC_READ_ONLY, BRT_DOC_READ_ONLY) == 0 && read_mode_calls == 1 &&
+           prompt[host.edit_readonly] == 1 && doc->doc_flags == BRT_DOC_READ_ONLY);
+    assert(brt_doc_set_flags(&rt, 70, BRT_DOC_READ_ONLY, BRT_DOC_READ_ONLY) == 0 && read_mode_calls == 1);   // unchanged
+    assert(brt_doc_replace(&rt, 70, "!", 1) == 0 && text_model == L"!h\u00e9y world" && prompt[host.edit_readonly] == 1);
+    for (unsigned bad : {2u, 4u, 32u, 0x80000000u})
+        assert(brt_doc_set_flags(&rt, 70, bad, bad) == -1 && std::string(brt_error()) == "invalid document flags");
+    assert(brt_doc_set_flags(&rt, 70, 0, BRT_DOC_READ_ONLY) == 0 && read_mode_calls == 2 && !prompt[host.edit_readonly]);
+    assert(brt_doc_set_flags(&rt, 70, BRT_DOC_CONFIRM_DELETE, BRT_DOC_CONFIRM_DELETE) == 0 && prompt[host.multiline_confirm] == 1);
+    assert(brt_doc_set_flags(&rt, 70, 0, BRT_DOC_CONFIRM_DELETE) == 0 && prompt[host.multiline_confirm] == 0);
+    // The brackets move the content's coordinates: the offset is measured again.
+    assert(brt_doc_set_flags(&rt, 70, BRT_DOC_BRACKETS, BRT_DOC_BRACKETS) == 0 && brackets_calls == 1 && doc->doc_offset == 2);
+    assert(brt_doc_set_flags(&rt, 70, 0, BRT_DOC_BRACKETS) == 0 && brackets_calls == 2 && doc->doc_offset == 1);
+    // The read-mode key is held in a read-only document, and the firmware's otherwise.
+    assert(brt_doc_set_flags(&rt, 70, BRT_DOC_READ_ONLY, BRT_DOC_READ_ONLY) == 0);
+    int before = key_calls;
+    assert(BrtRuntime::doc_key(native, press(0xF852)) && key_calls == before);
+    assert(brt_doc_set_flags(&rt, 70, 0, BRT_DOC_READ_ONLY) == 0);
+    assert(BrtRuntime::doc_key(native, press(0xF852)) && key_calls == before + 1);
+    rt.events.clear();
+    // Commands: find and replace need the document showing.
+    rt.current = nullptr;
+    assert(brt_doc_command(&rt, 70, BRT_DOC_FIND) == -1 && std::string(brt_error()) == "document is not showing");
+    assert(brt_doc_command(&rt, 70, BRT_DOC_REPLACE) == -1 && !command_calls[1] && !command_calls[4]);
+    rt.current = native;
+    for (int command = BRT_DOC_FIND; command <= BRT_DOC_INSERT_TIME; ++command) assert(brt_doc_command(&rt, 70, command) == 0);
+    for (int command = 1; command <= 12; ++command) assert(command == 10 || command_calls[command] == 1);
+    assert(brt_doc_command(&rt, 70, 0) == -1 && brt_doc_command(&rt, 70, 13) == -1);
+    assert(rt.current == native);
+    // Flags given at creation are applied as it is built.
+    rt.projected_containers.push_back({6, 73, K::Doc, 0, {}});
+    read_mode_calls = brackets_calls = 0;
+    rt.create_doc_now(6, 73, 0, BRT_DOC_READ_ONLY | BRT_DOC_BRACKETS);
+    assert(read_mode_calls == 1 && brackets_calls == 1 && rt.nodes.back()->doc_flags == (BRT_DOC_READ_ONLY | BRT_DOC_BRACKETS) &&
+           rt.nodes.back()->doc_offset == 2);
+    { auto extra = rt.nodes.back(); rt.destroy_node(extra); }
+    rt.retired.clear(); rt.projected_containers.pop_back();
+    d0_calls = 0; selection_shift = 1; prompt[host.edit_readonly] = 0;
 
     // 6. Focus: the firmware's onFocus, then edit mode again if it was left.
     prompt[prompt_edit()] = 0;

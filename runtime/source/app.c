@@ -703,3 +703,15 @@ int bread_app_doc_set_cursor(BreadApp *self,uint32_t screen,size_t cursor,size_t
 int bread_app_doc_select(BreadApp *self,uint32_t screen,size_t start,size_t end){
  return self?failed(brt_doc_select(self->native,screen,start,end)):-1;
 }
+int bread_app_doc_replace(BreadApp *self,uint32_t screen,const char *text,size_t size){
+ return self?failed(brt_doc_replace(self->native,screen,text,size)):-1;
+}
+int bread_app_doc_set_changed(BreadApp *self,uint32_t screen,int changed){
+ return self?failed(brt_doc_set_changed(self->native,screen,changed)):-1;
+}
+int bread_app_doc_set_flags(BreadApp *self,uint32_t screen,unsigned flags,unsigned mask){
+ return self?failed(brt_doc_set_flags(self->native,screen,flags,mask)):-1;
+}
+int bread_app_doc_command(BreadApp *self,uint32_t screen,int command){
+ return self?failed(brt_doc_command(self->native,screen,command)):-1;
+}

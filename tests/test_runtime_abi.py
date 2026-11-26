@@ -7,7 +7,9 @@ from test_shared_runtime import ROOT, load
 
 DOCUMENT_CALLS = ('brt_create_doc', 'bread_app_doc', 'brt_doc_set_text', 'brt_doc_text', 'bread_app_doc_set_text',
                   'bread_app_doc_text', 'brt_doc_state', 'brt_doc_set_cursor', 'brt_doc_select', 'bread_app_doc_state',
-                  'bread_app_doc_set_cursor', 'bread_app_doc_select')
+                  'bread_app_doc_set_cursor', 'bread_app_doc_select', 'brt_doc_replace', 'brt_doc_set_changed',
+                  'brt_doc_set_flags', 'brt_doc_command', 'bread_app_doc_replace', 'bread_app_doc_set_changed',
+                  'bread_app_doc_set_flags', 'bread_app_doc_command')
 
 
 def valid_library():
