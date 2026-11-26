@@ -1048,6 +1048,55 @@ static void renaming(void) {
     fake_devices = "<ExternDevice></ExternDevice>";
 }
 
+static char fake_said[256];
+int brt_say(BrtRuntime *r, const char *text) { (void)r; snprintf(fake_said, sizeof fake_said, "%s", text); return 1; }
+static int failing_remove(void *user, const char *path, int recursive) { (void)user; (void)path; (void)recursive; errno = fake_rename_errno; return -1; }
+
+static void deleting(void) {
+    BreadApp *app = fresh();
+    mkdirs("userdata/documents/del/full/deeper"); put("userdata/documents/del/full/deeper/x.txt", "x");
+    put("userdata/documents/del/full/y.txt", "y"); put("userdata/documents/del/a.txt", "a"); put("userdata/documents/del/b.txt", "b");
+    char dir[800]; snprintf(dir, sizeof dir, "%s/del", documents_path);
+    BreadPick r = request(BREAD_PICK_OPEN); r.flags = BREAD_PICK_MANAGE; r.start = dir;
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    /* The question, the cursor on it; cancel and Exit: the list again on its first row, "canceled". */
+    focus(app, "b.txt");
+    menu(app); choose(app, MENU, "Mess_CommandDeleteFileFolder");
+    assert(fake_current == QUESTION && !strcmp(fake(QUESTION)->text, "Mess_ConfirmDeletionQuestion") &&
+           !strcmp(shown(QUESTION), "[Mess_Confirm]|Mess_Cancel") && fake(QUESTION)->parent == 40);
+    send(app, BRT_EVENT_ANSWERED, QUESTION, 0, 0);
+    dismiss(app, "Mess_Canceled"); expect_rows(40, "[" FOLDER "full]|a.txt|b.txt|Mess_GoToParent");
+    assert(seen_count == 0 && slurp("userdata/documents/del/b.txt"));
+    /* Ok: deleted, BREAD_EVENT_FILE, "deleted" spoken, the first row. */
+    focus(app, "b.txt"); send(app, BRT_EVENT_KEY, 40, 0, 0xF876); assert(fake_current == QUESTION);
+    send(app, BRT_EVENT_ANSWERED, QUESTION, 0, 1);
+    assert(seen_count == 1 && seen[0].kind == BREAD_EVENT_FILE && seen[0].row == BREAD_FILE_DELETED);
+    char from[900], to[900], want[900]; snprintf(want, sizeof want, "%s/b.txt", dir);
+    assert(bread_app_file_change(app, 40, from, sizeof from, to, sizeof to) == BREAD_FILE_DELETED && !strcmp(from, want) && !*to);
+    assert(!slurp("userdata/documents/del/b.txt") && !strcmp(fake_said, "deleted") && fake_current == 40);
+    expect_rows(40, "[" FOLDER "full]|a.txt|Mess_GoToParent");
+    /* A folder, with everything in it. */
+    focus(app, "full"); send(app, BRT_EVENT_KEY, 40, 0, 0xF876); send(app, BRT_EVENT_ANSWERED, QUESTION, 0, 1);
+    assert(seen_count == 1 && entries_in("userdata/documents/del") == 1);
+    expect_rows(40, "[a.txt]|Mess_GoToParent");
+    /* Failing: "write protected" for EROFS, else "error". */
+    platform.remove = failing_remove;
+    fake_rename_errno = EROFS; send(app, BRT_EVENT_KEY, 40, 0, 0xF876); send(app, BRT_EVENT_ANSWERED, QUESTION, 0, 1);
+    dismiss(app, "Mess_ReadOnly");
+    fake_rename_errno = EACCES; send(app, BRT_EVENT_KEY, 40, 0, 0xF876); send(app, BRT_EVENT_ANSWERED, QUESTION, 0, 1);
+    dismiss(app, "Mess_Error"); assert(seen_count == 0 && slurp("userdata/documents/del/a.txt"));
+    platform.remove = NULL;
+    /* Not on "go to parent"; not on a read-only medium (no question). */
+    int invalid = fake_feedback[8];
+    focus(app, "Mess_GoToParent"); send(app, BRT_EVENT_KEY, 40, 0, 0xF876); assert(fake_feedback[8] == invalid + 1);
+    fake_devices = usb_xml;
+    send(app, BRT_EVENT_KEY, 40, 0, 0xF819); choose(app, DIALOG, "Mess_USB");
+    focus(app, "one.txt"); send(app, BRT_EVENT_KEY, 40, 0, 0xF876); dismiss(app, "Mess_ReadOnly");
+    assert(fake_current == 40 && !fake(QUESTION));
+    assert(bread_app_pop(app, 40) == 0); no_fakes_left();
+    fake_devices = "<ExternDevice></ExternDevice>";
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     snprintf(root, sizeof root, "%s", argv[1]);
@@ -1076,6 +1125,7 @@ int main(int argc, char **argv) {
     managing_menu();
     information();
     renaming();
+    deleting();
     puts("app picker tests passed");
     return 0;
 }

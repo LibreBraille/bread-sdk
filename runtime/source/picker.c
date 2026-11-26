@@ -26,9 +26,13 @@ static int lower(int c){return c>='A'&&c<='Z'?c+32:c;}
 #if defined(__arm__)&&defined(__GLIBC__)
 extern int old_xstat(int,const char*,struct stat*);
 __asm__(".symver old_xstat,__xstat@GLIBC_2.4");
+extern int old_lxstat(int,const char*,struct stat*);
+__asm__(".symver old_lxstat,__lxstat@GLIBC_2.4");
+static int file_lstat(const char *path,struct stat *s){return old_lxstat(3,path,s);}
 static int file_stat(const char *path,struct stat *s){return old_xstat(3,path,s);}  /* _STAT_VER_LINUX */
 #else
 static int file_stat(const char *path,struct stat *s){return stat(path,s);}
+static int file_lstat(const char *path,struct stat *s){return lstat(path,s);}
 #endif
 
 /* THE RUNTIME'S PLATFORM: POSIX, and the native runtime for the firmware's parts. */
@@ -337,7 +341,7 @@ int bread_picker_alias(const BreadPickPlatform *p,const char *path,char *buffer,
 enum{ENTRY_ROWS=16382,WAIT_ABOVE=2000,LAYERS=8,MESSAGE_MS=5000};
 enum{ROW_PARENT=0xFFFFFFF0u,ROW_SELECT=0xFFFFFFF1u,ROW_MEDIUM=0x80000000u};
 enum{ID_CHOOSER=BREAD_PICKER_FIRST_ID,ID_MENU,ID_DIALOG,ID_QUESTION,ID_INFO,ID_MESSAGE,ID_WAIT};
-enum{L_WAIT=1,L_MESSAGE,L_MENU,L_SORT,L_DRIVE,L_INFO,L_RENAME,L_RENAME_OVERWRITE};
+enum{L_WAIT=1,L_MESSAGE,L_MENU,L_SORT,L_DRIVE,L_INFO,L_RENAME,L_RENAME_OVERWRITE,L_DELETE};
 typedef struct {uint32_t id,parent;int kind,then;} Layer;
 typedef struct {
  uint32_t id;int folders,at_list,medium;
@@ -861,12 +865,50 @@ static int renamed(BreadPicker *pk,Browser *b,BreadEvent *out){
  }
  return do_rename(pk,b,to,out);
 }
+/* DELETE: the firmware's question, cursor on it; a folder goes with everything in it. */
+static int remove_tree(const char *path){
+ struct stat s;
+ if(file_lstat(path,&s))return -1;
+ if(!S_ISDIR(s.st_mode))return unlink(path);
+ DIR *d=opendir(path);if(!d)return -1;
+ struct dirent *e;int result=0;
+ while(!result&&(e=readdir(d))){
+  if(!strcmp(e->d_name,".")||!strcmp(e->d_name,".."))continue;
+  char *child=join(path,e->d_name);if(!child){errno=ENOMEM;result=-1;break;}
+  result=remove_tree(child);free(child);
+ }
+ int saved=errno;closedir(d);
+ if(result){errno=saved;return -1;}
+ return rmdir(path);
+}
+static void delete_entry(BreadPicker *pk,Browser *b,const BreadPickEntry *e){
+ if(read_only(b,b->dir)){message(pk,b->id,"Mess_ReadOnly",THEN_NONE);return;}
+ free(pk->from);pk->from=join(b->dir,e->name);pk->from_dir=e->is_dir;
+ if(!pk->from){fprintf(stderr,"bread picker: out of memory\n");return;}
+ push_layer(pk,ID_QUESTION,b->id,L_DELETE,0,
+  brt_create_question(pk->native,ID_QUESTION,b->id,"Mess_ConfirmDeletionQuestion","Mess_Confirm","Mess_Cancel",0));
+}
+static int deleted(BreadPicker *pk,Browser *b,int confirmed,BreadEvent *out){
+ if(!confirmed){relist(pk,b,NULL);message(pk,b->id,"Mess_Canceled",THEN_NONE);return 0;}
+ const BreadPickPlatform *p=pk->p;
+ int result=p->remove?p->remove(p->user,pk->from,pk->from_dir):pk->from_dir?remove_tree(pk->from):unlink(pk->from);
+ if(result){
+  int saved=errno;
+  fprintf(stderr,"bread picker: delete %s: %s\n",pk->from,strerror(saved));
+  message(pk,b->id,saved==EROFS?"Mess_ReadOnly":"Mess_Error",THEN_NONE);return 0;
+ }
+ relist(pk,b,NULL);
+ char text[256];
+ if(translate(p,"Mess_Deleted",0,text,sizeof text)>=0&&brt_say(pk->native,text)<0)fprintf(stderr,"bread picker: %s\n",brt_error());
+ return changed(pk,BREAD_FILE_DELETED,pk->from,NULL,out);
+}
 static int entry_action(BreadPicker *pk,Browser *b,int action){
  BreadPickEntry *e=target(pk,b);
  if(!e){if(brt_feedback(pk->native,8)<0)fprintf(stderr,"bread picker: %s\n",brt_error());return 0;}
  switch(action){
   case M_INFO:info(pk,b,e);return 0;
   case M_RENAME:rename_entry(pk,b,e);return 0;
+  case M_DELETE:delete_entry(pk,b,e);return 0;
   default:if(brt_feedback(pk->native,8)<0)fprintf(stderr,"bread picker: %s\n",brt_error());return 0;
  }
 }
@@ -880,6 +922,7 @@ static int layer_done(BreadPicker *pk,const Layer *l,const BrtEvent *e,BreadEven
    if(l->then==THEN_RENAME)rename_dialog(pk,b,pk->typed?pk->typed:"");
    return 0;
   case L_RENAME:return answered&&e->value==1&&pk->typed?renamed(pk,b,out):0;
+  case L_DELETE:return deleted(pk,b,answered&&e->value==1,out);
   case L_RENAME_OVERWRITE:
    if(answered&&e->value==1&&pk->to)return do_rename(pk,b,pk->to,out);
    rename_dialog(pk,b,pk->typed?pk->typed:"");return 0;
