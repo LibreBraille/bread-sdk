@@ -17,6 +17,9 @@ struct BreadApp {
  /* Display serials (brt_frame_serial) of the keys behind pending[] and queued, and of the input
   * bread_app_poll returned last. */
  uint64_t pending_frame,queued_frame,input_frame;
+ /* bread_app_lost: inputs this file dropped since the app last asked, and the native count
+  * (brt_lost) it had then. seen_overflows: the native recovered-overflow count last reported. */
+ uint64_t lost,native_lost_seen,seen_overflows;
  /* Set by the first bread_app_translation_revision: report a state change when the firmware's
   * translation revision moves from seen_revision. */
  int watch_revision;uint32_t seen_revision;
@@ -121,6 +124,7 @@ int bread_app_surface(BreadApp *self,uint64_t id,unsigned flags){
  BrtSurfaceOptions options={flags};int result=brt_set_surface(self->native,&options);
  if(result<0){error(brt_error());return -1;}
  if(result>0)return result;
+ self->lost+=self->pending_count-self->pending_read+(self->has_queued?1:0);
  self->pending_read=self->pending_count=0;self->has_queued=0;
  self->stack[0].flags=SURFACE_SCREEN|flags;
  self->view_id=id;self->flags=flags;self->has_view=1;return result;
@@ -217,6 +221,7 @@ static void take(BreadApp *self,const BrtEvent *e){
   for(size_t k=0;k<self->event_count&&drop<0;k++)if(queued(self,k)->kind==BREAD_EVENT_KEY)drop=(long)k;
   if(drop>=0||out.kind==BREAD_EVENT_KEY){
    if(!self->events_dropped++)fprintf(stderr,"bread app: widget event queue full; dropping cursor moves and keys\n");
+   self->lost++;
    if(drop<0)return;
    memmove(queued(self,(size_t)drop),queued(self,(size_t)drop+1),(self->event_count-(size_t)drop-1)*sizeof *self->events);
    self->event_count--;
@@ -225,7 +230,7 @@ static void take(BreadApp *self,const BrtEvent *e){
  if(self->event_count==self->event_cap){
   size_t cap=self->event_cap?self->event_cap*2:64;
   BreadEvent *grown=realloc(self->events,cap*sizeof *grown);
-  if(!grown){fprintf(stderr,"bread app: out of memory; widget event lost\n");return;}
+  if(!grown){fprintf(stderr,"bread app: out of memory; widget event lost\n");self->lost++;return;}
   self->events=grown;self->event_cap=cap;
  }
  *queued(self,self->event_count++)=out;
@@ -253,8 +258,8 @@ static int decode_text(BreadApp *self,BrtInput *input,const BrtState *state,uint
  if(surface_flags(self,state->current)&BRT_RAW_CELLS){input->value=cell;return 1;}
  if(!dots){input->value=' ';return 1;}
  if(dots==0x80||dots==0x40){input->kind=BRT_INPUT_COMMAND;input->command=dots==0x80?BRT_COMMAND_SELECT:BRT_COMMAND_BACKSPACE;return 1;}
- uint32_t chars[32];int count=bread_translation_backward(self->translation,dots,chars,32);if(count<=0)return 0;
- BrtState after;if(brt_state(self->native,&after)||!after.focused||!after.surface_current||after.focus_epoch!=state->focus_epoch)return 0;
+ uint32_t chars[32];int count=bread_translation_backward(self->translation,dots,chars,32);if(count<=0){self->lost++;return 0;}
+ BrtState after;if(brt_state(self->native,&after)||!after.focused||!after.surface_current||after.focus_epoch!=state->focus_epoch){self->lost++;return 0;}
  input->generation=after.generation;
  self->pending_read=0;self->pending_count=(size_t)count;self->pending_epoch=state->focus_epoch;self->pending_frame=frame;
  for(int i=0;i<count;i++){self->pending[i]=*input;self->pending[i].value=chars[i];}
@@ -276,14 +281,18 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
  if(gather(self,0)<0){error(brt_error());return -1;}
  BrtState state;
  if(brt_state(self->native,&state))return -1;
- if(ready&&input->focus_epoch!=state.focus_epoch)ready=0;
- if(self->has_queued&&(!state.focused||!state.surface_current||state.focus_epoch!=self->queued_epoch))self->has_queued=0;
- if(!state.focused||!state.surface_current||state.focus_epoch!=self->pending_epoch)self->pending_read=self->pending_count=0;
- /* Opt-in state change: the translation revision (watch_revision). */
- uint32_t revision=0;
+ if(ready&&input->focus_epoch!=state.focus_epoch){ready=0;self->lost++;}
+ if(self->has_queued&&(!state.focused||!state.surface_current||state.focus_epoch!=self->queued_epoch)){self->has_queued=0;self->lost++;}
+ if(!state.focused||!state.surface_current||state.focus_epoch!=self->pending_epoch){
+  self->lost+=self->pending_count-self->pending_read;self->pending_read=self->pending_count=0;
+ }
+ /* Opt-in state changes: the translation revision (watch_revision) and a recovered input-queue
+  * overflow (BRT_RECOVER_OVERFLOW, the only source of native overflows that are not fatal). */
+ uint32_t revision=0;uint64_t native_lost,overflows=self->seen_overflows;
  int revised=self->watch_revision&&!brt_translation_revision(self->native,&revision)&&revision!=self->seen_revision;
+ if(brt_lost(self->native,&native_lost,&overflows))overflows=self->seen_overflows;
  int changed=state.focus_epoch!=self->seen_epoch||state.focused!=self->seen_focused||state.root_current!=self->seen_root||
-    state.surface_current!=self->seen_surface||state.current!=self->seen_current||revised;
+    state.surface_current!=self->seen_surface||state.current!=self->seen_current||revised||overflows!=self->seen_overflows;
  /* Report a state change only once the firmware has settled (no native callback in flight, no focus
   * transition), which is when the app can draw. Reported earlier, an app that draws on STATE would
   * be refused by bread_app_present and never told again. Until then, keep the change and any key
@@ -294,13 +303,14 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
  }
  if(changed){
   self->seen_epoch=state.focus_epoch;self->seen_focused=state.focused;self->seen_root=state.root_current;
-  self->seen_surface=state.surface_current;self->seen_current=state.current;
+  self->seen_surface=state.surface_current;self->seen_current=state.current;self->seen_overflows=overflows;
   if(revised)self->seen_revision=revision;
   if(ready&&state.focused&&state.surface_current){self->queued=*input;self->queued_epoch=state.focus_epoch;self->queued_frame=frame;self->has_queued=1;}
+  else if(ready)self->lost++;
   self->input_frame=0;
   *input=(BrtInput){.kind=BRT_INPUT_STATE,.generation=state.generation,.focus_epoch=state.focus_epoch};return 1;
  }
- if(!state.focused||!state.surface_current)return 0;
+ if(!state.focused||!state.surface_current){if(ready)self->lost++;return 0;}
  if(state.native_depth||state.focus_transition){
   if(ready){self->queued=*input;self->queued_epoch=input->focus_epoch;self->queued_frame=frame;self->has_queued=1;}
   return 0;
@@ -361,6 +371,11 @@ uint64_t bread_app_frame_serial(BreadApp *self){
  uint64_t frame=0;if(self&&brt_frame_serial(self->native,&frame))frame=0;return frame;
 }
 uint64_t bread_app_input_frame(BreadApp *self){return self?self->input_frame:0;}
+uint64_t bread_app_lost(BreadApp *self){
+ if(!self)return 0;
+ uint64_t native=self->native_lost_seen;if(brt_lost(self->native,&native,NULL))native=self->native_lost_seen;
+ uint64_t lost=native-self->native_lost_seen+self->lost;self->native_lost_seen=native;self->lost=0;return lost;
+}
 int bread_app_speak(BreadApp *self,const char *text){
  if(!self||!text){error("invalid speech");return -1;}
  int result=brt_say(self->native,text);if(result<0)error(brt_error());return result;
@@ -404,7 +419,7 @@ int bread_app_push(BreadApp *self,uint32_t screen,unsigned flags){
 }
 int bread_app_push_surface(BreadApp *self,uint32_t screen,unsigned flags){
  if(!room(self))return -1;
- if(flags&~63u){error("invalid surface flags");return -1;}
+ if(flags&~127u){error("invalid surface flags");return -1;}
  return over(self,screen,SURFACE_SCREEN|flags,brt_create_surface(self->native,screen,top(self),flags));
 }
 int bread_app_message(BreadApp *self,uint32_t screen,const char *text,unsigned timeout_ms,int feedback){

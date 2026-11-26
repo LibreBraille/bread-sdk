@@ -135,7 +135,7 @@ int main(void) {
     /* A pushed surface types by its own flags, whatever the root's. */
     assert(bread_app_surface(app, 1, BRT_RAW_TERMINAL) == 0);
     assert(bread_app_push_surface(app, 5, 256) == -1 && !strcmp(bread_app_error(), "invalid surface flags"));
-    assert(bread_app_push_surface(app, 5, BRT_RAW_CELLS) == 0);
+    assert(bread_app_push_surface(app, 5, BRT_RAW_CELLS | BRT_RECOVER_OVERFLOW) == 0);
     fake_state.current = 5; fake_state.root_current = 0; fake_state.focus_epoch = 4;
     in = next(app); assert(in.kind == BRT_INPUT_STATE);
     press(0x2801);
@@ -206,6 +206,44 @@ int main(void) {
     fake_state.native_depth = 0;
     in = next(app); assert(in.kind == BRT_INPUT_STATE);
     none(app);
+
+    /* Lost input: the native count, and what app.c drops itself, since the app last asked. */
+    app = fresh();
+    assert(bread_app_lost(app) == 0);
+    native_lost = 5;
+    press(0x2801); keys[0].input.focus_epoch = 2;    /* pressed before a focus change */
+    none(app);
+    press(0x283e);                                   /* a cell with no text */
+    none(app);
+    assert(bread_app_lost(app) == 7 && bread_app_lost(app) == 0);
+    /* The rest of a cell's text, and a key kept back while a native callback ran, are counted
+       when bread_app_surface changes the view under them. */
+    press(0x283f);
+    in = next(app); assert(in.value == 'a');
+    assert(bread_app_surface(app, 2, BRT_RAW_TERMINAL) == 0);
+    assert(bread_app_lost(app) == 1);
+    fake_state.native_depth = 1; press(0x2801);
+    none(app);
+    fake_state.native_depth = 0;
+    assert(bread_app_surface(app, 3, BRT_RAW_TERMINAL) == 0);
+    assert(bread_app_lost(app) == 1);
+    /* The same view again changes nothing and loses nothing. */
+    press(0x2801);
+    assert(bread_app_surface(app, 3, BRT_RAW_TERMINAL) == 0);
+    in = next(app); assert(in.value == 'a' && bread_app_lost(app) == 0);
+    /* A key that arrives while the app is in the background is lost too. */
+    fake_state.focused = 0; fake_state.focus_epoch = 4;
+    in = next(app); assert(in.kind == BRT_INPUT_STATE);
+    press(0x2801); keys[0].input.focus_epoch = 4;
+    none(app);
+    assert(bread_app_lost(app) == 1);
+
+    /* A recovered overflow (BRT_RECOVER_OVERFLOW) is a state change; nothing else is lost twice. */
+    app = fresh();
+    native_overflows = 1; native_lost = 129;
+    in = next(app); assert(in.kind == BRT_INPUT_STATE);
+    none(app);
+    assert(bread_app_lost(app) == 129);
 
     /* Back-translating cells uses the display table unless asked for computer braille, and a
        buffer too small names the size needed. */

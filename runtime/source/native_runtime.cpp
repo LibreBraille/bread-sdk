@@ -410,8 +410,10 @@ struct BrtRuntime {
     bool input_overflow = false;
     uint64_t display_serial = 0;    // frames brt_surface_write has written (ui_mutex)
     uint64_t input_frame = 0;       // display_serial of the input brt_poll_input returned last
-    /* Discard the unread surface inputs. Caller holds ui_mutex. */
-    void drop_inputs() { inputs.clear(); input_frames.clear(); }
+    uint64_t inputs_lost = 0, overflows = 0;  // ui_mutex; see brt_lost
+    uint64_t events_lost = 0;       // widget events dropped by report() (activated_mutex)
+    /* Discard the unread surface inputs, counting them. Caller holds ui_mutex. */
+    void drop_inputs() { inputs_lost += inputs.size(); inputs.clear(); input_frames.clear(); }
     bool surface = false;
     unsigned surface_flags = 0;
     uint64_t surface_epoch = 0;
@@ -578,13 +580,19 @@ struct BrtRuntime {
             input.kind=BRT_INPUT_COMMAND; input.command=BRT_COMMAND_DISMISS;
         }
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        if (epoch != surface_epoch) ++inputs_lost;   // pressed before a focus, screen or surface change
         if (closing || !focused || focus_transition || epoch != surface_epoch) return false;
         /* Losing even one character can turn a terminal command into another
          * command. Latch the fault until this runtime is destroyed; consuming
-         * subsequent keys also prevents native fallback from acting on them. */
-        if (input_overflow) return true;
+         * subsequent keys also prevents native fallback from acting on them.
+         * BRT_RECOVER_OVERFLOW instead empties the queue, counts it and starts
+         * a new surface epoch, which the SDK reports as a state change. */
+        if (input_overflow) { ++inputs_lost; return true; }
         if (inputs.size() == 128) {
-            drop_inputs(); input_overflow = true; return true;
+            drop_inputs(); ++inputs_lost;
+            if (flags & BRT_RECOVER_OVERFLOW) { ++overflows; ++surface_epoch; ++generation; }
+            else input_overflow = true;
+            return true;
         }
         input.focus_epoch=focus_epoch;inputs.push_back(input);input_frames.push_back(display_serial); return true;
     }
@@ -992,6 +1000,7 @@ struct BrtRuntime {
             if (old == events.end())
                 old = std::find_if(events.begin(), events.end(), [](const BrtEvent &e) { return e.kind == BRT_EVENT_KEY; });
             bool drop = old != events.end() || event.kind == BRT_EVENT_KEY || events.size() >= 4096;
+            if (drop) ++events_lost;
             if (drop && !events_dropped++)
                 std::fputs("native host: event queue full; dropping cursor moves and keys\n", stderr);
             if (old != events.end()) events.erase(old);
@@ -2899,7 +2908,7 @@ extern "C" int brt_create_container(BrtRuntime *self, uint32_t id, uint32_t pare
 }
 extern "C" int brt_create_surface(BrtRuntime *self, uint32_t id, uint32_t parent, unsigned flags) {
     try {
-        error.clear(); if (!self || (flags & ~63u)) throw std::runtime_error("invalid surface");
+        error.clear(); if (!self || (flags & ~127u)) throw std::runtime_error("invalid surface");
         self->check();
         return create_container(self, id, ContainerKind::Surface, parent, [self, id, parent, flags](uint64_t serial) {
             self->create_surface_now(serial, id, parent, flags);
@@ -3392,7 +3401,7 @@ extern "C" int brt_poll_event(BrtRuntime *self, int milliseconds, BrtEvent *even
 }
 extern "C" int brt_set_surface(BrtRuntime *self, const BrtSurfaceOptions *options) {
     try {
-        error.clear(); if (!self || !options || (options->flags & ~63u)) throw std::runtime_error("invalid surface options");
+        error.clear(); if (!self || !options || (options->flags & ~127u)) throw std::runtime_error("invalid surface options");
         self->check(); std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
         self->surface=true; self->surface_flags=options->flags;
         self->surface_current=self->surface_native(self->current);
@@ -3450,6 +3459,16 @@ extern "C" int brt_input_frame(BrtRuntime *self, uint64_t *frame) {
         error.clear(); if (!self || !frame) throw std::runtime_error("invalid frame serial");
         self->check(); std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
         *frame=self->input_frame; return 0;
+    } catch (const std::exception &e) { error=e.what(); return -1; }
+}
+extern "C" int brt_lost(BrtRuntime *self, uint64_t *lost, uint64_t *overflows) {
+    try {
+        error.clear(); if (!self || !lost) throw std::runtime_error("invalid loss count");
+        self->check();
+        uint64_t inputs, events;
+        { std::lock_guard<std::recursive_mutex> lock(self->ui_mutex); inputs=self->inputs_lost; if (overflows) *overflows=self->overflows; }
+        { std::lock_guard<std::mutex> lock(self->activated_mutex); events=self->events_lost; }
+        *lost=inputs+events; return 0;
     } catch (const std::exception &e) { error=e.what(); return -1; }
 }
 /* Speak TEXT with the firmware's own speech, interrupting what it is saying (INTERRUPT) or after it,

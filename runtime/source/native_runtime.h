@@ -12,16 +12,18 @@ typedef struct { uint32_t id; const char *label; } BrtRow;
 typedef struct { uint64_t generation; int focused; int root_current;
     unsigned native_depth, focus_transition; uint64_t focus_epoch;
     int surface_current; uint32_t current; } BrtState;
-/* BRT_RAW_CELLS and BRT_EDIT_KEYS are opt-in additions; older
- * runtimes refuse them with -1, so setting one also probes for it.
+/* BRT_RAW_CELLS, BRT_EDIT_KEYS and BRT_RECOVER_OVERFLOW are opt-in additions;
+ * older runtimes refuse them with -1, so setting one also probes for it.
  *   BRT_RAW_CELLS         typed braille cells reach the app untranslated (see bread_app_poll in
  *                         app.h); the native layer delivers them as it always does.
  *   BRT_EDIT_KEYS         with BRT_EDITING: a key the EditPrompt keymap binds to anything but
  *                         BackSpace, DeleteChar, Tab, Enter, BrailleSpace or QwertySpace stays RAW
  *                         (so BRT_RAW_TERMINAL delivers it) instead of being resolved as a
- *                         Container, Prompt or BasicAction command. Ignored without BRT_EDITING. */
+ *                         Container, Prompt or BasicAction command. Ignored without BRT_EDITING.
+ *   BRT_RECOVER_OVERFLOW  a full input queue (128 unread keys) is emptied and counted
+ *                         (brt_lost) instead of failing every later poll. */
 enum BrtSurfaceFlags { BRT_CAN_BACK=1, BRT_DISMISS_ANY=2, BRT_RAW_TERMINAL=4, BRT_EDITING=8,
-    BRT_RAW_CELLS=16, BRT_EDIT_KEYS=32 };
+    BRT_RAW_CELLS=16, BRT_EDIT_KEYS=32, BRT_RECOVER_OVERFLOW=64 };
 typedef struct { unsigned flags; } BrtSurfaceOptions;
 enum BrtInputKind { BRT_INPUT_COMMAND=1, BRT_INPUT_TEXT=2, BRT_INPUT_RAW=3, BRT_INPUT_STATE=4,
     BRT_INPUT_ROUTE=5 };
@@ -389,6 +391,11 @@ int brt_surface_write(BrtRuntime *, uint64_t lease, const uint8_t *cells, size_t
  * returned was pressed (0 before any input). 0, or -1. */
 int brt_frame_serial(BrtRuntime *, uint64_t *frame);
 int brt_input_frame(BrtRuntime *, uint64_t *frame);
+/* Inputs lost since the runtime was created: surface keys discarded unread (a focus, screen or
+ * surface change, a key classified while one happened, a full queue) and widget events dropped
+ * from a full event queue. OVERFLOWS (may be NULL) counts full surface queues recovered under
+ * BRT_RECOVER_OVERFLOW. Both only grow. 0, or -1. */
+int brt_lost(BrtRuntime *, uint64_t *lost, uint64_t *overflows);
 int brt_speak(BrtRuntime *, uint64_t lease, const char *text);
 /* Speak TEXT now, interrupting the firmware's speech, while any of the app's containers is current
  * in the foreground (not only a surface): 1 spoken, 0 not now (in the background, during a

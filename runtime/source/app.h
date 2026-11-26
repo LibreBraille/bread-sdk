@@ -68,6 +68,11 @@ int bread_app_present(BreadApp *,const BreadAppFrame *,size_t *extent,size_t *oc
  * one it mapped. */
 uint64_t bread_app_frame_serial(BreadApp *);
 uint64_t bread_app_input_frame(BreadApp *);
+/* Inputs and widget events dropped since the app last asked (0 at first since bread_app_open):
+ * keys typed during a focus, screen or surface change, keys left unread when bread_app_surface
+ * changed the view, a full surface queue, a typed cell that could not be back-translated, and
+ * cursor moves and keys dropped past the widget event limit. Reading clears it. */
+uint64_t bread_app_lost(BreadApp *);
 /* The firmware's translation revision into REVISION: it changes when the braille table, grade or
  * language does, and on other display-profile changes. 0, or -1 (bread_app_error). The first call
  * also opts in: from then on bread_app_poll reports a BRT_INPUT_STATE when the revision changes,
@@ -114,8 +119,8 @@ int bread_app_push(BreadApp *,uint32_t screen,unsigned flags);
 /* A surface screen: the app draws it with bread_app_present and gets its keys from bread_app_poll,
  * as on a surface root, while it is the top screen; it has no rows or widgets. FLAGS are
  * BrtSurfaceFlags (BRT_CAN_BACK, BRT_DISMISS_ANY, BRT_RAW_TERMINAL, BRT_EDITING; also
- * BRT_RAW_CELLS, BRT_EDIT_KEYS, which older runtimes refuse with
- * -1), fixed for the screen's life. Exit closes it
+ * BRT_RAW_CELLS, BRT_EDIT_KEYS, BRT_RECOVER_OVERFLOW, which older
+ * runtimes refuse with -1), fixed for the screen's life. Exit closes it
  * (BREAD_EVENT_CLOSED) unless BRT_CAN_BACK makes Exit a BRT_COMMAND_BACK input for the app. A
  * state change (BRT_INPUT_STATE) from bread_app_poll means draw the top screen again. */
 int bread_app_push_surface(BreadApp *,uint32_t screen,unsigned flags);

@@ -59,6 +59,7 @@ int brt_poll_event(BrtRuntime *r, int ms, BrtEvent *e) {
     *e = queued_events[0]; memmove(queued_events, queued_events + 1, --queued_count * sizeof *e); return 1;
 }
 int brt_state(BrtRuntime *r, BrtState *s) { (void)r; memset(s, 0, sizeof *s); s->focused = 1; s->root_current = 1; return 0; }
+int brt_lost(BrtRuntime *r, uint64_t *lost, uint64_t *overflows) { (void)r; *lost = 0; if (overflows) *overflows = 0; return 0; }
 static int opened_activity;
 BrtRuntime *brt_open(const char *d, const char *n, int activity) {
     (void)d; (void)n; opened_activity = activity; fake_error = "no native runtime here"; return NULL;
