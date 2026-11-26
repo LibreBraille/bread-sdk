@@ -43,6 +43,34 @@ static bool firmware_handles = true, firmware_exits, firmware_closes;
 static void *fake_current;
 static void *parent_of_doc;
 static int cursor = 42;
+/* The document's content, as the firmware keeps it: wide text, the cursor, the display start. */
+static std::wstring text_model;
+static unsigned display_model;
+static int set_calls, position_calls;
+static unsigned last_display, last_cursor;
+static std::wstring from_utf8(const std::string &s) {   // valid UTF-8 only, as the runtime checks it
+    std::wstring out;
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = s[i]; unsigned n = c < 0x80 ? 0 : c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+        uint32_t v = n ? c & (0x3f >> n) : c;
+        for (unsigned k = 1; k <= n; ++k) v = v << 6 | (s[i + k] & 0x3f);
+        out += static_cast<wchar_t>(v); i += n + 1;
+    }
+    return out;
+}
+extern "C" bool fake_set_content(void *, const std::string &)
+    __asm__("_ZN8Document18setDocumentContentERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
+extern "C" bool fake_set_content(void *, const std::string &utf8) {
+    ++set_calls; text_model = from_utf8(utf8); cursor = 0; display_model = 0; return true;
+}
+extern "C" std::wstring fake_get_content(void *) __asm__("_ZN8Document18getDocumentContentB5cxx11Ev");
+extern "C" std::wstring fake_get_content(void *) { return text_model; }
+extern "C" void fake_set_position(void *, unsigned, unsigned) __asm__("_ZN8Document13setDisplayPosEjj");
+extern "C" void fake_set_position(void *, unsigned display, unsigned at) {
+    ++position_calls; last_display = display; last_cursor = at;
+    if (at != UINT_MAX) cursor = static_cast<int>(std::min<size_t>(at, text_model.size()));
+    if (display != UINT_MAX) display_model = display;
+}
 static std::function<void()> &exit_function(void *doc) {
     return *reinterpret_cast<std::function<void()>*>(static_cast<char*>(doc) + host.doc_exit);
 }
@@ -154,6 +182,7 @@ int main() {
     rt.current_container = current_of; fake_current = &root_native;
     rt.combination_ctor = copy_combo; rt.combination_destroy = no_destroy; rt.command = keymap;
     rt.create_doc_now(5, 70, 0, 0);
+    rt.projected_containers.push_back({5, 70, K::Doc, 0, {}});
     assert(rt.nodes.size() == 2);
     auto doc = rt.nodes.back();
     void *native = doc->native.get();
@@ -210,6 +239,40 @@ int main() {
     assert(BrtRuntime::doc_key(native, press(0x2803)) && key_calls == 4 && rt.events.size() == 1 &&
            rt.events[0].kind == BRT_EVENT_KEY && rt.events[0].value == 0x2803);
     firmware_handles = true; doc->key_flags = 0; rt.events.clear();
+
+    // 8. Whole text: UTF-8 in (strictly checked) and out, the cursor and the display.
+    const std::string sample = "a\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\nz";       // a é € 😀 \n z: 6 code points
+    assert(brt_doc_set_text(&rt, 70, sample.data(), sample.size(), 0, SIZE_MAX) == 0);
+    assert(set_calls == 1 && position_calls == 0 && text_model.size() == 6 && text_model[3] == 0x1F600);
+    size_t size = 0;
+    char *back = brt_doc_text(&rt, 70, &size);
+    assert(back && size == sample.size() && !std::memcmp(back, sample.data(), size) && !back[size]);
+    std::free(back);
+    assert(brt_doc_set_text(&rt, 70, sample.data(), sample.size(), 4, SIZE_MAX) == 0);
+    assert(position_calls == 1 && last_cursor == 4 && last_display == UINT_MAX && cursor == 4);
+    assert(brt_doc_set_text(&rt, 70, sample.data(), sample.size(), 99, 2) == 0);   // clamped to the text
+    assert(last_cursor == 6 && last_display == 2);
+    assert(brt_doc_set_text(&rt, 70, sample.data(), sample.size(), SIZE_MAX, SIZE_MAX) == 0 && last_cursor == 6);
+    const char *invalid[] = {"\xc3", "\xc0\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\x80", "\xe2\x82"};
+    for (const char *bad : invalid) {
+        assert(brt_doc_set_text(&rt, 70, bad, std::strlen(bad), 0, SIZE_MAX) == -1);
+        assert(std::string(brt_error()) == "document text is not valid UTF-8");
+    }
+    assert(brt_doc_set_text(&rt, 70, "a\0b", 3, 0, SIZE_MAX) == -1);           // no NUL
+    assert(set_calls == 4 && text_model.size() == 6);                          // nothing set by a refusal
+    assert(brt_doc_set_text(&rt, 70, nullptr, 0, 0, SIZE_MAX) == 0 && text_model.empty());
+    back = brt_doc_text(&rt, 70, nullptr);
+    assert(back && !*back); std::free(back);
+    assert(brt_doc_set_text(&rt, 70, nullptr, 1, 0, SIZE_MAX) == -1);
+    assert(!brt_doc_text(&rt, 0, &size) && std::string(brt_error()) == "not a document");
+    assert(!brt_doc_text(&rt, 99, &size) && std::string(brt_error()) == "unknown container id");
+    // A document requested while a key is in flight is built at the next poll: busy until then.
+    rt.native_depth = 1;
+    assert(brt_create_doc(&rt, 72, 0, 0) == 1);
+    assert(!brt_doc_text(&rt, 72, &size) && std::string(brt_error()) == "document busy");
+    assert(brt_destroy_container(&rt, 72) == 1);
+    rt.pending.clear(); rt.native_depth = 0;
+    assert(!brt_doc_text(&rt, 72, &size) && std::string(brt_error()) == "unknown container id");
 
     // 6. Focus: the firmware's onFocus, then edit mode again if it was left.
     prompt[prompt_edit()] = 0;

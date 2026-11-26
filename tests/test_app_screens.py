@@ -36,6 +36,10 @@ int brt_create_message(BrtRuntime *r, uint32_t id, uint32_t parent, const char *
     (void)r; (void)t; (void)ms; (void)fb; return create(id, parent);
 }
 int brt_create_doc(BrtRuntime *r, uint32_t id, uint32_t parent, unsigned flags) { (void)r; (void)flags; return create(id, parent); }
+char *brt_doc_text(BrtRuntime *r, uint32_t id, size_t *size) {
+    (void)r; if (find(id) < 0) { fake_error = "unknown container id"; return NULL; }
+    char *text = malloc(6); memcpy(text, "hello", 6); if (size) *size = 5; return text;
+}
 int brt_show_container(BrtRuntime *r, uint32_t id) { (void)r; return find(id) >= 0 || id == 0 ? 0 : -1; }
 int brt_destroy_container(BrtRuntime *r, uint32_t id) {
     (void)r; int i = find(id);
@@ -184,6 +188,9 @@ int main(void) {
     assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_MENU && e.screen == 30);
     assert(bread_app_event(app, &e) == 0 && bread_app_top(app) == 30 && find(30) >= 0);
     assert(bread_app_doc(app, 30, 0) == -1);                    /* one screen per id */
+    size_t length = 0; char *text = bread_app_doc_text(app, 30, &length);  /* the caller frees it */
+    assert(text && length == 5 && !strcmp(text, "hello")); free(text);
+    assert(!bread_app_doc_text(app, 31, &length) && !strcmp(bread_app_error(), "unknown container id"));
     assert(bread_app_pop(app, 30) == 0 && find(30) < 0 && bread_app_top(app) == 10);
     assert(bread_app_pop(app, 10) == 0 && live_count == 0 && destroy_failures == 0);
 

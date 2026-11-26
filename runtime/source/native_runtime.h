@@ -181,6 +181,16 @@ int brt_editor_text(BrtRuntime *, uint32_t container, char *buffer, size_t size)
  * the app closes or destroys it. brt_set_keys applies to it. FLAGS are BrtDocFlags. Refused on a
  * firmware profile whose document is not characterized (NLS eReader 3.0.1). */
 int brt_create_doc(BrtRuntime *, uint32_t container, uint32_t parent, unsigned flags);
+/* The brt_doc_* calls act at once (they are not queued), on the opening thread; a document
+ * created in the same turn is built first, once no native callback is in flight, and until then
+ * they fail with "document busy": retry after the next poll. Positions are code points.
+ * brt_doc_set_text replaces the whole text with SIZE bytes of UTF-8 (no NUL; refused unless valid),
+ * with the cursor at CURSOR and the display from DISPLAY (SIZE_MAX: the cursor's line), both
+ * clamped to the text; it clears the changed state. About 0.9 s per MB on the reader. */
+int brt_doc_set_text(BrtRuntime *, uint32_t container, const char *text, size_t size, size_t cursor, size_t display);
+/* The whole text as a new NUL-terminated UTF-8 buffer (free() it), its byte length in *SIZE (may be
+ * NULL); NULL on error. About 10 ms per MB. */
+char *brt_doc_text(BrtRuntime *, uint32_t container, size_t *size);
 /* The firmware's FormDialog: the widgets the app adds to it (brt_add_text, brt_add_toggle,
  * brt_add_choice, brt_add_status with its id, in order; not action rows), then a CONFIRM row and a
  * CANCEL row. Shown with a text field first, it opens editing it. Committing a field reports it

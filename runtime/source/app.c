@@ -684,3 +684,10 @@ int bread_app_doc(BreadApp *self,uint32_t screen,unsigned flags){
  if(!room(self))return -1;
  return over(self,screen,0,brt_create_doc(self->native,screen,top(self),flags));
 }
+int bread_app_doc_set_text(BreadApp *self,uint32_t screen,const char *text,size_t size,size_t cursor,size_t display){
+ return self?failed(brt_doc_set_text(self->native,screen,text,size,cursor,display)):-1;
+}
+char *bread_app_doc_text(BreadApp *self,uint32_t screen,size_t *size){
+ if(!self){error("invalid app");return NULL;}
+ char *text=brt_doc_text(self->native,screen,size);if(!text)error(brt_error());return text;
+}

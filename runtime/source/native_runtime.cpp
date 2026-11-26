@@ -2293,6 +2293,45 @@ struct BrtRuntime {
         node->doc_flags = flags;
         add_node(node);
     }
+    /* Strict UTF-8 (no overlong forms, surrogates, code points past U+10FFFF or NUL) as wide text,
+     * one wchar_t per code point, as the firmware's content holds it. False if TEXT is not that. */
+    static bool wide(const char *text, size_t size, std::wstring &out) {
+        out.clear(); out.reserve(size);
+        auto bytes = reinterpret_cast<const unsigned char*>(text);
+        for (size_t i = 0; i < size;) {
+            unsigned c = bytes[i], n = c < 0x80 ? 0 : (c & 0xe0) == 0xc0 ? 1 : (c & 0xf0) == 0xe0 ? 2 : (c & 0xf8) == 0xf0 ? 3 : 4;
+            if (n == 4 || !c || size - i <= n) return false;
+            uint32_t value = n ? c & (0x3f >> n) : c;
+            for (unsigned k = 1; k <= n; ++k) {
+                if ((bytes[i + k] & 0xc0) != 0x80) return false;
+                value = value << 6 | (bytes[i + k] & 0x3f);
+            }
+            static const uint32_t least[] = {0, 0x80, 0x800, 0x10000};
+            if (value < least[n] || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF)) return false;
+            out += static_cast<wchar_t>(value); i += n + 1;
+        }
+        return true;
+    }
+    /* Document::getDocumentContent: the whole text, one wchar_t per code point (about 8 ms per MB). */
+    std::wstring doc_content(void *doc) {
+        return symbol<std::wstring(*)(void*)>(libraries[0], "_ZN8Document18getDocumentContentB5cxx11Ev")(doc);
+    }
+    /* Document::setDocumentContent(utf8): EditPrompt::setValue, the cursor at 0 and the changed flag
+     * cleared (about 0.9 s per MB). Then the cursor at CURSOR and the display at DISPLAY, or at the
+     * cursor's line for SIZE_MAX, both clamped to LENGTH, the text's code points. */
+    void doc_set_text(void *doc, const std::string &text, size_t length, size_t cursor, size_t display) {
+        symbol<bool(*)(void*,const std::string&)>(libraries[0],
+            "_ZN8Document18setDocumentContentERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")(doc, text);
+        if (!cursor && display == SIZE_MAX) return;     // where setDocumentContent leaves them
+        doc_position(doc, std::min(cursor, length), display == SIZE_MAX ? SIZE_MAX : std::min(display, length));
+    }
+    /* Document::setDisplayPos(display, cursor), code point indices; SIZE_MAX (UINT_MAX to the
+     * firmware) leaves either as it is. The firmware clamps the cursor to the text, makes it an
+     * empty selection, and moves the display window to DISPLAY or around the cursor. */
+    void doc_position(void *doc, size_t cursor, size_t display) {
+        auto at = [](size_t v) { return v == SIZE_MAX ? UINT_MAX : static_cast<unsigned>(std::min<size_t>(v, UINT_MAX - 1)); };
+        symbol<void(*)(void*,unsigned,unsigned)>(libraries[0], "_ZN8Document13setDisplayPosEjj")(doc, at(display), at(cursor));
+    }
     /* EnterValueContainer(parent, app, label, initial, confirm, cancel, forced braille, the
      * EditPromptBuilder's options...). A Container whose rows are the field (built by
      * EditPromptBuilder, so the device's own text input), a confirm row and a cancel row. Confirming
@@ -3567,6 +3606,50 @@ extern "C" int brt_create_doc(BrtRuntime *self, uint32_t id, uint32_t parent, un
             self->create_doc_now(serial, id, parent, flags);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+/* A document call (brt_doc_*): the applied Doc ID, kept alive for the call. Queued updates are
+ * applied first, so a document created in the same turn is there once no native callback is in
+ * flight; until then (and while a key is being handled) the call fails with "document busy", to
+ * retry after the next poll. */
+struct DocCall {
+    std::shared_ptr<Container> node;
+    void *doc = nullptr, *prompt = nullptr;
+};
+static DocCall doc_call(BrtRuntime *self, uint32_t id) {
+    self->flush(false);
+    std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+    if (self->closing) throw std::runtime_error("runtime is closing");
+    auto projected = self->find_projected_container(id);
+    if (!projected) throw std::runtime_error("unknown container id");
+    if (projected->kind != ContainerKind::Doc) throw std::runtime_error("not a document");
+    for (const auto &node : self->nodes)
+        if (node->serial == projected->serial) return {node, node->native.get(), node->doc_prompt};
+    throw std::runtime_error("document busy");
+}
+extern "C" int brt_doc_set_text(BrtRuntime *self, uint32_t id, const char *text, size_t size, size_t cursor, size_t display) {
+    try {
+        error.clear(); if (!self || (!text && size)) throw std::runtime_error("invalid document text");
+        if (size > INT32_MAX) throw std::runtime_error("document text too long");
+        std::wstring checked;
+        if (!BrtRuntime::wide(text, size, checked)) throw std::runtime_error("document text is not valid UTF-8");
+        self->check();
+        auto call = doc_call(self, id);
+        self->doc_set_text(call.doc, std::string(text, size), checked.size(), cursor, display);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" char *brt_doc_text(BrtRuntime *self, uint32_t id, size_t *size) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid document request");
+        self->check();
+        auto call = doc_call(self, id);
+        std::string text = BrtRuntime::utf8(self->doc_content(call.doc));
+        auto out = static_cast<char*>(std::malloc(text.size() + 1));
+        if (!out) throw std::runtime_error("out of memory");
+        std::memcpy(out, text.data(), text.size()); out[text.size()] = 0;
+        if (size) *size = text.size();
+        return out;
+    } catch (const std::exception &e) { error = e.what(); return nullptr; }
 }
 extern "C" int brt_create_value(BrtRuntime *self, uint32_t id, uint32_t parent, const char *label, const char *initial,
                                 const char *confirm, const char *cancel, unsigned flags) {

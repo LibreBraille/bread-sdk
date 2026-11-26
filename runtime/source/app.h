@@ -433,8 +433,19 @@ const char *bread_app_error(void);
  * the app decides (ask to save, then bread_app_pop). The context-menu key is BREAD_EVENT_MENU, row 0
  * with the cursor as value; bread_app_keys applies. Older runtimes lack these calls, so an app that
  * uses them needs 0.4-1. On a firmware whose document is not characterized (NLS eReader 3.0.1)
- * bread_app_doc fails with "document unavailable for this firmware profile". FLAGS: 0. */
+ * bread_app_doc fails with "document unavailable for this firmware profile". FLAGS: 0.
+ * It edits UTF-8 text of any size the device holds (1 MB loads in about 1 s); the app loads and
+ * saves files itself. Positions are code points, as bread_app_braille's. Every bread_app_doc_* call
+ * is synchronous and may fail with "document busy" (also for a document pushed in the same turn,
+ * until it is built); retry after the next bread_app_poll. Text calls take about 1 s per MB: push
+ * bread_app_wait first for large files. */
 int bread_app_doc(BreadApp *,uint32_t screen,unsigned flags);
+/* Replace the whole text (SIZE bytes of UTF-8, no NUL), with the cursor at CURSOR and the display
+ * starting at DISPLAY (SIZE_MAX: the cursor's line). Clears the changed state. */
+int bread_app_doc_set_text(BreadApp *,uint32_t screen,const char *text,size_t size,size_t cursor,size_t display);
+/* The whole text as a new NUL-terminated UTF-8 buffer (free() it), its byte length in *SIZE; NULL on
+ * error. One copy, about 10 ms per MB. */
+char *bread_app_doc_text(BreadApp *,uint32_t screen,size_t *size);
 #ifdef __cplusplus
 }
 #endif
