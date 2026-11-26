@@ -2877,7 +2877,7 @@ extern "C" int brt_create_container(BrtRuntime *self, uint32_t id, uint32_t pare
 }
 extern "C" int brt_create_surface(BrtRuntime *self, uint32_t id, uint32_t parent, unsigned flags) {
     try {
-        error.clear(); if (!self || (flags & ~15u)) throw std::runtime_error("invalid surface");
+        error.clear(); if (!self || (flags & ~31u)) throw std::runtime_error("invalid surface");
         self->check();
         return create_container(self, id, ContainerKind::Surface, parent, [self, id, parent, flags](uint64_t serial) {
             self->create_surface_now(serial, id, parent, flags);
@@ -3370,7 +3370,7 @@ extern "C" int brt_poll_event(BrtRuntime *self, int milliseconds, BrtEvent *even
 }
 extern "C" int brt_set_surface(BrtRuntime *self, const BrtSurfaceOptions *options) {
     try {
-        error.clear(); if (!self || !options || (options->flags & ~15u)) throw std::runtime_error("invalid surface options");
+        error.clear(); if (!self || !options || (options->flags & ~31u)) throw std::runtime_error("invalid surface options");
         self->check(); std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
         self->surface=true; self->surface_flags=options->flags;
         self->surface_current=self->surface_native(self->current);

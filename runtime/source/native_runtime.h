@@ -12,7 +12,12 @@ typedef struct { uint32_t id; const char *label; } BrtRow;
 typedef struct { uint64_t generation; int focused; int root_current;
     unsigned native_depth, focus_transition; uint64_t focus_epoch;
     int surface_current; uint32_t current; } BrtState;
-enum BrtSurfaceFlags { BRT_CAN_BACK=1, BRT_DISMISS_ANY=2, BRT_RAW_TERMINAL=4, BRT_EDITING=8 };
+/* BRT_RAW_CELLS is an opt-in addition; older runtimes refuse it with
+ * -1, so setting it also probes for it.
+ *   BRT_RAW_CELLS         typed braille cells reach the app untranslated (see bread_app_poll in
+ *                         app.h); the native layer delivers them as it always does. */
+enum BrtSurfaceFlags { BRT_CAN_BACK=1, BRT_DISMISS_ANY=2, BRT_RAW_TERMINAL=4, BRT_EDITING=8,
+    BRT_RAW_CELLS=16 };
 typedef struct { unsigned flags; } BrtSurfaceOptions;
 enum BrtInputKind { BRT_INPUT_COMMAND=1, BRT_INPUT_TEXT=2, BRT_INPUT_RAW=3, BRT_INPUT_STATE=4,
     BRT_INPUT_ROUTE=5 };

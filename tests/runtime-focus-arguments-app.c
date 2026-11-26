@@ -15,6 +15,8 @@ int bread_translation_forward(void *t,const char *text,int computer,unsigned cha
  (void)t;(void)text;(void)computer;(void)cells;(void)count;return 0;}
 int bread_translation_backward(BreadTranslation *t,unsigned dots,uint32_t *text,size_t cap){
  (void)t;(void)dots;(void)text;(void)cap;return -1;}
+long bread_translation_backward_cells(BreadTranslation *t,const uint8_t *cells,size_t count,int computer,
+ uint32_t *text,size_t cap){(void)t;(void)cells;(void)count;(void)computer;(void)text;(void)cap;return -1;}
 int app_argument(BrtRuntime *native,const char *key,char *value,size_t capacity){
  if(!native)return bread_app_argument(NULL,key,value,capacity);
  struct BreadApp app={0};app.native=native;return bread_app_argument(&app,key,value,capacity);

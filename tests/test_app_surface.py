@@ -122,6 +122,30 @@ int main(void) {
     in = next(app); assert(in.kind == BRT_INPUT_TEXT && in.value == 0x10041);   /* not a cell */
     none(app);
 
+    /* BRT_RAW_CELLS: the cells themselves, dot 7 and dot 8 alone included. */
+    assert(bread_app_surface(app, 1, BRT_RAW_TERMINAL | BRT_EDITING | BRT_RAW_CELLS) == 0);
+    assert(surface_set == (BRT_RAW_TERMINAL | BRT_EDITING | BRT_RAW_CELLS));
+    press(0x2801); press(0x12880); press(0x2840); press(0x2800);
+    in = next(app); assert(in.kind == BRT_INPUT_TEXT && in.value == 0x2801);
+    in = next(app); assert(in.kind == BRT_INPUT_TEXT && in.value == 0x2880);
+    in = next(app); assert(in.kind == BRT_INPUT_TEXT && in.value == 0x2840);
+    in = next(app); assert(in.kind == BRT_INPUT_TEXT && in.value == 0x2800);
+    assert(bread_app_surface(app, 1, 128) == -1);
+
+    /* A pushed surface types by its own flags, whatever the root's. */
+    assert(bread_app_surface(app, 1, BRT_RAW_TERMINAL) == 0);
+    assert(bread_app_push_surface(app, 5, 256) == -1 && !strcmp(bread_app_error(), "invalid surface flags"));
+    assert(bread_app_push_surface(app, 5, BRT_RAW_CELLS) == 0);
+    fake_state.current = 5; fake_state.root_current = 0; fake_state.focus_epoch = 4;
+    in = next(app); assert(in.kind == BRT_INPUT_STATE);
+    press(0x2801);
+    in = next(app); assert(in.kind == BRT_INPUT_TEXT && in.value == 0x2801);
+    assert(bread_app_pop(app, 5) == 0);
+    fake_state.current = 0; fake_state.root_current = 1; fake_state.focus_epoch = 5;
+    in = next(app); assert(in.kind == BRT_INPUT_STATE);
+    press(0x2801);
+    in = next(app); assert(in.kind == BRT_INPUT_TEXT && in.value == 'a');
+
     app = fresh();
     size_t extent, occupied;
     BreadAppFrame frame = {.text = "ab"};
@@ -142,6 +166,17 @@ int main(void) {
     assert(bread_app_present(app, &frame, &extent, &occupied) == -1);
     frame.text = "a";
     assert(bread_app_present(app, &frame, &extent, &occupied) == 0);   /* not focused: not now */
+
+    /* Back-translating cells uses the display table unless asked for computer braille, and a
+       buffer too small names the size needed. */
+    app = fresh();
+    uint8_t cells[2] = {0x1e, 0x13}; uint32_t text[4];
+    assert(bread_app_backtranslate_cells(app, cells, 2, 0, text, 4) == 3 && cells_computer == 0 && cells_count == 2);
+    assert(text[0] == 't' && text[1] == 'h' && text[2] == 'e');
+    assert(bread_app_backtranslate_cells(app, cells, 2, 5, text, 4) == 3 && cells_computer == 1);
+    assert(bread_app_backtranslate_cells(app, cells, 2, 0, text, 2) == -1 && strstr(bread_app_error(), "needs 3"));
+    assert(bread_app_backtranslate_cells(app, NULL, 0, 0, NULL, 0) == 0);
+    assert(bread_app_backtranslate_cells(app, NULL, 1, 0, text, 4) == -1);
 
     bread_view_free(app->view); app->view = NULL; free(app->events); app->events = NULL;
     puts("app surface tests passed");

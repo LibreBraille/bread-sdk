@@ -3,6 +3,7 @@
 #include "view.h"
 #include "translation.h"
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -115,6 +116,7 @@ int bread_app_surface(BreadApp *self,uint64_t id,unsigned flags){
  if(result<0){error(brt_error());return -1;}
  if(result>0)return result;
  self->pending_read=self->pending_count=0;self->has_queued=0;
+ self->stack[0].flags=SURFACE_SCREEN|flags;
  self->view_id=id;self->flags=flags;self->has_view=1;return result;
 }
 static int stacked(BreadApp *self,uint32_t screen){
@@ -229,14 +231,20 @@ static int gather(BreadApp *self,int ms){
  while((r=brt_poll_event(self->native,ms,&e))==1){take(self,&e);ms=0;}
  return r;
 }
-/* A typed cell (U+2800 plus dots; the firmware may also set 0x10000) as the app takes it:
- * ' ', SELECT, BACKSPACE or its computer braille text. 1 an input, 0 none
+/* The BrtSurfaceFlags SCREEN was pushed with (the root's from bread_app_surface). */
+static unsigned surface_flags(BreadApp *self,uint32_t screen){
+ int i=stacked(self,screen);
+ return i<0||!(self->stack[i].flags&SURFACE_SCREEN)?0:self->stack[i].flags&~(unsigned)(SURFACE_SCREEN|KEEP_ANSWERED);
+}
+/* A typed cell (U+2800 plus dots; the firmware may also set 0x10000) as the app takes it: raw with
+ * BRT_RAW_CELLS, else ' ', SELECT, BACKSPACE or its computer braille text. 1 an input, 0 none
  * now (the rest of a cell's text waits in pending[]). */
 static int decode_text(BreadApp *self,BrtInput *input,const BrtState *state){
  if(input->kind!=BRT_INPUT_TEXT)return 1;
  uint32_t cell=input->value&~0x10000u;
  if(cell<0x2800||cell>0x28ff)return 1;
  unsigned dots=cell-0x2800;
+ if(surface_flags(self,state->current)&BRT_RAW_CELLS){input->value=cell;return 1;}
  if(!dots){input->value=' ';return 1;}
  if(dots==0x80||dots==0x40){input->kind=BRT_INPUT_COMMAND;input->command=dots==0x80?BRT_COMMAND_SELECT:BRT_COMMAND_BACKSPACE;return 1;}
  uint32_t chars[32];int count=bread_translation_backward(self->translation,dots,chars,32);if(count<=0)return 0;
@@ -317,6 +325,15 @@ int bread_app_present(BreadApp *self,const BreadAppFrame *row,size_t *extent,siz
   (unsigned long)self->epoch,frame,extent,occupied);
 }
 int bread_app_backtranslate(BreadApp *self,unsigned dots,uint32_t *text,size_t cap){return self?bread_translation_backward(self->translation,dots,text,cap):-1;}
+int bread_app_backtranslate_cells(BreadApp *self,const uint8_t *cells,size_t count,int computer,uint32_t *text,size_t capacity){
+ if(!self||(!cells&&count)||(!text&&capacity)){error("invalid back-translation");return -1;}
+ long needed=bread_translation_backward_cells(self->translation,cells,count,computer!=0,text,capacity);
+ if(needed<0||needed>INT_MAX){error("back-translation failed");return -1;}
+ if((size_t)needed>capacity){
+  snprintf(last_error,sizeof last_error,"back-translation needs %ld code points",needed);return -1;
+ }
+ return (int)needed;
+}
 int bread_app_speak(BreadApp *self,const char *text){
  if(!self||!text){error("invalid speech");return -1;}
  int result=brt_say(self->native,text);if(result<0)error(brt_error());return result;
@@ -360,8 +377,8 @@ int bread_app_push(BreadApp *self,uint32_t screen,unsigned flags){
 }
 int bread_app_push_surface(BreadApp *self,uint32_t screen,unsigned flags){
  if(!room(self))return -1;
- if(flags&~15u){error("invalid surface flags");return -1;}
- return over(self,screen,SURFACE_SCREEN,brt_create_surface(self->native,screen,top(self),flags));
+ if(flags&~31u){error("invalid surface flags");return -1;}
+ return over(self,screen,SURFACE_SCREEN|flags,brt_create_surface(self->native,screen,top(self),flags));
 }
 int bread_app_message(BreadApp *self,uint32_t screen,const char *text,unsigned timeout_ms,int feedback){
  if(!room(self))return -1;

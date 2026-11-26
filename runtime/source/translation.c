@@ -81,3 +81,15 @@ int bread_translation_backward(BreadTranslation *self,unsigned dots,uint32_t *ou
  if(count)memcpy(out,values,count*sizeof *out);
  free(values);return (int)count;
 }
+long bread_translation_backward_cells(BreadTranslation *self,const uint8_t *cells,size_t count,int computer,
+                                      uint32_t *out,size_t cap) {
+ if(!count)return 0;
+ if(!cells||count>262144)return -1;
+ uint32_t *input=malloc(count*sizeof *input),*values;size_t n;
+ if(!input)return -1;
+ for(size_t i=0;i<count;i++)input[i]=0x2800+cells[i];
+ int good=translate(self,input,count,computer,0,&values,&n);free(input);
+ if(!good)return -1;
+ if(n<=cap&&n)memcpy(out,values,n*sizeof *out);
+ free(values);return (long)n;
+}

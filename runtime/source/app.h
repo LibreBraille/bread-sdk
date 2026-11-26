@@ -71,6 +71,14 @@ int bread_app_feedback(BreadApp *,int feedback);
  * device's language whatever grade the user reads (the z cell is "z", never "as"): the number of
  * code points written, or -1. */
 int bread_app_backtranslate(BreadApp *,unsigned dots,uint32_t *,size_t);
+/* COUNT cells (bit 0 dot 1 ... bit 7 dot 8; such as BRT_RAW_CELLS typing, value - 0x2800) as text,
+ * translated together, with the table the firmware uses for the display, so the user's grade and
+ * language apply (COMPUTER 0), or with computer braille (1). Returns the number of code points
+ * written to TEXT, or -1 (bread_app_error; a CAPACITY too small names the size needed). 0 cells
+ * give 0. Cells that only make sense with what follows (a capital or number sign, the first cell
+ * of a contraction) should be translated with it. */
+int bread_app_backtranslate_cells(BreadApp *,const uint8_t *cells,size_t count,int computer,
+ uint32_t *text,size_t capacity);
 int bread_app_home(BreadApp *);
 /* Move focus to another running menu activity, such as a packaged application. */
 int bread_app_focus(BreadApp *,int activity);
@@ -89,7 +97,9 @@ enum {BREAD_SCREEN_MANUAL_BACK=1};
 int bread_app_push(BreadApp *,uint32_t screen,unsigned flags);
 /* A surface screen: the app draws it with bread_app_present and gets its keys from bread_app_poll,
  * as on a surface root, while it is the top screen; it has no rows or widgets. FLAGS are
- * BrtSurfaceFlags (BRT_CAN_BACK, BRT_DISMISS_ANY, BRT_RAW_TERMINAL, BRT_EDITING). Exit closes it
+ * BrtSurfaceFlags (BRT_CAN_BACK, BRT_DISMISS_ANY, BRT_RAW_TERMINAL, BRT_EDITING; also
+ * BRT_RAW_CELLS, which older runtimes refuse with -1), fixed for
+ * the screen's life. Exit closes it
  * (BREAD_EVENT_CLOSED) unless BRT_CAN_BACK makes Exit a BRT_COMMAND_BACK input for the app. A
  * state change (BRT_INPUT_STATE) from bread_app_poll means draw the top screen again. */
 int bread_app_push_surface(BreadApp *,uint32_t screen,unsigned flags);
