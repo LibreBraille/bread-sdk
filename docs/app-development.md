@@ -48,7 +48,7 @@ int main(void) {
         if (ready && event.kind == BRT_INPUT_COMMAND && event.command == BRT_COMMAND_BACK)
             bread_app_home(app);
         BrtState state;
-        if (!bread_app_state(app, &state) && state.focused && state.root_current) {
+        if (!bread_app_state(app, &state) && state.focused && state.surface_current) {
             BreadAppFrame frame = {.text = "hello"};
             size_t extent, occupied;
             bread_app_present(app, &frame, &extent, &occupied);
@@ -61,11 +61,11 @@ int main(void) {
 
 | Call | Purpose |
 | --- | --- |
-| `bread_app_open` | Registers the application under its activity number and D-Bus service name, which must match its registry file. Activity 0 means the number Baker passes in `BREAD_ACTIVITY`. |
-| `bread_app_surface` | Declares the current view of a surface root and its input flags: `BRT_CAN_BACK`, `BRT_DISMISS_ANY`, `BRT_RAW_TERMINAL`, `BRT_EDITING`. |
-| `bread_app_poll` | Waits up to the given milliseconds for one input. Returns 1 with an input, 0 on timeout, -1 on error. |
-| `bread_app_state` | Reports whether the application is focused (`focused`) and showing its own screen rather than a native dialog (`root_current`). |
-| `bread_app_present` | Shows a frame: text, optional speech text, cursor, and dots added to cells. Present only while focused and `root_current`. |
+| `bread_app_open` | Registers the application under its activity number and D-Bus service name, which must match its registry file. Activity 0 means the number Baker passes in `BREAD_ACTIVITY`. See [When opening fails](#when-opening-fails). |
+| `bread_app_surface` | Declares the current view of a surface root and its input flags: `BRT_CAN_BACK`, `BRT_DISMISS_ANY`, `BRT_RAW_TERMINAL`, `BRT_EDITING`, `BRT_RAW_CELLS`, `BRT_EDIT_KEYS` and `BRT_RECOVER_OVERFLOW`. See [Changing the view](#changing-the-view). |
+| `bread_app_poll` | Waits up to the given milliseconds (at most 1000) for one input. Returns 1 with an input, 0 on timeout, -1 on error. |
+| `bread_app_state` | Reports whether the application is focused (`focused`), whether its root is current (`root_current`), and whether the current screen is one of its surfaces, the root or a pushed one (`surface_current`, with its id in `current`). |
+| `bread_app_present` | Shows a frame on the top screen when it is a surface: text, optional speech text, cursor, and dots added to cells. Returns 1 when shown, 0 when not now (draw again after the next state change), -1 when the text can never be shown. Present only while focused and `surface_current`. |
 | `bread_app_argument` | Reads the launch argument for the current focus; see [Opening files](#opening-files). |
 | `bread_app_home` | Returns to the main menu. |
 | `bread_app_focus` | Moves focus to another running activity. |
@@ -81,6 +81,189 @@ cell index) and `BRT_INPUT_STATE` (focus changed). After a state change, call
 Baker starts the registry's `exec` command in the background. It passes no
 command-line arguments beyond those written in `exec`. The existing
 applications take `--daemon` to detach and write their errors to a log file.
+
+### Input fields
+
+| Field | Meaning |
+| --- | --- |
+| `kind`, `command` | The kind of input, and for `BRT_INPUT_COMMAND` the command. |
+| `type` | The firmware event type: 1 a typed character, 2 a key combination. 0 for `BRT_INPUT_STATE`. |
+| `state` | The press state, 1 or 255. Releases and held keys are never delivered. |
+| `aux`, `source` | The low 8 bits of the firmware event's remaining words, as it sent them. Their meaning, and which values each keyboard sends, is not established: do not rely on them. |
+| `value` | `COMMAND` and `RAW`: the key's code, the same codes as `bread_app_keys` and `bread_app_key_command` use, kept when a command is resolved. `ROUTE`: the zero-based physical cell (0 to 126). `TEXT`: a Unicode code point. |
+| `generation` | The runtime generation when `bread_app_poll` returned the input, not when the key was pressed. |
+| `focus_epoch` | The focus epoch when the key was pressed. Inputs from an older epoch are dropped. |
+
+Keys bound to the firmware's global commands (in its `PlatformBaseApp`,
+`BaseApp` and `baker` keymaps) are never delivered. A key combination is
+resolved in this order:
+
+1. Exit, with `BRT_CAN_BACK`: `BRT_COMMAND_BACK`.
+2. A routing key: `BRT_INPUT_ROUTE`.
+3. With `BRT_EDITING`, the firmware's `EditPrompt` keys: `BackSpace`,
+   `DeleteChar`, `Tab` and `Enter` become `BACKSPACE`, `DELETE`, `TAB` and
+   `SELECT`, and `BrailleSpace` and `QwertySpace` become the text `' '`.
+4. `Container` `PrevLine`, `NextLine`, `MoveFirst` and `MoveLast` become
+   `PREVIOUS`, `NEXT`, `FIRST` and `LAST`; `Prompt` `PanLeft` and `PanRight`
+   become `PAN_LEFT` and `PAN_RIGHT`; `BasicAction` `Enter` becomes `SELECT`.
+   With `BRT_EDITING|BRT_EDIT_KEYS`, this step is skipped for a key
+   that `EditPrompt` binds to anything else, such as a word or paragraph move,
+   so it stays `RAW`.
+5. Anything else is `BRT_INPUT_RAW` with `BRT_RAW_TERMINAL`. Otherwise the
+   firmware handles it, normally with its invalid-key sound.
+
+Which physical keys give each command depends on the reader's keymap. Apps
+ignore commands they do not know. To name a key's binding in any keymap
+context, call `bread_app_input_command(app, &input, "EditPrompt", name, sizeof name)`
+on a `COMMAND` or `RAW` input. It returns 1 with the command name, 0
+when the context has none, and -1 on error. It resolves the event as it
+arrived, where `bread_app_key_command` resolves a key code as a synthesized
+press. An editor can push its surface with
+`BRT_EDITING|BRT_EDIT_KEYS|BRT_RAW_TERMINAL|BRT_CAN_BACK` and implement word
+and line moves on the `EditPrompt` names its `RAW` inputs resolve to.
+
+### Typing
+
+On a surface, a typed braille cell arrives as `BRT_INPUT_TEXT` whose `value`
+is a Unicode code point:
+
+- The runtime looks the cell up in the device language's computer braille
+  table, whatever grade the user reads. A cell that the table spells with
+  several characters arrives as several `TEXT` inputs.
+- A blank cell is `' '`.
+- Dot 8 alone arrives as `BRT_COMMAND_SELECT` and dot 7 alone as
+  `BRT_COMMAND_BACKSPACE`, as do Enter and Backspace where the keymap binds
+  them.
+- With `BRT_EDITING`, the firmware's editing keys also arrive as
+  `BRT_COMMAND_DELETE` and `BRT_COMMAND_TAB`, and Space as `' '`.
+
+The user's contracted braille is not applied to typing. To get the cells
+themselves, add `BRT_RAW_CELLS`: each typed cell then arrives as
+`BRT_INPUT_TEXT` with `value` U+2800 plus its dots (bit 0 dot 1 ... bit 7 dot
+8), dot 7 and dot 8 alone included. Key combinations are unchanged. Translate
+what was typed with `bread_app_backtranslate_cells(app, cells, count, 0, text, capacity)`,
+which uses the table the firmware uses for the display, so the user's grade and
+language apply (pass 1 for computer braille). Translate a word or line at a
+time, since capital signs, number signs and contractions depend on the cells
+around them. It returns the number of code points, or -1; a capacity too small
+names the size needed in `bread_app_error`.
+
+### Routing keys and frames
+
+A `BRT_INPUT_ROUTE` names a physical cell of the frame that was on the display
+when the key was pressed. Keys wait in a queue until `bread_app_poll`, so an
+application that presents between polls can receive a route for an older frame.
+Either present at most once per poll, after handling all that poll's inputs, or
+compare serials: `bread_app_frame_serial` is the serial of the last
+frame written to the display, which an unchanged frame keeps, and
+`bread_app_input_frame` is the serial of the frame shown when the input
+`bread_app_poll` last returned was pressed (0 for a `STATE`). Read
+`bread_app_frame_serial` right after `bread_app_present`, and ignore or remap a
+route whose frame is older than the one the application mapped.
+
+### Braille translation
+
+`TEXT` in a frame is translated by the firmware's braille translation service,
+with the table the firmware uses for the display (the user's language and
+grade), or its computer braille table with `computer`. The runtime keeps no
+position information: `cursor`, `pan` and `dots` count physical display cells
+after translation, not text positions.
+
+Present after every poll. A present with unchanged text is cheap: translations
+are cached, an identical frame is not written again, and the frame is
+translated again when the user's braille table changed. A frame presented
+after any screen change is spoken again, even if unchanged.
+
+An application that keeps anything it translated or measured itself can watch
+the firmware's translation revision.
+`bread_app_translation_revision(app, &revision)` returns 0 with the revision,
+which changes when the braille table, grade or language does, and on other
+display-profile changes. The first call also opts in: from then on
+`bread_app_poll` reports a `BRT_INPUT_STATE` when the revision changes, so the
+application translates again and redraws.
+
+### Lost input
+
+Typing is queued until `bread_app_poll`, so poll at least every few hundred
+milliseconds, even while working. Input is dropped:
+
+| Where | When | Reported |
+| --- | --- | --- |
+| The surface's key queue | Focus or the screen changes, including a key pressed while it changes. | By the `STATE` that follows. |
+| The surface's key queue | `bread_app_surface` with a new view id or new flags. See [Changing the view](#changing-the-view). | No. |
+| The surface's key queue | More than 128 unread keys. | Fatal by default: the queue is emptied, every later key is swallowed and every later poll fails with "native input queue overflow; restart application". With `BRT_RECOVER_OVERFLOW` the queue is emptied, counted, and reported as a `STATE`, and the surface goes on. |
+| The rest of a cell spelled with several characters | Focus or the screen changes before it is read. | By the `STATE`. |
+| A typed cell | The translator fails or spells it with more than 32 characters. | No. |
+| The widget event queue | Past 64 events, superseded cursor moves and then keys. Closes, answers, Exit, activations, menu and system events, and each screen's latest cursor position, are always kept. | Logged to standard error. |
+
+`bread_app_lost` returns how many inputs and widget events were
+dropped since the application last asked, and clears the count.
+
+### Changing the view
+
+`view_id` names what the root surface shows, for the application's own use.
+Calling `bread_app_surface` again with the same id and flags does nothing, so
+the loop above can call it every turn. A different id, or only different flags,
+discards every key not yet returned by `bread_app_poll`, with no `STATE`
+(`bread_app_lost` counts them). Change the view only between polls, after
+handling its keys.
+
+`bread_app_surface` sets the root's flags only. A surface pushed with
+`bread_app_push_surface` keeps the flags it was pushed with, and calling
+`bread_app_surface` with a new id or flags while one is on top changes nothing
+it shows but still discards its keys. In a widget application it fails.
+
+### Limits
+
+| Item | Limit |
+| --- | --- |
+| Frame `text` | Valid UTF-8, at most 65536 bytes. Otherwise `bread_app_present` returns -1. |
+| Control characters in `text` | Each shows as one space, so tabs and line breaks are not kept. |
+| Translated cells of a frame | 262144. |
+| `speech_text` | No SDK limit. |
+| `dots` | Exactly `bread_app_cells()` bytes, 20 or 40. |
+| One typed cell's text | 32 code points. |
+| `bread_app_backtranslate_cells` | 262144 cells. |
+| Screen stack | 32 screens, then "too many screens". |
+| Answered dialogs kept until the next poll | 32. More are destroyed at once and cannot be read. |
+| Rows per `bread_app_rows` call | 16384. No SDK limit on label length. |
+| `bread_app_keys` codes | 1024. |
+| Text read back from value dialogs, editors and text fields | No SDK limit; the calls return the full length, like `snprintf`. |
+| Launch arguments | 32 pairs, keys of at most 64 bytes, values of at most 4096 bytes; otherwise all are rejected. |
+| Surface key queue | 128 unread keys (see [Lost input](#lost-input)). |
+| Widget event queue | 64 in the SDK, 256 in the native layer, for droppable events. |
+| Translator | Each call times out after 1000 ms; a changed frame takes two calls. |
+
+The firmware's own limits on editor, value dialog and text field text, and on
+row labels, are not known.
+
+### When opening fails
+
+On failure `bread_app_open` returns NULL with `bread_app_error` set, and leaves
+nothing for the application to free or close. The application may call it
+again. A retry first finishes closing what the failed attempt left, and until
+then fails with "prior failed open is still closing". Activity 0
+still means the number Baker passed, although `BREAD_ACTIVITY` is removed from
+the environment at the first attempt.
+
+There is one application per process. After `bread_app_close` returns 0, the
+process may open again. A failure late in opening can leave Baker believing the
+activity is running until the process exits, so exit rather than retry in a
+loop.
+
+### Saving state
+
+The runtime installs no signal handlers: the process keeps the default actions
+unless the application sets its own, and no SDK event announces a shutdown.
+
+- Save at every `BRT_INPUT_STATE` after which `bread_app_state` reports
+  `focused == 0`: the user has left the application.
+- Handle `SIGTERM` and `SIGINT` in the application. Set a flag in the handler,
+  then save and loop `bread_app_close` from the main loop. Do not call SDK
+  functions from a signal handler.
+
+What the reader sends an application at power-off, standby or a low-battery
+shutdown has not been established.
 
 ## Widgets and screens
 
@@ -118,8 +301,11 @@ while (!stopping) {
 ```
 
 After each `bread_app_poll`, read every event with `bread_app_event`. Each
-names its screen and, where it applies, a row id and a value. The queue holds
-64 events; past that the oldest are dropped.
+names its screen and, where it applies, a row id and a value. A cursor move
+replaces the one still queued for the same screen. Past 64 queued events,
+superseded cursor moves and then keys are dropped and logged. Closes, answers,
+Exit, activations, menu and system events, and each screen's latest cursor
+position, are always kept, past 64 if need be.
 
 | Event | When |
 | --- | --- |
@@ -163,7 +349,7 @@ pushed to handle Exit itself.
 | `bread_app_editor` | Shows the firmware's full-screen text editor. Read its text with `bread_app_editor_text` when it closes: like a value dialog's answer, it stays readable until the next poll, or until the screen it returned to closes. |
 | `bread_app_document` | Shows long read-only text in the firmware's document reader. |
 | `bread_app_wait` | Shows the firmware's wait screen while the application works. `BRT_WAIT_PERCENT` adds a percentage and `BRT_WAIT_STEP` a step. Update the message with `bread_app_set_wait`, the percentage with `bread_app_progress` and the step with `bread_app_step`. Pop it when the work is done. Exit closes it, which the application may treat as cancelling. |
-| `bread_app_push_surface` | Pushes a screen that the application draws with `bread_app_present` and takes keys for. Widget and surface applications can both push one. Its flags are those of `bread_app_surface`. |
+| `bread_app_push_surface` | Pushes a screen that the application draws with `bread_app_present` and takes keys for. Widget and surface applications can both push one. Its flags are those of `bread_app_surface`, fixed while it is open, and typing on it works as on the root (see [Typing](#typing)). |
 
 `bread_app_toast` shows a notification over whatever is current, even while the
 application is in the background. `bread_app_speak` speaks from any screen while
@@ -284,6 +470,14 @@ Package the program and its registry file as an Entware ipk for `armv7-3.2`.
 Cellshock's `packages/package-manager/package_app.py` and
 `packages/braille-shell/package_app.py` build theirs with the shared
 `archive()` helper.
+
+[breadpkg](https://github.com/LibreBraille/breadpkg) does most of this for
+you. Its `menu` step takes the registry keys from `package.yaml`, checks
+`app_id` and `id` against the rules above, writes the registry file and the `postinst` and
+`prerm` described below, and adds `bread-menuext (>= 0.3-1)`, plus
+`bread-app-runtime (>= 0.3-4)` when `exec` starts with `/opt/bin/bread-app-run`.
+See its [recipe reference](https://github.com/LibreBraille/breadpkg/blob/main/docs/recipe.md#menu).
+The rest of this section describes the package for building it another way.
 
 - `Depends: bread-app-runtime (>= 0.3-1), bread-menuext (>= 0.2-1)`. SDK ABI 2
   starts at 0.3-1.
