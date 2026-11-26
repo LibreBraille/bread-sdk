@@ -25,6 +25,10 @@
 #include <vector>
 #include <pthread.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+#include <cerrno>
 
 #if defined(__arm__) && defined(__GLIBC__)
 extern "C" { __attribute__((visibility("hidden"))) char __libc_single_threaded = 0; }
@@ -121,6 +125,7 @@ struct SystemBus {
     Bool (*is_signal)(void*, const char*, const char*) = nullptr;
     void (*connection_close)(void*) = nullptr;
     void (*connection_unref)(void*) = nullptr;
+    Bool (*get_unix_fd)(void*, int*) = nullptr;     // optional: only for waiting on it
     void *connection = nullptr;
     static constexpr const char *interface = "hwcommon.notification";
     /* A call sent: its id (the runtime's), and the centre's once its reply is in. */
@@ -150,6 +155,7 @@ struct SystemBus {
         load(read_write, "dbus_connection_read_write"); load(dispatch, "dbus_connection_dispatch");
         load(is_signal, "dbus_message_is_signal"); load(connection_close, "dbus_connection_close");
         load(connection_unref, "dbus_connection_unref");
+        get_unix_fd = reinterpret_cast<decltype(get_unix_fd)>(dlsym(lib, "dbus_connection_get_unix_fd"));
         if (!good) return false;
         connection = bus_get_private(1 /* DBUS_BUS_SYSTEM */, nullptr);
         if (!connection) return false;
@@ -221,6 +227,11 @@ struct SystemBus {
             return true;
         }
         return false;
+    }
+    /* Its socket, to wait on for replies and answers; -1 when it is not open. */
+    int fd() {
+        int fd = -1;
+        return connection && get_unix_fd && get_unix_fd(connection, &fd) ? fd : -1;
     }
     /* Read what arrived: replies to calls (their ids, or failures) and answer signals. */
     void poll() {
@@ -433,6 +444,16 @@ struct BrtRuntime {
     uint64_t argument_serial = 0, argument_epoch = 0, resume_serial = 0;
     bool argument_pending = false;
     int display_fd = -1;
+    /* Written whenever the app has something to take or the runtime has work that waited on a
+     * firmware callback: an event or input queued, a callback finished. A poll waits on it, and
+     * on the buses, until something happens. */
+    int wake_fd = -1;
+    /* sdbus::IConnection::PollData, as Connection::getEventLoopPollData returns it (by hidden
+     * pointer; the same layout on both firmwares' libsdbus-c++ 1.2.0): the bus descriptor, its
+     * poll events, and when sd-bus next needs a pass (absolute CLOCK_MONOTONIC microseconds,
+     * UINT64_MAX for none). */
+    struct PollData { int fd; short events; uint64_t timeout_usec; };
+    void (*poll_data)(PollData*, const void*) = nullptr;
     uint64_t generation = 0;
     const uint32_t *translation_revision = nullptr;
     bool (*dispatch)(void*) = nullptr;
@@ -476,6 +497,73 @@ struct BrtRuntime {
         if (focus_call) --focus_transition;
         note_current(now);
         deliver_argument();
+        if (!native_depth && !focus_transition) wake();   // the outermost callback: settled
+    }
+    void wake() noexcept {
+        if (wake_fd < 0) return;
+        uint64_t one = 1;
+        ssize_t written = ::write(wake_fd, &one, sizeof one);
+        (void)written;     // EAGAIN: it is already set
+    }
+    void take_wake() noexcept {
+        uint64_t count;
+        if (wake_fd >= 0) while (::read(wake_fd, &count, sizeof count) > 0) {}
+    }
+    /* What a poll waits on: the wake-up descriptor, the app's bus, the system bus (once a system
+     * dialog opened it), and the time the runtime next has work due without being woken: a
+     * message's timeout, retired objects to free, sd-bus's own timeout. -1: none. App-thread. */
+    size_t wait_set(pollfd *fds, size_t cap, int *timeout_ms) {
+        size_t n = 0;
+        auto add = [&](int fd, short events) { if (fd >= 0 && n < cap) fds[n++] = {fd, events, 0}; };
+        add(wake_fd, POLLIN);
+        auto now = Clock::now();
+        Clock::time_point due = Clock::time_point::max();
+        if (poll_data && connection) {
+            PollData data{-1, 0, UINT64_MAX};
+            try { poll_data(&data, connection.get()); } catch (...) { data = {-1, 0, 0}; }   // a failing bus: look again soon
+            add(data.fd, data.events);
+            if (data.timeout_usec != UINT64_MAX) {
+                auto at = Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(data.timeout_usec)));
+                due = std::min(due, at);
+            }
+        }
+        add(system_bus.fd(), POLLIN);
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            /* Work held for a firmware callback or a focus change is woken by finish_native. */
+            if (!native_depth && !focus_transition) {
+                if (!pending.empty() || show) due = now;
+                for (const auto &node : nodes)
+                    if (node->kind == ContainerKind::Message && node->deadline != Clock::time_point{}) due = std::min(due, node->deadline);
+                /* Freed only while one of the app's own screens is current (a change of focus
+                 * wakes), and a second late, so those retired together are freed in one turn. */
+                if (!retired.empty() && (!running || current_is_ours()))
+                    due = std::min(due, retired.front().second + std::chrono::seconds(11));
+            }
+        }
+        if (due == Clock::time_point::max()) *timeout_ms = -1;
+        else if (due <= now) *timeout_ms = 0;
+        else {
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(due - now + std::chrono::microseconds(999)).count();
+            *timeout_ms = static_cast<int>(std::min<long long>(ms, INT32_MAX));
+        }
+        return n;
+    }
+    /* Wait up to MILLISECONDS (-1: until something happens) for the app's turn. App-thread. */
+    void wait(int milliseconds) {
+        if (!milliseconds) return;
+        pollfd fds[3]; int due;
+        size_t n = wait_set(fds, 3, &due);
+        int timeout = milliseconds < 0 ? due : due < 0 ? milliseconds : std::min(due, milliseconds);
+        if (::poll(fds, n, timeout) < 0 && errno != EINTR) throw std::runtime_error("poll failed");
+    }
+    /* One pass: the app's bus, queued updates, timeouts, system dialog answers. App-thread. */
+    void pump() {
+        for (unsigned i = 0; i < 64 && dispatch(connection.get()); ++i) {}
+        drain();
+        pump_system();
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        if (input_overflow) throw std::runtime_error("native input queue overflow; restart application");
     }
     /* The app's own screen is current: the root, or any container it made. Caller holds ui_mutex. */
     bool app_current() { return root_current || current_is_ours(); }
@@ -578,7 +666,9 @@ struct BrtRuntime {
         if (inputs.size() == 128) {
             inputs.clear(); input_overflow = true; return true;
         }
-        input.focus_epoch=focus_epoch;inputs.push_back(input); return true;
+        input.focus_epoch=focus_epoch;inputs.push_back(input);
+        if (!native_depth && !focus_transition) wake();      // else finish_native wakes, when it can be taken
+        return true;
     }
     static void key(void *observer, const void *event) {
         auto self = instance; if (!self) return;
@@ -969,6 +1059,10 @@ struct BrtRuntime {
      * event if it is a key, is dropped (and counted and logged); anything else is kept, up to a
      * hard 4096. */
     void report(const BrtEvent &event) {
+        /* Reported inside a firmware callback, the app is woken when the callback finishes
+         * (finish_native): until then the firmware refuses its speech and sounds. */
+        bool in_callback;
+        { std::lock_guard<std::recursive_mutex> lock(ui_mutex); in_callback = native_depth || focus_transition; }
         std::lock_guard<std::mutex> lock(activated_mutex);
         if (event.kind == BRT_EVENT_FOCUSED && !events.empty() && events.back().kind == BRT_EVENT_FOCUSED &&
             events.back().container == event.container) { events.back() = event; return; }
@@ -990,6 +1084,7 @@ struct BrtRuntime {
             else if (drop) return;
         }
         events.push_back(event);
+        if (!in_callback) wake();
     }
     /* An action row (any container). On a list it is reported; choosing a row of an askChoice
      * dialog answers and closes it; Enter on a message dismisses it like any other key. */
@@ -2503,6 +2598,7 @@ struct BrtRuntime {
         app = nullptr;
         connection.reset();
         if (display_fd >= 0) close(display_fd);
+        if (wake_fd >= 0) close(wake_fd);
         if (instance == this) instance = nullptr;
         /* Keep DSOs loaded: toolkit singleton callbacks can outlive the app. */
     }
@@ -2540,6 +2636,10 @@ extern "C" BrtRuntime *brt_open(const char *directory, const char *name, int act
         auto factory = symbol<Connection(*)()>(self->libraries[3], "_ZN5sdbus25createSystemBusConnectionEv");
         self->connection = factory();
         self->dispatch = symbol<bool(*)(void*)>(self->libraries[3], "_ZN5sdbus8internal10Connection21processPendingRequestEv");
+        self->poll_data = symbol<void(*)(BrtRuntime::PollData*, const void*)>(self->libraries[3],
+            "_ZNK5sdbus8internal10Connection20getEventLoopPollDataEv");
+        self->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (self->wake_fd < 0) throw std::runtime_error("eventfd failed");
         self->leave = symbol<void(*)(void*)>(self->libraries[3], "_ZN5sdbus8internal10Connection14leaveEventLoopEv");
         symbol<void(*)(void*)>(self->libraries[3], "_ZN5sdbus8internal10Connection19enterEventLoopAsyncEv")(self->connection.get());
         self->async = true;
@@ -3384,43 +3484,38 @@ extern "C" int brt_start(BrtRuntime *self) {
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
+/* Each poll takes the wake-up first, so anything queued after its pass wakes the wait. It makes a
+ * pass, and if that finds nothing, waits (MILLISECONDS, or -1 until something happens) and makes
+ * one more. */
 extern "C" int brt_poll(BrtRuntime *self, int milliseconds, uint32_t *row) {
     try {
-        error.clear(); if (!self || !self->running || !row || milliseconds < 0 || milliseconds > 1000)
+        error.clear(); if (!self || !self->running || !row || milliseconds < -1)
             throw std::runtime_error("invalid poll");
         self->check();
-        for (unsigned i = 0; i < 64 && self->dispatch(self->connection.get()); ++i) {}
-        self->drain();
-        self->pump_system();
-        {
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            if (self->input_overflow) throw std::runtime_error("native input queue overflow; restart application");
-        }
-        {
+        self->take_wake();
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass) self->wait(milliseconds);
+            self->pump();
             std::lock_guard<std::mutex> lock(self->activated_mutex);
             auto &events = self->events;
             while (!events.empty()) {
                 BrtEvent event = events.front(); events.erase(events.begin());
                 if (event.kind == BRT_EVENT_ACTIVATED) { *row = event.row; return 1; }
             }
+            if (!milliseconds) break;
         }
-        if (milliseconds) usleep(static_cast<useconds_t>(milliseconds) * 1000);
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_poll_event(BrtRuntime *self, int milliseconds, BrtEvent *event) {
     try {
-        error.clear(); if (!self || !self->running || !event || milliseconds < 0 || milliseconds > 1000)
+        error.clear(); if (!self || !self->running || !event || milliseconds < -1)
             throw std::runtime_error("invalid poll");
         self->check();
-        for (unsigned i = 0; i < 64 && self->dispatch(self->connection.get()); ++i) {}
-        self->drain();
-        self->pump_system();
-        {
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            if (self->input_overflow) throw std::runtime_error("native input queue overflow; restart application");
-        }
-        {
+        self->take_wake();
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass) self->wait(milliseconds);
+            self->pump();
             std::lock_guard<std::mutex> lock(self->activated_mutex);
             if (!self->events.empty()) {
                 *event = self->events.front(); self->events.erase(self->events.begin()); return 1;
@@ -3429,9 +3524,28 @@ extern "C" int brt_poll_event(BrtRuntime *self, int milliseconds, BrtEvent *even
                 std::fprintf(stderr, "native host: %zu events dropped\n", self->events_dropped);
                 self->events_dropped = 0;
             }
+            if (!milliseconds) break;
         }
-        if (milliseconds) usleep(static_cast<useconds_t>(milliseconds) * 1000);
         return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_poll_fds(BrtRuntime *self, struct pollfd *fds, size_t cap, int *timeout_ms) {
+    try {
+        error.clear(); if (!self || !self->running || (!fds && cap) || !timeout_ms) throw std::runtime_error("invalid poll descriptors");
+        self->check();
+        size_t n = self->wait_set(fds, cap, timeout_ms);
+        /* Already there to take: no wait. Inside a firmware callback, finish_native wakes instead. */
+        bool settled;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            settled = !self->native_depth && !self->focus_transition;
+            if (settled && !self->inputs.empty()) *timeout_ms = 0;
+        }
+        if (settled) {
+            std::lock_guard<std::mutex> lock(self->activated_mutex);
+            if (!self->events.empty()) *timeout_ms = 0;
+        }
+        return static_cast<int>(n);
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_set_surface(BrtRuntime *self, const BrtSurfaceOptions *options) {
@@ -3446,21 +3560,25 @@ extern "C" int brt_set_surface(BrtRuntime *self, const BrtSurfaceOptions *option
 }
 extern "C" int brt_poll_input(BrtRuntime *self, int milliseconds, BrtInput *input) {
     try {
-        error.clear(); if (!self || !self->running || !input || milliseconds < 0 || milliseconds > 1000)
+        error.clear(); if (!self || !self->running || !input || milliseconds < -1)
             throw std::runtime_error("invalid input poll");
         self->check();
-        for (unsigned i=0; i<64 && self->dispatch(self->connection.get()); ++i) {}
-        self->drain();
-        self->pump_system();
-        {
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            if (self->input_overflow) throw std::runtime_error("native input queue overflow; restart application");
-            if (!self->inputs.empty() && !self->native_depth && !self->focus_transition) {
-                *input=self->inputs.front(); self->inputs.erase(self->inputs.begin());
-                input->generation=self->generation; return 1;
+        self->take_wake();
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass) self->wait(milliseconds);
+            self->pump();
+            {
+                std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+                if (!self->inputs.empty() && !self->native_depth && !self->focus_transition) {
+                    *input=self->inputs.front(); self->inputs.erase(self->inputs.begin());
+                    input->generation=self->generation; return 1;
+                }
             }
+            if (!milliseconds) break;
+            /* An event is the caller's to take (bread_app_poll gathers them next). */
+            std::lock_guard<std::mutex> lock(self->activated_mutex);
+            if (!self->events.empty()) break;
         }
-        if (milliseconds) usleep(static_cast<useconds_t>(milliseconds)*1000);
         return 0;
     } catch (const std::exception &e) { error=e.what(); return -1; }
 }

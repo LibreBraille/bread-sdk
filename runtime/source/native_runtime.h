@@ -6,6 +6,7 @@
 extern "C" {
 #endif
 typedef struct BrtRuntime BrtRuntime;
+struct pollfd;
 typedef struct { uint32_t id; const char *label; } BrtRow;
 /* surface_current: the current container is a surface (the root in surface mode, or one made by
  * brt_create_surface); current: its id, or BRT_NO_PARENT when it is not one of the app's. */
@@ -188,6 +189,18 @@ enum BrtEventKind { BRT_EVENT_ACTIVATED = 1, BRT_EVENT_CLOSED, BRT_EVENT_EXIT, B
 enum BrtCloseReason { BRT_CLOSED_BY_USER = 0, BRT_CLOSED_BY_TIMEOUT = 1 };
 typedef struct { enum BrtEventKind kind; uint32_t container; uint32_t row; int32_t value; } BrtEvent;
 int brt_poll_event(BrtRuntime *, int milliseconds, BrtEvent *);
+/* POLLING. brt_poll_event, brt_poll_input and brt_poll make a pass (the app's bus, queued updates,
+ * timeouts, system dialog answers) and return what it found; finding nothing, they wait up to
+ * MILLISECONDS for something to happen (a key, an event, a firmware callback finishing, a bus
+ * message, a timeout due) and make one more pass. MILLISECONDS -1 waits until something happens;
+ * 0 never waits. brt_poll_input also stops waiting when an event is queued, for the caller to take.
+ * (Before runtime 0.3-5 they slept the whole time, at most 1000 ms, and -1 was invalid.)
+ *
+ * An app with descriptors of its own waits on brt_poll_fds's with them instead: it fills at most
+ * CAP (3 is enough) and gives the time until the runtime next has work due in TIMEOUT_MS (-1:
+ * none, 0: something to take now), and the app then polls with 0. Returns how many it filled, -1
+ * on error. */
+int brt_poll_fds(BrtRuntime *, struct pollfd *fds, size_t cap, int *timeout_ms);
 /* A TOAST is shown by the firmware's notification centre (com.humanware.app.notification, the
  * service that BaseApp::displayToast calls over D-Bus) over whatever is current, this app's
  * screens or another app's, so it works while the app is in the background too. It shows for the

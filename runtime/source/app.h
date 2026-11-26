@@ -28,7 +28,11 @@ int bread_app_cells(void);
 int bread_app_probe(void);
 BreadApp *bread_app_open(const BreadAppOptions *);
 int bread_app_surface(BreadApp *,uint64_t view_id,unsigned flags);
+/* MILLISECONDS -1 waits until something happens (runtime 0.3-5; see brt_poll_event). */
 int bread_app_poll(BreadApp *,int milliseconds,BrtInput *);
+/* The descriptors to wait on with the app's own, and the time until the next poll is due in
+ * TIMEOUT_MS (-1: none): see brt_poll_fds. Then bread_app_poll with 0. Runtime 0.3-5. */
+int bread_app_poll_fds(BreadApp *,struct pollfd *fds,size_t cap,int *timeout_ms);
 int bread_app_state(BreadApp *,BrtState *);
 /* Launch argument from the firmware's own argument parser, exactly as stock apps
  * receive it. Baker's file-manager launches use key "content" with the file's

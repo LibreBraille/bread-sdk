@@ -42,7 +42,7 @@ int main(void) {
     while (!stopping) {
         if (bread_app_surface(app, 100, BRT_CAN_BACK) < 0) break;
         BrtInput event;
-        int ready = bread_app_poll(app, 20, &event);
+        int ready = bread_app_poll(app, -1, &event);   /* until something happens */
         if (ready < 0) break;
         if (ready && event.kind == BRT_INPUT_STATE) { /* focus changed */ }
         if (ready && event.kind == BRT_INPUT_COMMAND && event.command == BRT_COMMAND_BACK)
@@ -63,7 +63,8 @@ int main(void) {
 | --- | --- |
 | `bread_app_open` | Registers the application under its activity number and D-Bus service name, which must match its registry file. Activity 0 means the number Baker passes in `BREAD_ACTIVITY`. |
 | `bread_app_surface` | Declares the current view of a surface root and its input flags: `BRT_CAN_BACK`, `BRT_DISMISS_ANY`, `BRT_RAW_TERMINAL`, `BRT_EDITING`. |
-| `bread_app_poll` | Waits up to the given milliseconds for one input. Returns 1 with an input, 0 on timeout, -1 on error. |
+| `bread_app_poll` | Pumps the firmware and returns one input, waiting up to the given milliseconds for something to happen (a key, an event, a firmware callback finishing, a bus message, a timeout due) when there is none yet: -1 waits until something does, and 0 never waits. Returns 1 with an input, 0 otherwise, -1 on error. A signal also ends the wait. Before runtime 0.3-5 it slept the whole time, at most 1000 ms. |
+| `bread_app_poll_fds` | (Runtime 0.3-5.) For an application with descriptors of its own: the runtime's descriptors to `poll(2)` together with them, and the time until the runtime next has work due (-1: none). After the wait, call `bread_app_poll` with 0. |
 | `bread_app_state` | Reports whether the application is focused (`focused`) and showing its own screen rather than a native dialog (`root_current`). |
 | `bread_app_present` | Shows a frame: text, optional speech text, cursor, and dots added to cells. Present only while focused and `root_current`. |
 | `bread_app_argument` | Reads the launch argument for the current focus; see [Opening files](#opening-files). |
@@ -101,7 +102,7 @@ BrtRow rows[] = {{1, "new note"}, {2, "close"}};
 bread_app_rows(app, 0, rows, 2);
 while (!stopping) {
     BrtInput input;
-    if (bread_app_poll(app, 20, &input) < 0) break;
+    if (bread_app_poll(app, -1, &input) < 0) break;
     BreadEvent event;
     while (bread_app_event(app, &event) == 1) {
         if (event.kind == BREAD_EVENT_ACTIVATED && event.screen == 0 && event.row == 1)
