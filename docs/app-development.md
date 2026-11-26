@@ -463,6 +463,53 @@ reader's language. `app.h` names the general-purpose ones as `BREAD_TEXT_*`,
 such as `BREAD_TEXT_OK`, `BREAD_TEXT_CANCEL`, `BREAD_TEXT_PLEASE_WAIT` and
 `BREAD_TEXT_COMPLETED`. `bread_app_translate` returns their text.
 
+### Document editor
+
+`bread_app_doc` (bread-app-runtime 0.4-1) pushes the firmware's own document
+view, the one the stock text and braille editors use, over the top screen. The
+user edits with the firmware's keys: moves, selection, typing, find and
+replace, copy, cut and paste, routing keys and panning. The application loads
+and saves files itself.
+
+```c
+bread_app_wait(app, 9, BREAD_TEXT_LOADING, 0);          /* 1 MB takes about 1 s */
+bread_app_doc(app, 10, 0);
+/* after the next bread_app_poll: */
+if (bread_app_doc_set_text(app, 10, text, size, cursor, SIZE_MAX) < 0) { /* "document busy": retry after a poll */ }
+bread_app_pop(app, 9);
+```
+
+| Call | Purpose |
+| --- | --- |
+| `bread_app_doc` | Pushes a document. Flags: `BREAD_DOC_READ_ONLY`, `BREAD_DOC_BRAILLE` (six-dot cells, untranslated), `BREAD_DOC_CONFIRM_DELETE`, `BREAD_DOC_BRACKETS`. |
+| `bread_app_doc_set_text`, `bread_app_doc_text` | Replace or read the whole text, UTF-8. The text buffer is the caller's to `free()`. |
+| `bread_app_doc_state` | Length, cursor, selection, display window, changed, read-only, CRLF. Set `size` first. |
+| `bread_app_doc_set_cursor`, `bread_app_doc_select`, `bread_app_doc_replace` | Move the cursor and display, select, replace the selection. Positions are code points. |
+| `bread_app_doc_set_changed`, `bread_app_doc_set_flags` | Clear the changed state after a save; change flags. |
+| `bread_app_doc_command` | A firmware command, as the stock menus run it: find, find next and previous, replace, copy, cut, paste, select all, mark, cancel selection, insert date or time. |
+| `bread_app_doc_brf`, `bread_app_doc_paginate` | BRF page layout, and the text paginated as it will be saved. |
+
+Events: Exit is always `BREAD_EVENT_BACK` and the document stays on top until
+the application pops it, so it can ask to save first. The context-menu key is
+`BREAD_EVENT_MENU` (row 0, the cursor as value). `BREAD_EVENT_CHANGED` reports
+each change of the unsaved state; `BREAD_EVENT_CURSOR` the cursor after a key
+moved it, coalesced.
+
+Every `bread_app_doc_*` call is synchronous. The firmware's document takes no
+locks, so a call waits up to 250 ms for a key being handled and otherwise
+fails with "document busy"; it does the same for a document pushed in the same
+turn until the next poll has built it. Retry after the next `bread_app_poll`.
+Keys pressed during a call wait for it.
+
+Measured on the NLS eReader 3.1 emulator: setting 1 MB takes about 1.1 s,
+reading it about 0.1 s, moving the cursor to its middle about 0.17 s. Copy, cut
+and paste show the firmware's "copied" or "pasted" message and return only when
+it closes, about 5 s later; keys wait meanwhile. Save at the state change that
+reports `focused == 0` (see [Saving state](#saving-state)).
+
+There is no override for the braille grade yet: the document shows the user's
+grade. NLS eReader 3.0.1 refuses documents.
+
 ## Building
 
 Applications are cross-compiled for ARM hard float and must use only glibc

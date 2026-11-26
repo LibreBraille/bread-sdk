@@ -455,7 +455,7 @@ int bread_app_doc(BreadApp *,uint32_t screen,unsigned flags);
  * starting at DISPLAY (SIZE_MAX: the cursor's line). Clears the changed state. */
 int bread_app_doc_set_text(BreadApp *,uint32_t screen,const char *text,size_t size,size_t cursor,size_t display);
 /* The whole text as a new NUL-terminated UTF-8 buffer (free() it), its byte length in *SIZE; NULL on
- * error. One copy, about 10 ms per MB. */
+ * error. About 0.1 s per MB on the NLS eReader 3.1 emulator. */
 char *bread_app_doc_text(BreadApp *,uint32_t screen,size_t *size);
 typedef struct {size_t size;            /* sizeof(BreadDocState), set by the caller (append-only) */
  size_t length, cursor, selection_start, selection_end, display_start, display_end;

@@ -200,7 +200,7 @@ int brt_create_doc(BrtRuntime *, uint32_t container, uint32_t parent, unsigned f
  * clamped to the text; it clears the changed state. About 0.9 s per MB on the reader. */
 int brt_doc_set_text(BrtRuntime *, uint32_t container, const char *text, size_t size, size_t cursor, size_t display);
 /* The whole text as a new NUL-terminated UTF-8 buffer (free() it), its byte length in *SIZE (may be
- * NULL); NULL on error. About 10 ms per MB. */
+ * NULL); NULL on error. About 0.1 s per MB (emulator). */
 char *brt_doc_text(BrtRuntime *, uint32_t container, size_t *size);
 /* A document's state. SIZE is set by the caller to the size of the struct it has (fields are only
  * ever appended; the call fills those that fit). LENGTH is the text's code points; the selection
