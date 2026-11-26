@@ -182,9 +182,12 @@ int brt_editor_text(BrtRuntime *, uint32_t container, char *buffer, size_t size)
  * firmware profile whose document is not characterized (NLS eReader 3.0.1).
  *   BRT_DOC_READ_ONLY       the user cannot change the text (Document::setReadMode); the app still
  *                           can, and the keymap's ReadingMode key, which would toggle it, is held
+ *   BRT_DOC_BRAILLE         six-dot braille, as the stock braille editor edits: the text is cells
+ *                           U+2800..U+283F and control characters (line breaks, form feeds), shown
+ *                           untranslated
  *   BRT_DOC_CONFIRM_DELETE  the firmware's delete confirmation (the stock "require confirmation")
  *   BRT_DOC_BRACKETS        the stock begin and end of text brackets */
-enum BrtDocFlags { BRT_DOC_READ_ONLY = 1, BRT_DOC_CONFIRM_DELETE = 8, BRT_DOC_BRACKETS = 16 };
+enum BrtDocFlags { BRT_DOC_READ_ONLY = 1, BRT_DOC_BRAILLE = 2, BRT_DOC_CONFIRM_DELETE = 8, BRT_DOC_BRACKETS = 16 };
 int brt_create_doc(BrtRuntime *, uint32_t container, uint32_t parent, unsigned flags);
 /* The brt_doc_* calls act at once (they are not queued), on the opening thread; a document
  * created in the same turn is built first, once no native callback is in flight, and until then
@@ -229,6 +232,12 @@ enum BrtDocCommand { BRT_DOC_FIND = 1, BRT_DOC_FIND_NEXT, BRT_DOC_FIND_PREVIOUS,
     BRT_DOC_CUT, BRT_DOC_PASTE, BRT_DOC_SELECT_ALL, BRT_DOC_MARK, BRT_DOC_CANCEL_SELECTION, BRT_DOC_INSERT_DATE,
     BRT_DOC_INSERT_TIME };
 int brt_doc_command(BrtRuntime *, uint32_t container, int command);
+/* BRF page layout (EditPrompt::setBrfFormatting / setBrfFormatLimits): CELLS 10..42 per line and
+ * LINES 4..30 per page, or 0, 0 for none. brt_doc_paginate 1 shows the text paginated as it will be
+ * saved (EditPrompt::formatBrf: line breaks and form feeds added; read it then for a BRF save), 0
+ * removes the pagination again (cancelFormatting). */
+int brt_doc_brf(BrtRuntime *, uint32_t container, int cells, int lines);
+int brt_doc_paginate(BrtRuntime *, uint32_t container, int paginate);
 /* The firmware's FormDialog: the widgets the app adds to it (brt_add_text, brt_add_toggle,
  * brt_add_choice, brt_add_status with its id, in order; not action rows), then a CONFIRM row and a
  * CANCEL row. Shown with a text field first, it opens editing it. Committing a field reports it

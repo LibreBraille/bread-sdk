@@ -2462,7 +2462,12 @@ struct BrtRuntime {
         doc_set_changed(node.native.get(), true);
     }
     /* The BrtDocFlags this runtime knows. */
-    static constexpr unsigned doc_known = BRT_DOC_READ_ONLY | BRT_DOC_CONFIRM_DELETE | BRT_DOC_BRACKETS;
+    static constexpr unsigned doc_known = BRT_DOC_READ_ONLY | BRT_DOC_BRAILLE | BRT_DOC_CONFIRM_DELETE | BRT_DOC_BRACKETS;
+    /* A six-dot document's text: C0 controls (line breaks, form feeds) and cells U+2800..U+283F. */
+    static bool six_dot(const std::wstring &text) {
+        for (wchar_t c : text) if (static_cast<uint32_t>(c) >= 0x20 && (c < 0x2800 || c > 0x283F)) return false;
+        return true;
+    }
     /* Set the FLAGS bits that MASK names. READ_ONLY: Document::setReadMode (the document's flag and
      * the prompt's read-only byte). CONFIRM_DELETE: the prompt's delete-confirmation byte.
      * BRACKETS: MultilineEditPrompt::setDisplayBeginEndBrackets, which moves the content's
@@ -2473,6 +2478,10 @@ struct BrtRuntime {
         if (mask & BRT_DOC_READ_ONLY)
             symbol<void(*)(void*,bool)>(libraries[0], "_ZN8Document11setReadModeEb")(doc, flags & BRT_DOC_READ_ONLY);
         if (mask & BRT_DOC_CONFIRM_DELETE) prompt[profile->multiline_confirm] = (flags & BRT_DOC_CONFIRM_DELETE) ? 1 : 0;
+        /* Six-dot braille: the content shows code points as raw cells, untranslated
+         * (EditPrompt::setUseBrailleTable(false), as the stock braille editor sets it). */
+        if (mask & BRT_DOC_BRAILLE)
+            symbol<void(*)(void*,bool)>(libraries[0], "_ZN10EditPrompt18setUseBrailleTableEb")(prompt, !(flags & BRT_DOC_BRAILLE));
         if (mask & BRT_DOC_BRACKETS) {
             DocSpan was = doc_span(node);
             DocMute mute(*this, node);
@@ -3785,6 +3794,13 @@ static DocCall doc_call(BrtRuntime *self, uint32_t id) {
         }
     throw std::runtime_error("document busy");
 }
+/* A six-dot document takes only cells and line breaks. */
+static void doc_check(BrtRuntime *self, const Container &node, const std::wstring &text) {
+    unsigned flags;
+    { std::lock_guard<std::recursive_mutex> lock(self->ui_mutex); flags = node.doc_flags; }
+    if ((flags & BRT_DOC_BRAILLE) && !BrtRuntime::six_dot(text))
+        throw std::runtime_error("a braille document takes only six-dot cells (U+2800..U+283F) and control characters");
+}
 extern "C" int brt_doc_set_text(BrtRuntime *self, uint32_t id, const char *text, size_t size, size_t cursor, size_t display) {
     try {
         error.clear(); if (!self || (!text && size)) throw std::runtime_error("invalid document text");
@@ -3793,6 +3809,7 @@ extern "C" int brt_doc_set_text(BrtRuntime *self, uint32_t id, const char *text,
         if (!BrtRuntime::wide(text, size, checked)) throw std::runtime_error("document text is not valid UTF-8");
         self->check();
         auto call = doc_call(self, id);
+        doc_check(self, *call.node, checked);
         {
             BrtRuntime::DocMute mute(*self, *call.node);
             self->doc_set_text(call.doc, std::string(text, size), checked.size(), cursor, display);
@@ -3866,6 +3883,7 @@ extern "C" int brt_doc_replace(BrtRuntime *self, uint32_t id, const char *text, 
         if (!BrtRuntime::wide(text, size, checked)) throw std::runtime_error("document text is not valid UTF-8");
         self->check();
         auto call = doc_call(self, id);
+        doc_check(self, *call.node, checked);
         self->doc_replace(*call.node, checked);
         self->doc_settle(*call.node);
         return 0;
@@ -3888,6 +3906,33 @@ extern "C" int brt_doc_set_flags(BrtRuntime *self, uint32_t id, unsigned flags, 
         unsigned now;
         { std::lock_guard<std::recursive_mutex> lock(self->ui_mutex); now = call.node->doc_flags; }
         if (unsigned changing = mask & (flags ^ now)) self->doc_apply(*call.node, flags, changing);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_brf(BrtRuntime *self, uint32_t id, int cells, int lines) {
+    try {
+        error.clear();
+        bool off = !cells && !lines;
+        if (!self || (!off && (cells < 10 || cells > 42 || lines < 4 || lines > 30))) throw std::runtime_error("invalid BRF page layout");
+        self->check();
+        auto call = doc_call(self, id);
+        auto lib = self->libraries[0];
+        symbol<void(*)(void*,bool)>(lib, "_ZN10EditPrompt16setBrfFormattingEb")(call.prompt, !off);
+        if (!off) symbol<void(*)(void*,int,int)>(lib, "_ZN10EditPrompt18setBrfFormatLimitsEii")(call.prompt, cells, lines);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_paginate(BrtRuntime *self, uint32_t id, int paginate) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid document request");
+        self->check();
+        auto call = doc_call(self, id);
+        {
+            BrtRuntime::DocMute mute(*self, *call.node);
+            if (paginate) symbol<void(*)(void*,bool)>(self->libraries[0], "_ZN10EditPrompt9formatBrfEb")(call.prompt, true);
+            else symbol<void(*)(void*)>(self->libraries[0], "_ZN10EditPrompt16cancelFormattingEv")(call.prompt);
+        }
+        self->doc_settle(*call.node);
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }

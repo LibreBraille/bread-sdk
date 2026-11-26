@@ -113,6 +113,18 @@ static int moved_to = -1;                           // where the firmware's next
 /* A key whose handler is slow (the firmware working, or waiting on the bus), for the gate. */
 static std::atomic<bool> key_started{false};
 static void slow_key(void *, const void *) { key_started = true; std::this_thread::sleep_for(std::chrono::milliseconds(700)); }
+/* Six-dot braille and BRF: the prompt's calls. */
+static int use_table = -1, brf_on = -1, brf_cells, brf_lines, formatted, cancelled;
+extern "C" void fake_use_table(void *, bool) __asm__("_ZN10EditPrompt18setUseBrailleTableEb");
+extern "C" void fake_use_table(void *, bool on) { use_table = on; }
+extern "C" void fake_brf(void *, bool) __asm__("_ZN10EditPrompt16setBrfFormattingEb");
+extern "C" void fake_brf(void *, bool on) { brf_on = on; }
+extern "C" void fake_brf_limits(void *, int, int) __asm__("_ZN10EditPrompt18setBrfFormatLimitsEii");
+extern "C" void fake_brf_limits(void *, int cells, int lines) { brf_cells = cells; brf_lines = lines; }
+extern "C" void fake_format(void *, bool) __asm__("_ZN10EditPrompt9formatBrfEb");
+extern "C" void fake_format(void *, bool) { ++formatted; }
+extern "C" void fake_cancel_format(void *) __asm__("_ZN10EditPrompt16cancelFormattingEv");
+extern "C" void fake_cancel_format(void *) { ++cancelled; }
 static std::vector<int> changed_calls;
 static int read_mode_calls, brackets_calls;
 extern "C" void fake_replace(void *, std::wstring, bool)
@@ -396,7 +408,7 @@ int main() {
            prompt[host.edit_readonly] == 1 && doc->doc_flags == BRT_DOC_READ_ONLY);
     assert(brt_doc_set_flags(&rt, 70, BRT_DOC_READ_ONLY, BRT_DOC_READ_ONLY) == 0 && read_mode_calls == 1);   // unchanged
     assert(brt_doc_replace(&rt, 70, "!", 1) == 0 && text_model == L"!h\u00e9y world" && prompt[host.edit_readonly] == 1);
-    for (unsigned bad : {2u, 4u, 32u, 0x80000000u})
+    for (unsigned bad : {4u, 32u, 0x80000000u})
         assert(brt_doc_set_flags(&rt, 70, bad, bad) == -1 && std::string(brt_error()) == "invalid document flags");
     assert(brt_doc_set_flags(&rt, 70, 0, BRT_DOC_READ_ONLY) == 0 && read_mode_calls == 2 && !prompt[host.edit_readonly]);
     assert(brt_doc_set_flags(&rt, 70, BRT_DOC_CONFIRM_DELETE, BRT_DOC_CONFIRM_DELETE) == 0 && prompt[host.multiline_confirm] == 1);
@@ -487,6 +499,31 @@ int main() {
         assert(text && size == 11);
         std::free(text);
         rt.events.clear(); rt.original_key = nullptr;
+    }
+
+    // 13. Six-dot braille: untranslated cells and only cells and controls as text; typed cells are
+    // the firmware's.
+    {
+        rt.focused = true; rt.current = native;
+        assert(brt_doc_set_flags(&rt, 70, BRT_DOC_BRAILLE, BRT_DOC_BRAILLE) == 0 && use_table == 0);
+        assert(brt_doc_set_text(&rt, 70, "a", 1, 0, SIZE_MAX) == -1 &&
+               std::string(brt_error()).find("six-dot cells") != std::string::npos);
+        const char cells[] = "\xe2\xa0\x93\n\xe2\xa0\xbf\x0c";   // dots 125, line break, 123456, form feed
+        assert(brt_doc_set_text(&rt, 70, cells, sizeof cells - 1, 0, SIZE_MAX) == 0 && text_model.size() == 4);
+        assert(brt_doc_set_text(&rt, 70, "\xe2\xa1\x80", 3, 0, SIZE_MAX) == -1);   // U+2840: dot 7
+        assert(brt_doc_replace(&rt, 70, "x", 1) == -1 && brt_doc_replace(&rt, 70, "\xe2\xa0\x81", 3) == 0);
+        int keys_before = key_calls;
+        uint32_t dot78[5] = {1, 1, 0, 0x128c1, 1};                  // dots 1, 7, 8, with the firmware's 0x10000 bit
+        assert(BrtRuntime::doc_key(native, dot78) && key_calls == keys_before + 1);   // the firmware's: typed
+        assert(brt_doc_set_flags(&rt, 70, 0, BRT_DOC_BRAILLE) == 0 && use_table == 1);
+        assert(brt_doc_set_text(&rt, 70, hello, 11, 0, SIZE_MAX) == 0);
+        // BRF page layout and pagination.
+        assert(brt_doc_brf(&rt, 70, 40, 25) == 0 && brf_on == 1 && brf_cells == 40 && brf_lines == 25);
+        assert(brt_doc_brf(&rt, 70, 9, 25) == -1 && brt_doc_brf(&rt, 70, 40, 31) == -1 && brt_doc_brf(&rt, 70, 0, 25) == -1);
+        assert(std::string(brt_error()) == "invalid BRF page layout");
+        assert(brt_doc_paginate(&rt, 70, 1) == 0 && formatted == 1 && brt_doc_paginate(&rt, 70, 0) == 0 && cancelled == 1);
+        assert(brt_doc_brf(&rt, 70, 0, 0) == 0 && brf_on == 0);
+        rt.events.clear();
     }
 
     // 6. Focus: the firmware's onFocus, then edit mode again if it was left.

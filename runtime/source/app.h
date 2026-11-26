@@ -445,9 +445,11 @@ const char *bread_app_error(void);
  * bread_app_wait first for large files.
  * FLAGS:
  *   READ_ONLY       the user cannot change the text (the app still can); the read-mode key is held
+ *   BRAILLE         six-dot braille editing (the braille editor's mode): text is U+2800..U+283F
+ *                   cells and line breaks, shown untranslated
  *   CONFIRM_DELETE  the firmware's delete confirmation (the stock "require confirmation")
  *   BRACKETS        the stock begin/end-of-text brackets */
-enum {BREAD_DOC_READ_ONLY=1,BREAD_DOC_CONFIRM_DELETE=8,BREAD_DOC_BRACKETS=16};
+enum {BREAD_DOC_READ_ONLY=1,BREAD_DOC_BRAILLE=2,BREAD_DOC_CONFIRM_DELETE=8,BREAD_DOC_BRACKETS=16};
 int bread_app_doc(BreadApp *,uint32_t screen,unsigned flags);
 /* Replace the whole text (SIZE bytes of UTF-8, no NUL), with the cursor at CURSOR and the display
  * starting at DISPLAY (SIZE_MAX: the cursor's line). Clears the changed state. */
@@ -472,6 +474,11 @@ enum {BREAD_DOC_FIND=1,BREAD_DOC_FIND_NEXT,BREAD_DOC_FIND_PREVIOUS,BREAD_DOC_REP
  BREAD_DOC_COPY,BREAD_DOC_CUT,BREAD_DOC_PASTE,BREAD_DOC_SELECT_ALL,BREAD_DOC_MARK,
  BREAD_DOC_CANCEL_SELECTION,BREAD_DOC_INSERT_DATE,BREAD_DOC_INSERT_TIME};
 int bread_app_doc_command(BreadApp *,uint32_t screen,int command);
+/* BRF page layout: CELLS 10..42 per line, LINES 4..30 per page; 0, 0 turns it off. PAGINATE 1
+ * shows the text paginated as it will be saved (the stock preview, and what to read for a BRF
+ * save), 0 removes the pagination. */
+int bread_app_doc_brf(BreadApp *,uint32_t screen,int cells,int lines);
+int bread_app_doc_paginate(BreadApp *,uint32_t screen,int paginate);
 #ifdef __cplusplus
 }
 #endif

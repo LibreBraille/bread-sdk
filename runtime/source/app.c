@@ -719,3 +719,9 @@ int bread_app_doc_set_flags(BreadApp *self,uint32_t screen,unsigned flags,unsign
 int bread_app_doc_command(BreadApp *self,uint32_t screen,int command){
  return self?failed(brt_doc_command(self->native,screen,command)):-1;
 }
+int bread_app_doc_brf(BreadApp *self,uint32_t screen,int cells,int lines){
+ return self?failed(brt_doc_brf(self->native,screen,cells,lines)):-1;
+}
+int bread_app_doc_paginate(BreadApp *self,uint32_t screen,int paginate){
+ return self?failed(brt_doc_paginate(self->native,screen,paginate)):-1;
+}
