@@ -470,10 +470,22 @@ int bread_app_file_alias(BreadApp *,const char *path,char *buffer,size_t size);
  *                            answers 0.
  *         BREAD_PICK_FOLDER  folders only, "go to parent", then "select folder", which answers 1
  *                            with the folder shown.
+ *         BREAD_PICK_SAVE    the stock Save As form: "filename" (a text field, editing when it
+ *                            opens), "save", "cancel", "change path" (a FOLDER browser starting at
+ *                            START) and the destination folder. Answers 1 with a path that is a
+ *                            legal name, on writable storage, and either new or confirmed for
+ *                            overwriting (BREAD_PICKED_EXISTS and BREAD_PICKED_OVERWRITE).
+ *                            "cancel", or Exit, answers 0. The application writes the file and
+ *                            shows "saved" (BREAD_TEXT_SAVED) itself.
  *   START     the folder to open in (NULL: the documents folder), absolute. Pass the folder of the
  *             file last opened or saved, as the stock editors do. A START that is on no storage
  *             medium, or no longer exists, opens the documents folder instead.
  *   SELECT    the name to put the cursor on in START (NULL: the first row).
+ *   FOLDER    SAVE's destination (NULL: the folder the last OPEN picker of this process was left
+ *             in, or the documents folder).
+ *   NAME      SAVE's initial name (NULL: empty). Pass the current name without its extension.
+ *   EXTENSION SAVE: required, without the dot; appended unless the name already ends with it,
+ *             ignoring case.
  *   FILTER    OPEN: NULL-terminated extensions without the dot, matched ignoring case; NULL admits
  *             every file. A name with no extension is hidden whenever FILTER is set. Names that
  *             start with "." or "~" are never shown.

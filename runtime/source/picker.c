@@ -341,7 +341,7 @@ int bread_picker_alias(const BreadPickPlatform *p,const char *path,char *buffer,
 enum{ENTRY_ROWS=16382,WAIT_ABOVE=2000,LAYERS=8,MESSAGE_MS=5000};
 enum{ROW_PARENT=0xFFFFFFF0u,ROW_SELECT=0xFFFFFFF1u,ROW_MEDIUM=0x80000000u};
 enum{ID_CHOOSER=BREAD_PICKER_FIRST_ID,ID_MENU,ID_DIALOG,ID_QUESTION,ID_INFO,ID_MESSAGE,ID_WAIT};
-enum{L_WAIT=1,L_MESSAGE,L_MENU,L_SORT,L_DRIVE,L_INFO,L_RENAME,L_RENAME_OVERWRITE,L_DELETE,L_ENCODING};
+enum{L_WAIT=1,L_MESSAGE,L_MENU,L_SORT,L_DRIVE,L_INFO,L_RENAME,L_RENAME_OVERWRITE,L_DELETE,L_ENCODING,L_SAVE_OVERWRITE};
 typedef struct {uint32_t id,parent;int kind,then;} Layer;
 typedef struct {
  uint32_t id;int folders,at_list,medium;
@@ -362,8 +362,16 @@ struct BreadPicker{
  int change;char *change_from,*change_to;  /* the last rename or delete, until the next poll */
  char *path,*left,*chosen,*chosen_encoding;BreadPicked picked;
  char *mounts;time_t mounts_read;   /* the mounts file as last read, and when */
+ int chooser,overwrite;char dest[PATH_MAX];  /* SAVE: the folder chooser showing; overwriting; the destination */
 };
 static void take_keys(BreadPicker *,Browser *);
+static int form_event(BreadPicker *,const BrtEvent *,BreadEvent *);
+static void chooser_selected(BreadPicker *,Browser *);
+static void close_chooser(BreadPicker *);
+static void form_media(BreadPicker *);
+static void edit_name(BreadPicker *);
+static int build_form(BreadPicker *);
+static void destination(BreadPicker *,const char *);
 /* Where the last OPEN picker of this process was left (SAVE's default destination). */
 static char last_open_folder[PATH_MAX];
 static char *dupe(const char *s){return s?strdup(s):NULL;}
@@ -564,14 +572,16 @@ static int finish(BreadPicker *pk,int answer,const char *path,const char *name,B
  pk->answer=answer;
  free(pk->path);pk->path=strdup(answer&&path?path:"");
  free(pk->chosen);pk->chosen=strdup(answer&&name?name:"");
- free(pk->left);pk->left=strdup(b->at_list?"":b->dir);
- if(pk->mode==BREAD_PICK_OPEN)snprintf(last_open_folder,sizeof last_open_folder,"%s",b->at_list?"":b->dir);
+ const char *left=pk->mode==BREAD_PICK_SAVE?pk->dest:b->at_list?"":b->dir;
+ free(pk->left);pk->left=strdup(left);
+ if(pk->mode==BREAD_PICK_OPEN)snprintf(last_open_folder,sizeof last_open_folder,"%s",left);
  pk->picked=(BreadPicked){sizeof(BreadPicked),0,(unsigned)bread_picker_sort(pk->p),0,0};
  if(answer&&pk->path){
   struct stat s;
   if(!file_stat(pk->path,&s)){pk->picked.flags|=BREAD_PICKED_EXISTS;if(!S_ISDIR(s.st_mode)){pk->picked.file_size=s.st_size;pk->picked.modified=s.st_mtime;}}
+  if(pk->overwrite)pk->picked.flags|=BREAD_PICKED_OVERWRITE;
   if(medium_of(b->media,b->media_count,pk->path)>0)pk->picked.flags|=BREAD_PICKED_REMOVABLE;
-  if(read_only(b,b->dir))pk->picked.flags|=BREAD_PICKED_READ_ONLY;
+  if(read_only(b,pk->mode==BREAD_PICK_SAVE?pk->dest:b->dir))pk->picked.flags|=BREAD_PICKED_READ_ONLY;
  }
  if(!pk->path||!pk->chosen||!pk->left)fprintf(stderr,"bread picker: out of memory\n");
  bread_picker_release(pk);
@@ -587,6 +597,7 @@ static int activate(BreadPicker *pk,Browser *b,uint32_t row,BreadEvent *out){
  }
  if(row==ROW_PARENT){up(pk,b);return 0;}
  if(row==ROW_SELECT){
+  if(pk->mode==BREAD_PICK_SAVE){chooser_selected(pk,b);return 0;}
   const char *slash=strrchr(b->dir,'/');
   return finish(pk,1,b->dir,slash?slash+1:b->dir,out);
  }
@@ -605,7 +616,10 @@ int bread_picker_open(BreadPicker **out,BrtRuntime *native,const BreadPickPlatfo
  if(request->size<sizeof(BreadPick)){fail("file picker request too small: this runtime's BreadPick is %zu bytes",sizeof(BreadPick));return -1;}
  for(size_t i=sizeof(BreadPick);i<request->size;i++)
   if(((const unsigned char*)request)[i]){fail("file picker request has fields this runtime does not know");return -1;}
- if(request->mode!=BREAD_PICK_OPEN&&request->mode!=BREAD_PICK_FOLDER){fail("invalid file picker mode");return -1;}
+ if(request->mode>BREAD_PICK_SAVE){fail("invalid file picker mode");return -1;}
+ if(request->mode==BREAD_PICK_SAVE&&(!request->extension||!*request->extension||strchr(request->extension,'/')||strchr(request->extension,'.'))){
+  fail("a file picker saving needs an extension without '/' or '.'");return -1;
+ }
  if(request->flags&~(unsigned)(BREAD_PICK_MANAGE|BREAD_PICK_ENCODING|BREAD_PICK_BRAILLE)){fail("invalid file picker flags");return -1;}
  if((request->start&&request->start[0]!='/')||(request->folder&&request->folder[0]!='/')){fail("file picker folders must be absolute");return -1;}
  BreadPicker *pk=calloc(1,sizeof *pk);if(!pk){fail("out of memory");return -1;}
@@ -628,6 +642,11 @@ int bread_picker_open(BreadPicker **out,BrtRuntime *native,const BreadPickPlatfo
   fail("%s",brt_error());(void)brt_destroy_container(native,screen);bread_picker_free(pk);return -1;
  }
  pk->open=1;
+ if(pk->mode==BREAD_PICK_SAVE){
+  destination(pk,pk->folder);
+  if(build_form(pk)<0){fail("%s",brt_error());(void)brt_destroy_container(native,screen);pk->open=0;bread_picker_free(pk);return -1;}
+  *out=pk;return created|shown;
+ }
  if(pk->flags&BREAD_PICK_MANAGE)take_keys(pk,b);
  start(pk,b,pk->start,pk->select);
  *out=pk;return created|shown;
@@ -641,6 +660,7 @@ void bread_picker_release(BreadPicker *pk){
  if(pk->open&&pk->mode==BREAD_PICK_OPEN&&!pk->answered){
   Browser *b=&pk->browser;snprintf(last_open_folder,sizeof last_open_folder,"%s",b->at_list?"":b->dir);
  }
+ if(pk->chooser){if(brt_destroy_container(pk->native,ID_CHOOSER)<0)fprintf(stderr,"bread picker: %s\n",brt_error());pk->chooser=0;}
  pk->open=0;free_browser(&pk->browser);
 }
 void bread_picker_free(BreadPicker *pk){
@@ -657,6 +677,7 @@ int bread_picker_answered(const BreadPicker *pk){return pk&&pk->answered;}
 int bread_picker_owns(const BreadPicker *pk,uint32_t container){
  if(!pk||!pk->open)return 0;
  if(container==pk->screen)return 1;
+ if(pk->chooser&&container==ID_CHOOSER)return 1;
  for(size_t i=0;i<pk->layer_count;i++)if(pk->layers[i].id==container)return 1;
  return 0;
 }
@@ -818,7 +839,7 @@ static void info(BreadPicker *pk,Browser *b,const BreadPickEntry *e){
 }
 /* RENAME: the firmware's value dialog with the full name, checked as Save As checks a name (an
  * illegal character is refused, not dropped), a name taken asking the overwrite question first. */
-enum{THEN_NONE=0,THEN_RENAME};
+enum{THEN_NONE=0,THEN_RENAME,THEN_EDIT};
 static void rename_dialog(BreadPicker *pk,Browser *b,const char *text){
  push_layer(pk,ID_DIALOG,b->id,L_RENAME,0,brt_create_value(pk->native,ID_DIALOG,b->id,"Mess_Rename",text,
   "Mess_Confirm","Mess_Cancel",0));
@@ -944,7 +965,11 @@ static int layer_done(BreadPicker *pk,const Layer *l,const BrtEvent *e,BreadEven
   case L_MENU:return answered?act(pk,b,(int)e->row):0;
   case L_MESSAGE:
    if(l->then==THEN_RENAME)rename_dialog(pk,b,pk->typed?pk->typed:"");
+   else if(l->then==THEN_EDIT)edit_name(pk);
    return 0;
+  case L_SAVE_OVERWRITE:
+   if(answered&&e->value==1&&pk->to){pk->overwrite=1;char *path=strdup(pk->to),*name=strdup(pk->typed?pk->typed:"");int r=finish(pk,1,path,name,out);free(path);free(name);return r;}
+   edit_name(pk);return 0;
   case L_RENAME:return answered&&e->value==1&&pk->typed?renamed(pk,b,out):0;
   case L_ENCODING:if(answered)encoding_chosen(pk,e->row);return 0;
   case L_DELETE:return deleted(pk,b,answered&&e->value==1,out);
@@ -968,7 +993,8 @@ static int layer_done(BreadPicker *pk,const Layer *l,const BrtEvent *e,BreadEven
 }
 int bread_picker_take(BreadPicker *pk,const BrtEvent *e,BreadEvent *out){
  Browser *b=&pk->browser;
- if(e->container==b->id){
+ if(pk->mode==BREAD_PICK_SAVE&&e->container==pk->screen)return form_event(pk,e,out);
+ if(e->container==b->id&&(pk->mode!=BREAD_PICK_SAVE||pk->chooser)){
   switch(e->kind){
    case BRT_EVENT_FOCUSED:b->cursor=e->value<0?0:(size_t)e->value;return 0;
    case BRT_EVENT_ACTIVATED:return activate(pk,b,e->row,out);
@@ -980,6 +1006,7 @@ int bread_picker_take(BreadPicker *pk,const BrtEvent *e,BreadEvent *out){
     pk->target=b->cursor;return key(pk,b,(uint32_t)e->value);
    case BRT_EVENT_EXIT:
     if(!b->at_list){up(pk,b);return 0;}
+    if(pk->mode==BREAD_PICK_SAVE){close_chooser(pk);return 0;}
     return finish(pk,0,NULL,NULL,out);
    default:return 0;
   }
@@ -1035,10 +1062,123 @@ static void follow_media(BreadPicker *pk,Browser *b){
  Layer *drive=layer(pk,ID_DIALOG);
  if(drive&&drive->kind==L_DRIVE){(void)brt_close_container(pk->native,ID_DIALOG);drop_layer(pk,ID_DIALOG);choose_drive(pk,b);}
 }
+/* SAVE AS (BREAD_PICK_SAVE): SCREEN is the stock form, "filename" (a text field, editing when it
+ * opens), "save", "cancel", "change path", and the destination folder's alias; "change path" is a
+ * FOLDER browser of its own (ID_CHOOSER) starting at START. */
+enum{FORM_FIELD=1,FORM_SAVE,FORM_CANCEL,FORM_CHANGE,FORM_FOLDER};
+static void edit_name(BreadPicker *pk){
+ if(brt_edit_field(pk->native,pk->screen,FORM_FIELD)<0)fprintf(stderr,"bread picker: %s\n",brt_error());
+}
+static void form_message(BreadPicker *pk,const char *text){message(pk,pk->screen,text,THEN_EDIT);}
+static void label_destination(BreadPicker *pk){
+ Browser *b=&pk->browser;
+ char *alias=alias_of(pk->p,b->media,b->media_count,pk->dest,1);
+ if(brt_set_label(pk->native,pk->screen,FORM_FOLDER-1,alias?alias:pk->dest)<0)fprintf(stderr,"bread picker: %s\n",brt_error());
+ free(alias);
+}
+/* The destination: FOLDER, else where the last OPEN picker was left, else the documents folder. */
+static void destination(BreadPicker *pk,const char *folder){
+ Browser *b=&pk->browser;
+ refresh_media(pk,b);
+ snprintf(pk->dest,sizeof pk->dest,"%s",folder&&*folder?folder:*last_open_folder?last_open_folder:pk->p->documents);
+ size_t n=strlen(pk->dest);while(n>1&&pk->dest[n-1]=='/')pk->dest[--n]=0;
+ struct stat s;
+ if(medium_of(b->media,b->media_count,pk->dest)<0||file_stat(pk->dest,&s)||!S_ISDIR(s.st_mode))
+  snprintf(pk->dest,sizeof pk->dest,"%s",pk->p->documents);
+}
+static int build_form(BreadPicker *pk){
+ BrtRuntime *n=pk->native;uint32_t id=pk->screen;
+ Browser *b=&pk->browser;
+ char *alias=alias_of(pk->p,b->media,b->media_count,pk->dest,1);
+ int good=brt_add_text(n,id,FORM_FIELD,"Mess_Filename",pk->name?pk->name:"",0)>=0&&
+  brt_insert_row(n,id,1,FORM_SAVE,"Mess_Save")>=0&&brt_insert_row(n,id,2,FORM_CANCEL,"Mess_Cancel")>=0&&
+  brt_insert_row(n,id,3,FORM_CHANGE,"Mess_ChangePath")>=0&&brt_insert_row(n,id,4,FORM_FOLDER,alias?alias:pk->dest)>=0&&
+  brt_edit_field(n,id,FORM_FIELD)>=0;
+ free(alias);
+ return good?0:-1;
+}
+static void open_chooser(BreadPicker *pk){
+ Browser *b=&pk->browser;
+ if(pk->chooser)return;
+ int created=brt_create_container(pk->native,ID_CHOOSER,BRT_NO_PARENT,"bread picker folders");
+ if(created<0||brt_set_can_back(pk->native,ID_CHOOSER,1)<0||brt_show_container(pk->native,ID_CHOOSER)<0){
+  fprintf(stderr,"bread picker: %s\n",brt_error());if(created>=0)(void)brt_destroy_container(pk->native,ID_CHOOSER);return;
+ }
+ pk->chooser=1;b->id=ID_CHOOSER;b->folders=1;b->cursor=0;
+ start(pk,b,pk->start,NULL);
+}
+/* Back to the form: the chooser and everything over it go. */
+static void close_chooser(BreadPicker *pk){
+ if(!pk->chooser)return;
+ if(brt_show_container(pk->native,pk->screen)<0)fprintf(stderr,"bread picker: %s\n",brt_error());
+ for(size_t i=pk->layer_count;i-->0;)if(pk->layers[i].parent==ID_CHOOSER||pk->layers[i].id==ID_WAIT){
+  uint32_t id=pk->layers[i].id;(void)brt_close_container(pk->native,id);drop_layer(pk,id);
+ }
+ if(brt_destroy_container(pk->native,ID_CHOOSER)<0)fprintf(stderr,"bread picker: %s\n",brt_error());
+ pk->chooser=0;free_browser(&pk->browser);pk->browser.at_list=0;
+}
+static void chooser_selected(BreadPicker *pk,Browser *b){
+ snprintf(pk->dest,sizeof pk->dest,"%s",b->dir);
+ close_chooser(pk);label_destination(pk);edit_name(pk);
+}
+/* "save", or Enter in the field: the name checked as the stock Save As checks it. */
+static int save(BreadPicker *pk,BreadEvent *out){
+ Browser *b=&pk->browser;
+ int length=brt_text_value(pk->native,pk->screen,FORM_FIELD,NULL,0);
+ char *name=length>=0?malloc((size_t)length+1):NULL;
+ if(!name||brt_text_value(pk->native,pk->screen,FORM_FIELD,name,(size_t)length+1)!=length){free(name);fprintf(stderr,"bread picker: %s\n",brt_error());return 0;}
+ int check=bread_picker_name(pk->p,name),result=0;
+ struct stat s;
+ if(check==BREAD_NAME_EMPTY){(void)brt_set_text(pk->native,pk->screen,FORM_FIELD,"");form_message(pk,"Mess_FileNameCannotBeEmpty");}
+ else if(check==BREAD_NAME_INVALID_CHARACTER)form_message(pk,"Mess_InvalidCharacter");
+ else if(check!=BREAD_NAME_OK)form_message(pk,"Mess_InvalidName");
+ else if(file_stat(pk->dest,&s)||!S_ISDIR(s.st_mode))form_message(pk,"Mess_MissingFolder");
+ else if(read_only(b,pk->dest))form_message(pk,"Mess_ReadOnly");
+ else{
+  size_t n=strlen(name),e=strlen(pk->extension);
+  int has=n>e+1&&name[n-e-1]=='.'&&!lower_compare(name+n-e,pk->extension);
+  char *full=malloc(n+e+2);
+  if(full){memcpy(full,name,n+1);if(!has){full[n]='.';memcpy(full+n+1,pk->extension,e+1);}}
+  char *path=full?join(pk->dest,full):NULL;
+  if(!path)fprintf(stderr,"bread picker: out of memory\n");
+  else if(!file_stat(path,&s)&&S_ISDIR(s.st_mode))form_message(pk,"Mess_FileFolderNameAlreadyExists");
+  else if(!file_stat(path,&s)){
+   free(pk->to);pk->to=strdup(path);free(pk->typed);pk->typed=strdup(full);
+   push_layer(pk,ID_QUESTION,pk->screen,L_SAVE_OVERWRITE,0,
+    brt_create_question(pk->native,ID_QUESTION,pk->screen,"Mess_PasteOverwrite","Mess_Yes","Mess_No",0));
+  }else result=finish(pk,1,path,full,out);
+  free(path);free(full);
+ }
+ free(name);return result;
+}
+static int form_event(BreadPicker *pk,const BrtEvent *e,BreadEvent *out){
+ if(e->kind==BRT_EVENT_EXIT)return finish(pk,0,NULL,NULL,out);
+ if(e->kind!=BRT_EVENT_ACTIVATED)return 0;
+ switch(e->row){
+  case FORM_FIELD:case FORM_SAVE:return save(pk,out);
+  case FORM_CANCEL:return finish(pk,0,NULL,NULL,out);
+  case FORM_CHANGE:case FORM_FOLDER:open_chooser(pk);return 0;
+  default:return 0;
+ }
+}
+/* The media changed: the chooser follows them as a browser does; a destination on a medium that
+ * is gone becomes the documents folder, with "missing folder". */
+static void form_media(BreadPicker *pk){
+ Browser *b=&pk->browser;
+ if(pk->chooser)follow_media(pk,b);else refresh_media(pk,b);
+ if(medium_of(b->media,b->media_count,pk->dest)<0){
+  snprintf(pk->dest,sizeof pk->dest,"%s",pk->p->documents);label_destination(pk);
+  if(!pk->chooser){
+   while(pk->layer_count){uint32_t id=pk->layers[pk->layer_count-1].id;(void)brt_close_container(pk->native,id);drop_layer(pk,id);}
+   form_message(pk,"Mess_MissingFolder");
+  }
+ }
+}
 void bread_picker_tick(BreadPicker *pk){
  if(!pk->open)return;
  Browser *b=&pk->browser;
- if(media_moved(pk))follow_media(pk,b);
+ int browsing=pk->mode!=BREAD_PICK_SAVE||pk->chooser;
+ if(media_moved(pk)){if(pk->mode==BREAD_PICK_SAVE)form_media(pk);else follow_media(pk,b);}
  if(b->pending){
   char *dir=b->pending,*select=b->pending_select;b->pending=b->pending_select=NULL;
   list(pk,b,dir,select,0);
@@ -1048,7 +1188,7 @@ void bread_picker_tick(BreadPicker *pk){
  /* Back in focus: the folder may have changed meanwhile; keep the cursor on the same entry. */
  BrtState s;
  if(!brt_state(pk->native,&s)){
-  if(pk->focus_known&&s.focused&&!pk->focused&&!pk->layer_count&&!b->at_list){
+  if(browsing&&pk->focus_known&&s.focused&&!pk->focused&&!pk->layer_count&&!b->at_list){
    char name[NAME_MAX+1]="";
    if(b->cursor<b->count)snprintf(name,sizeof name,"%s",b->entries[b->cursor].name);
    char dir[PATH_MAX];snprintf(dir,sizeof dir,"%s",b->dir);

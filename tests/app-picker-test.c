@@ -334,7 +334,8 @@ static void send(BreadApp *app, enum BrtEventKind kind, uint32_t container, uint
 }
 /* The current container's rows, "|"-joined, with the cursor's row in brackets. */
 static const char *shown(uint32_t id) {
-    static char out[1 << 16]; size_t k = 0; Fake *f = fake(id); assert(f);
+    static char out[1 << 16]; size_t k = 0; Fake *f = fake(id); if (!f) fprintf(stderr, "no container %08x (current %08x)\n", (unsigned)id, (unsigned)fake_current);
+    assert(f);
     out[0] = 0;
     for (size_t i = 0; i < f->rows; i++)
         k += (size_t)snprintf(out + k, sizeof out - k, "%s%s%s%s", i ? "|" : "", i == f->cursor ? "[" : "", f->labels[i], i == f->cursor ? "]" : "");
@@ -1134,6 +1135,158 @@ static void encodings(void) {
     poll_app(app); no_fakes_left();
 }
 
+/* Text fields: a row labelled "LABEL=VALUE"; VALUE is the last committed text. EDITING is the field
+ * brt_edit_field put into edit mode (0 none). */
+static struct { uint32_t container, id; char value[512], label[64]; } fields[8]; static size_t field_count;
+static uint32_t fake_editing;
+static void field_row(Fake *f, size_t k) {
+    for (size_t i = 0; i < f->rows; i++) if (f->ids[i] == fields[k].id && !strncmp(f->labels[i], fields[k].label, strlen(fields[k].label))) {
+        free(f->labels[i]); char row[600]; snprintf(row, sizeof row, "%s=%s", fields[k].label, fields[k].value); f->labels[i] = strdup(row);
+    }
+}
+int brt_add_text(BrtRuntime *r, uint32_t id, uint32_t field, const char *label, const char *initial, unsigned flags) {
+    (void)r; (void)flags; Fake *f = fake(id); assert(f && field_count < 8);
+    fields[field_count].container = id; fields[field_count].id = field;
+    snprintf(fields[field_count].value, sizeof fields[field_count].value, "%s", initial);
+    snprintf(fields[field_count].label, sizeof fields[field_count].label, "%s", label);
+    f->ids[f->rows] = field; f->labels[f->rows++] = strdup(label); field_row(f, field_count++); return 0;
+}
+static int field_of(uint32_t id, uint32_t field) {
+    for (size_t i = 0; i < field_count; i++) if (fields[i].container == id && fields[i].id == field) return (int)i;
+    return -1;
+}
+int brt_text_value(BrtRuntime *r, uint32_t id, uint32_t field, char *buffer, size_t size) {
+    (void)r; int k = field_of(id, field); if (k < 0) { fake_error = "unknown text field id"; return -1; }
+    return snprintf(buffer, size, "%s", fields[k].value);
+}
+int brt_set_text(BrtRuntime *r, uint32_t id, uint32_t field, const char *value) {
+    (void)r; int k = field_of(id, field); if (k < 0) return -1;
+    snprintf(fields[k].value, sizeof fields[k].value, "%s", value); field_row(fake(id), (size_t)k); return 0;
+}
+int brt_set_label(BrtRuntime *r, uint32_t id, size_t row, const char *text) {
+    (void)r; Fake *f = fake(id); if (!f || row >= f->rows) return -1;
+    free(f->labels[row]); f->labels[row] = strdup(text); return 0;
+}
+int brt_edit_field(BrtRuntime *r, uint32_t id, uint32_t field) {
+    (void)r; int k = field_of(id, field); if (k < 0) return -1;
+    fake_editing = field; Fake *f = fake(id);
+    for (size_t i = 0; i < f->rows; i++) if (f->ids[i] == field) f->cursor = i;
+    return 0;
+}
+/* The user types TEXT in the form's field and presses Enter: the field commits and reports. */
+static void commit_name(BreadApp *app, uint32_t id, const char *text) {
+    assert(fake_current == id && fake_editing == 1);
+    int k = field_of(id, 1); assert(k >= 0);
+    snprintf(fields[k].value, sizeof fields[k].value, "%s", text); field_row(fake(id), (size_t)k);
+    fake_editing = 0; send(app, BRT_EVENT_ACTIVATED, id, 1, 0);
+}
+static void refused(BreadApp *app, const char *text, const char *value) {
+    expect_message(text); assert(fake(MESSAGE)->parent == 40);
+    fake_editing = 0; send(app, BRT_EVENT_CLOSED, MESSAGE, 0, 1);
+    assert(fake_current == 40 && fake_editing == 1 && !strcmp(fields[field_of(40, 1)].value, value));
+}
+#define CHOOSER BREAD_PICKER_FIRST_ID
+
+static void saving(void) {
+    BreadApp *app = fresh(); field_count = 0;
+    char alpha[800], expected[1024], text[1024]; snprintf(alpha, sizeof alpha, "%s/alpha", documents_path);
+    BreadPick s = request(BREAD_PICK_SAVE); s.filter = NULL;
+    /* The extension is required, without '/' or '.'. */
+    assert(bread_app_pick_file(app, 40, &s) == -1 && strstr(bread_app_error(), "extension"));
+    s.extension = ""; assert(bread_app_pick_file(app, 40, &s) == -1);
+    s.extension = "t.x"; assert(bread_app_pick_file(app, 40, &s) == -1);
+    s.extension = "a/b"; assert(bread_app_pick_file(app, 40, &s) == -1);
+    no_fakes_left();
+    s.extension = "txt";
+    /* The destination defaults to where the last OPEN picker was left. */
+    BreadPick o = request(BREAD_PICK_OPEN); o.start = alpha;
+    assert(bread_app_pick_file(app, 41, &o) == 0); enter(app, "in_alpha.txt"); poll_app(app);
+    s.name = "note";
+    assert(bread_app_pick_file(app, 40, &s) == 0);
+    assert(fake(40)->parent == BRT_NO_PARENT && fake(40)->can_back && fake_current == 40 && fake_editing == 1);
+    expect_rows(40, "[Mess_Filename=note]|Mess_Save|Mess_Cancel|Mess_ChangePath|storage/documents/alpha/");
+    /* Refusals, each back to the field, editing. */
+    commit_name(app, 40, ""); refused(app, "Mess_FileNameCannotBeEmpty", "");
+    commit_name(app, 40, "   "); refused(app, "Mess_FileNameCannotBeEmpty", "");
+    commit_name(app, 40, "x*y"); refused(app, "Mess_InvalidCharacter", "x*y");
+    commit_name(app, 40, "con"); refused(app, "Mess_InvalidName", "con");
+    mkdirs("userdata/documents/alpha/dirx.txt");
+    commit_name(app, 40, "dirx"); refused(app, "Mess_FileFolderNameAlreadyExists", "dirx");
+    snprintf(expected, sizeof expected, "%s/dirx.txt", alpha); assert(!rmdir(expected));
+    /* An existing file: the overwrite question, yes then no; no and Exit go back to the field. */
+    commit_name(app, 40, "in_alpha");
+    assert(fake_current == QUESTION && !strcmp(fake(QUESTION)->text, "Mess_PasteOverwrite") &&
+           !strcmp(shown(QUESTION), "[Mess_Yes]|Mess_No") && fake(QUESTION)->parent == 40);
+    fake_editing = 0; send(app, BRT_EVENT_ANSWERED, QUESTION, 0, 0); assert(fake_current == 40 && fake_editing == 1);
+    commit_name(app, 40, "in_alpha"); send(app, BRT_EVENT_ANSWERED, QUESTION, 0, 1);
+    assert(seen_count == 1 && seen[0].kind == BREAD_EVENT_ANSWERED && seen[0].screen == 40 && seen[0].value == 1);
+    snprintf(expected, sizeof expected, "%s/in_alpha.txt", alpha);
+    assert(bread_app_picked_path(app, 40, text, sizeof text) > 0 && !strcmp(text, expected));
+    BreadPicked picked = {sizeof picked, 0, 0, 0, 0};
+    assert(bread_app_picked(app, 40, &picked) == 0 && picked.flags == (BREAD_PICKED_EXISTS | BREAD_PICKED_OVERWRITE));
+    assert(bread_app_picked_text(app, 40, BREAD_PICKED_NAME, text, sizeof text) > 0 && !strcmp(text, "in_alpha.txt"));
+    assert(bread_app_picked_text(app, 40, BREAD_PICKED_FOLDER, text, sizeof text) > 0 && !strcmp(text, alpha));
+    no_fakes_left(); poll_app(app); field_count = 0;
+    /* A new name; one that already ends with the extension, in any case, keeps it. */
+    s.folder = documents_path; s.name = NULL;
+    assert(bread_app_pick_file(app, 40, &s) == 0);
+    expect_rows(40, "[Mess_Filename=]|Mess_Save|Mess_Cancel|Mess_ChangePath|storage/documents/");
+    commit_name(app, 40, "Fresh.TXT");
+    snprintf(expected, sizeof expected, "%s/Fresh.TXT", documents_path);
+    assert(seen_count == 1 && bread_app_picked_path(app, 40, text, sizeof text) > 0 && !strcmp(text, expected));
+    assert(bread_app_picked(app, 40, &picked) == 0 && picked.flags == 0);
+    poll_app(app); field_count = 0;
+    /* "save" checks as Enter does; "cancel" and Exit answer 0. */
+    assert(bread_app_pick_file(app, 40, &s) == 0);
+    int k = field_of(40, 1); snprintf(fields[k].value, sizeof fields[k].value, "via save");
+    focus(app, "Mess_Save"); send(app, BRT_EVENT_ACTIVATED, 40, 2, 0);
+    snprintf(expected, sizeof expected, "%s/via save.txt", documents_path);
+    assert(seen_count == 1 && bread_app_picked_path(app, 40, text, sizeof text) > 0 && !strcmp(text, expected));
+    poll_app(app); field_count = 0;
+    assert(bread_app_pick_file(app, 40, &s) == 0); enter(app, "Mess_Cancel");
+    assert(seen_count == 1 && seen[0].value == 0); poll_app(app); field_count = 0;
+    assert(bread_app_pick_file(app, 40, &s) == 0); send(app, BRT_EVENT_EXIT, 40, 0, 0);
+    assert(seen_count == 1 && seen[0].value == 0 && bread_app_picked_path(app, 40, text, sizeof text) == 0); poll_app(app); field_count = 0;
+    /* "change path": a folder browser at START; "select folder" relabels the folder row and edits
+     * the field again; Exit on its storage list returns unchanged. */
+    s.start = alpha;
+    assert(bread_app_pick_file(app, 40, &s) == 0);
+    enter(app, "Mess_ChangePath");
+    assert(fake_current == CHOOSER && fake(CHOOSER)->parent == BRT_NO_PARENT && fake(CHOOSER)->can_back);
+    expect_rows(CHOOSER, "[" FOLDER "inner]|Mess_GoToParent|Mess_SelectFolder");
+    back(app); enter(app, "Beta"); enter(app, "Mess_SelectFolder");
+    assert(fake_current == 40 && !fake(CHOOSER) && fake_editing == 1);
+    expect_rows(40, "[Mess_Filename=]|Mess_Save|Mess_Cancel|Mess_ChangePath|storage/documents/Beta/");
+    focus(app, "storage/documents/Beta/"); send(app, BRT_EVENT_ACTIVATED, 40, 5, 0);   /* the folder row: change path */
+    assert(fake_current == CHOOSER);
+    back(app); back(app); back(app); expect_rows(CHOOSER, "[Mess_Storage]");
+    back(app); assert(fake_current == 40 && !fake(CHOOSER));
+    assert(!strcmp(fake(40)->labels[4], "storage/documents/Beta/") && seen_count == 0);
+    commit_name(app, 40, "b");
+    snprintf(expected, sizeof expected, "%s/Beta/b.txt", documents_path);
+    assert(seen_count == 1 && bread_app_picked_path(app, 40, text, sizeof text) > 0 && !strcmp(text, expected));
+    poll_app(app); field_count = 0; no_fakes_left();
+    /* A read-only destination; one gone; one on a medium removed while the form shows. */
+    fake_devices = usb_xml; platform.devices_changed = fake_devices_changed; fake_changed = 0;
+    assert(bread_app_pick_file(app, 40, &s) == 0);
+    enter(app, "Mess_ChangePath"); back(app); back(app); back(app);
+    expect_rows(CHOOSER, "[Mess_Storage]|Mess_USB"); enter(app, "Mess_USB"); enter(app, "Mess_SelectFolder");
+    assert(!strcmp(fake(40)->labels[4], "usb"));
+    commit_name(app, 40, "q"); refused(app, "Mess_ReadOnly", "q");
+    fake_devices = "<ExternDevice></ExternDevice>"; fake_changed = 1; poll_app(app);
+    assert(!strcmp(fake(40)->labels[4], "storage/documents/")); expect_message("Mess_MissingFolder");
+    fake_editing = 0; send(app, BRT_EVENT_CLOSED, MESSAGE, 0, 1); assert(fake_editing == 1);
+    enter(app, "Mess_ChangePath"); back(app); enter(app, "emptyfolder"); enter(app, "Mess_SelectFolder");
+    char empty[900]; snprintf(empty, sizeof empty, "%s/emptyfolder", documents_path); assert(!rmdir(empty));
+    commit_name(app, 40, "q"); refused(app, "Mess_MissingFolder", "q");
+    assert(!mkdir(empty, 0755));
+    /* The chooser follows hotplug as the browser does. */
+    enter(app, "Mess_ChangePath"); back(app); back(app); back(app); expect_rows(CHOOSER, "[Mess_Storage]");
+    fake_devices = usb_xml; fake_changed = 1; poll_app(app); expect_rows(CHOOSER, "[Mess_Storage]|Mess_USB");
+    assert(bread_app_pop(app, 40) == 0 && seen_count == 0); no_fakes_left();
+    fake_devices = "<ExternDevice></ExternDevice>"; platform.devices_changed = NULL; field_count = 0;
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     snprintf(root, sizeof root, "%s", argv[1]);
@@ -1164,6 +1317,7 @@ int main(int argc, char **argv) {
     renaming();
     deleting();
     encodings();
+    saving();
     puts("app picker tests passed");
     return 0;
 }
