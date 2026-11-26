@@ -188,7 +188,10 @@ enum BrtDocFlags { BRT_DOC_READ_ONLY = 1, BRT_DOC_CONFIRM_DELETE = 8, BRT_DOC_BR
 int brt_create_doc(BrtRuntime *, uint32_t container, uint32_t parent, unsigned flags);
 /* The brt_doc_* calls act at once (they are not queued), on the opening thread; a document
  * created in the same turn is built first, once no native callback is in flight, and until then
- * they fail with "document busy": retry after the next poll. Positions are code points.
+ * they fail with "document busy": retry after the next poll. The firmware's document takes no
+ * locks, so each call also waits for a key being handled to finish, for at most 250 ms, and fails
+ * with "document busy" after that; keys pressed during a call wait for it. Positions are code
+ * points.
  * brt_doc_set_text replaces the whole text with SIZE bytes of UTF-8 (no NUL; refused unless valid),
  * with the cursor at CURSOR and the display from DISPLAY (SIZE_MAX: the cursor's line), both
  * clamped to the text; it clears the changed state. About 0.9 s per MB on the reader. */

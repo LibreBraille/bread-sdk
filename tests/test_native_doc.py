@@ -26,6 +26,8 @@ PROGRAM = r'''
 #include <cstring>
 #include <new>
 #include <vector>
+#include <atomic>
+#include <thread>
 using C = BrtRuntime::Container;
 using K = BrtRuntime::ContainerKind;
 static const bread_native::Profile *find(const char *name) {
@@ -108,6 +110,9 @@ extern "C" void fake_unsaved(void *, const std::function<void(bool)> &)
 extern "C" void fake_unsaved(void *, const std::function<void(bool)> &callback) { unsaved = callback; }
 static void flag(bool changed) { if (changed != changed_flag) { changed_flag = changed; if (unsaved) unsaved(changed); } }
 static int moved_to = -1;                           // where the firmware's next key puts the cursor
+/* A key whose handler is slow (the firmware working, or waiting on the bus), for the gate. */
+static std::atomic<bool> key_started{false};
+static void slow_key(void *, const void *) { key_started = true; std::this_thread::sleep_for(std::chrono::milliseconds(700)); }
 static std::vector<int> changed_calls;
 static int read_mode_calls, brackets_calls;
 extern "C" void fake_replace(void *, std::wstring, bool)
@@ -461,6 +466,29 @@ int main() {
     assert(rt.events.size() == 256 && rt.events.back().kind == BRT_EVENT_CURSOR);
     rt.events.clear();
 
+    // 12. The gate: while a key is being handled (its handler slow), a document call waits at most
+    // 250 ms and fails as busy, and works once the key is done. The callbacks never wait for it.
+    {
+        rt.original_key = slow_key;
+        uint32_t event[5] = {2, 255, 0, 0x2801, 1};
+        std::thread keys([&] { BrtRuntime::key(nullptr, event); });
+        while (!key_started) std::this_thread::yield();
+        auto start = std::chrono::steady_clock::now();
+        size_t size = 0;
+        assert(!brt_doc_text(&rt, 70, &size) && std::string(brt_error()) == "document busy");
+        auto waited = std::chrono::steady_clock::now() - start;
+        assert(waited >= std::chrono::milliseconds(240) && waited < std::chrono::milliseconds(650));
+        start = std::chrono::steady_clock::now();
+        exit_function(native)();                    // the exit function, and the unsaved callback
+        flag(!changed_flag);
+        assert(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(100));
+        keys.join();
+        char *text = brt_doc_text(&rt, 70, &size);
+        assert(text && size == 11);
+        std::free(text);
+        rt.events.clear(); rt.original_key = nullptr;
+    }
+
     // 6. Focus: the firmware's onFocus, then edit mode again if it was left.
     prompt[prompt_edit()] = 0;
     BrtRuntime::doc_focus(native);
@@ -501,6 +529,20 @@ class NativeDoc(unittest.TestCase):
             binary = self.build(temporary, sanitizers.flags())
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60, env=sanitizers.ENVIRONMENT)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('native document tests passed', result.stdout)
+
+    def test_document_under_thread_sanitizer(self):
+        # The same cases with ThreadSanitizer: the gate against a key thread, with no data race and
+        # no lock-order inversion between the gate and ui_mutex.
+        flags = sanitizers.thread_flags()
+        if not flags:
+            self.skipTest('ThreadSanitizer unavailable')
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = self.build(temporary, flags)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=120,
+                                    env=sanitizers.THREAD_ENVIRONMENT)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn('ThreadSanitizer', result.stderr)
             self.assertIn('native document tests passed', result.stdout)
 
 

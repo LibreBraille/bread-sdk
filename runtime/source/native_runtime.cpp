@@ -446,6 +446,14 @@ struct BrtRuntime {
     uint64_t surface_epoch = 0;
     std::mutex activated_mutex;
     std::recursive_mutex ui_mutex;
+    /* The document gate. The firmware's document content takes no locks, so the key thread holds
+     * this for the whole of each key (key(), the outermost frame of every key, routing and panning
+     * included), and the opening thread for each brt_doc_* call, which waits for it at most
+     * DOC_WAIT and then fails with "document busy". It is never waited for without a bound: a key
+     * handler may itself wait on the bus that only the opening thread dispatches. Lock order: the
+     * gate before ui_mutex; the document's callbacks never take it. */
+    std::recursive_mutex doc_gate;
+    static constexpr std::chrono::milliseconds DOC_WAIT{250};
     pthread_t creator_thread = pthread_self();
     bool running = false, async = false, closing = false, focused = false, root_current = false;
     bool surface_current = false;   // the current container is a surface (the root in surface mode, or a Surface)
@@ -717,7 +725,8 @@ struct BrtRuntime {
             if (self->closing) return;
             ++self->native_depth; ++self->generation;
         }
-        try { self->original_key(observer, event); }
+        /* In flight (native_depth) while it waits for the gate, so a close is deferred meanwhile. */
+        try { std::lock_guard<std::recursive_mutex> gate(self->doc_gate); self->original_key(observer, event); }
         catch (...) { self->finish_native(); throw; }
         self->finish_native();
     }
@@ -3747,23 +3756,33 @@ extern "C" int brt_create_doc(BrtRuntime *self, uint32_t id, uint32_t parent, un
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
-/* A document call (brt_doc_*): the applied Doc ID, kept alive for the call. Queued updates are
- * applied first, so a document created in the same turn is there once no native callback is in
- * flight; until then (and while a key is being handled) the call fails with "document busy", to
- * retry after the next poll. */
+/* A document call (brt_doc_*): the applied Doc ID, kept alive for the call, and the document gate,
+ * held for it. Queued updates are applied first, so a document created in the same turn is there
+ * once no native callback is in flight; until then, and while a key is being handled for longer
+ * than BrtRuntime::DOC_WAIT, the call fails with "document busy", to retry after the next poll. The
+ * gate is tried, not waited for, so a key handler that waits on the bus cannot deadlock it. */
 struct DocCall {
+    std::unique_lock<std::recursive_mutex> gate;
     std::shared_ptr<Container> node;
     void *doc = nullptr, *prompt = nullptr;
 };
 static DocCall doc_call(BrtRuntime *self, uint32_t id) {
     self->flush(false);
+    DocCall call{std::unique_lock<std::recursive_mutex>(self->doc_gate, std::defer_lock), nullptr};
+    for (auto until = BrtRuntime::Clock::now() + BrtRuntime::DOC_WAIT; !call.gate.try_lock();) {
+        if (BrtRuntime::Clock::now() >= until) throw std::runtime_error("document busy");
+        usleep(1000);
+    }
     std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
     if (self->closing) throw std::runtime_error("runtime is closing");
     auto projected = self->find_projected_container(id);
     if (!projected) throw std::runtime_error("unknown container id");
     if (projected->kind != ContainerKind::Doc) throw std::runtime_error("not a document");
     for (const auto &node : self->nodes)
-        if (node->serial == projected->serial) return {node, node->native.get(), node->doc_prompt};
+        if (node->serial == projected->serial) {
+            call.node = node; call.doc = node->native.get(); call.prompt = node->doc_prompt;
+            return call;
+        }
     throw std::runtime_error("document busy");
 }
 extern "C" int brt_doc_set_text(BrtRuntime *self, uint32_t id, const char *text, size_t size, size_t cursor, size_t display) {
