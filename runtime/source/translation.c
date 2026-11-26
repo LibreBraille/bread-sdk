@@ -36,23 +36,19 @@ static DBusMessage *answer(BreadTranslation *self,DBusMessage *message) {
  DBusMessage *reply=p_dbus_connection_send_with_reply_and_block(self->bus,message,1000,NULL);
  p_dbus_message_unref(message);return reply;
 }
-static int translate(BreadTranslation *self,const uint32_t *input,size_t length,int computer,int forward,uint32_t **output,size_t *size) {
- *output=NULL;*size=0;if(!self || length>262144)return 0;
- DBusMessage *reply=answer(self,request(computer?"getComputerBrailleTranslator":"getPreferredBrailleTranslatorForDisplay"));
- char table[256];int good=reply&&!strcmp(p_dbus_message_get_signature(reply),"(isbs)");
- if(good){DBusMessageIter top,fields;const char *name;
-  p_dbus_message_iter_init(reply,&top);p_dbus_message_iter_recurse(&top,&fields);
-  for(int i=0;i<3;i++)p_dbus_message_iter_next(&fields);
-  p_dbus_message_iter_get_basic(&fields,&name);good=name&&*name&&strlen(name)<sizeof table;
-  if(good)strcpy(table,name);
- }
- if(reply)p_dbus_message_unref(reply);
- if(!good)return 0;
+/* Every forwardW and backW is sent here, and CURSOR is clamped to 0..LENGTH so that it is never
+ * negative: the service crashes on a negative backW cursor and answers a negative forwardW cursor
+ * with a meaningless midpoint. The reply is (direction, 0, input->output map, the map's validity
+ * flags, output, input echo, table id used, "" on failure). OUTPUT gets the output (malloc). 1 on
+ * success, else 0. */
+static int convert(BreadTranslation *self,const char *table,int forward,const uint32_t *input,size_t length,size_t cursor,
+                   uint32_t **output,size_t *size) {
+ *output=NULL;*size=0;if(!self||!table||length>262144)return 0;
  DBusMessage *message=request(forward?"forwardW":"backW");if(!message)return 0;
- const char *identifier=table;dbus_int32_t cursor=0;
- good=p_dbus_message_append_args(message,DBUS_TYPE_STRING,&identifier,DBUS_TYPE_ARRAY,DBUS_TYPE_UINT32,&input,(int)length,DBUS_TYPE_INT32,&cursor,DBUS_TYPE_INVALID);
+ const char *identifier=table;dbus_int32_t at=(dbus_int32_t)(cursor<length?cursor:length);
+ int good=p_dbus_message_append_args(message,DBUS_TYPE_STRING,&identifier,DBUS_TYPE_ARRAY,DBUS_TYPE_UINT32,&input,(int)length,DBUS_TYPE_INT32,&at,DBUS_TYPE_INVALID);
  if(!good){p_dbus_message_unref(message);return 0;}
- reply=answer(self,message);good=reply&&!strcmp(p_dbus_message_get_signature(reply),"(biaiabauaus)");
+ DBusMessage *reply=answer(self,message);good=reply&&!strcmp(p_dbus_message_get_signature(reply),"(biaiabauaus)");
  if(good){DBusMessageIter top,fields,array;dbus_bool_t direction;
   p_dbus_message_iter_init(reply,&top);p_dbus_message_iter_recurse(&top,&fields);p_dbus_message_iter_get_basic(&fields,&direction);good=direction==(dbus_bool_t)!!forward;
   if(good){for(int i=0;i<4;i++)p_dbus_message_iter_next(&fields);p_dbus_message_iter_recurse(&fields,&array);
@@ -65,6 +61,19 @@ static int translate(BreadTranslation *self,const uint32_t *input,size_t length,
  }
  if(reply)p_dbus_message_unref(reply);
  return good;
+}
+static int translate(BreadTranslation *self,const uint32_t *input,size_t length,int computer,int forward,uint32_t **output,size_t *size) {
+ *output=NULL;*size=0;if(!self || length>262144)return 0;
+ DBusMessage *reply=answer(self,request(computer?"getComputerBrailleTranslator":"getPreferredBrailleTranslatorForDisplay"));
+ char table[256];int good=reply&&!strcmp(p_dbus_message_get_signature(reply),"(isbs)");
+ if(good){DBusMessageIter top,fields;const char *name;
+  p_dbus_message_iter_init(reply,&top);p_dbus_message_iter_recurse(&top,&fields);
+  for(int i=0;i<3;i++)p_dbus_message_iter_next(&fields);
+  p_dbus_message_iter_get_basic(&fields,&name);good=name&&*name&&strlen(name)<sizeof table;
+  if(good)strcpy(table,name);
+ }
+ if(reply)p_dbus_message_unref(reply);
+ return good&&convert(self,table,forward,input,length,0,output,size);
 }
 int bread_translation_forward(void *user,const char *text,int computer,unsigned char **cells,size_t *size) {
  *cells=NULL;*size=0;uint32_t *input,*values;size_t length,n;
