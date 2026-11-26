@@ -229,9 +229,14 @@ static int gather(BreadApp *self,int ms){
  while((r=brt_poll_event(self->native,ms,&e))==1){take(self,&e);ms=0;}
  return r;
 }
+/* A typed cell (U+2800 plus dots; the firmware may also set 0x10000) as the app takes it:
+ * ' ', SELECT, BACKSPACE or its computer braille text. 1 an input, 0 none
+ * now (the rest of a cell's text waits in pending[]). */
 static int decode_text(BreadApp *self,BrtInput *input,const BrtState *state){
- if(input->kind!=BRT_INPUT_TEXT||input->value<0x2800||input->value>0x28ff)return 1;
- unsigned dots=input->value-0x2800;
+ if(input->kind!=BRT_INPUT_TEXT)return 1;
+ uint32_t cell=input->value&~0x10000u;
+ if(cell<0x2800||cell>0x28ff)return 1;
+ unsigned dots=cell-0x2800;
  if(!dots){input->value=' ';return 1;}
  if(dots==0x80||dots==0x40){input->kind=BRT_INPUT_COMMAND;input->command=dots==0x80?BRT_COMMAND_SELECT:BRT_COMMAND_BACKSPACE;return 1;}
  uint32_t chars[32];int count=bread_translation_backward(self->translation,dots,chars,32);if(count<=0)return 0;

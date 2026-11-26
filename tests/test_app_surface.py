@@ -28,6 +28,12 @@ int brt_state(BrtRuntime *r, BrtState *s) { (void)r; *s = fake_state; return 0; 
 static struct { BrtInput input; uint64_t frame; } keys[64];
 static size_t key_count;
 static uint64_t display_serial, polled_frame;
+static void press(uint32_t value) {
+    assert(key_count < 64);
+    keys[key_count].input = (BrtInput){ .kind = BRT_INPUT_TEXT, .type = 1, .state = 1, .source = 1,
+                                        .value = value, .focus_epoch = fake_state.focus_epoch };
+    keys[key_count++].frame = display_serial;
+}
 int brt_poll_input(BrtRuntime *r, int ms, BrtInput *in) {
     (void)r; (void)ms; if (!key_count) return 0;
     *in = keys[0].input; polled_frame = keys[0].frame;
@@ -93,9 +99,28 @@ static BreadApp *fresh(void) {
     app.view = bread_view_new(&backend, 20); assert(app.view);
     return &app;
 }
+static BrtInput next(BreadApp *app) {
+    BrtInput in; memset(&in, 0, sizeof in);
+    assert(bread_app_poll(app, 0, &in) == 1); return in;
+}
+static void none(BreadApp *app) { BrtInput in; assert(bread_app_poll(app, 0, &in) == 0); }
 
 int main(void) {
-    BreadApp *app;
+    BrtInput in;
+
+    /* Typing is computer braille text by default; dot 8 and dot 7 alone are SELECT and
+       BACKSPACE, a blank cell a space. A cell with the firmware's 0x10000 bit is the same cell,
+       not an untranslated 0x128xx. */
+    BreadApp *app = fresh();
+    assert(bread_app_surface(app, 1, BRT_RAW_TERMINAL | BRT_EDITING) == 0);
+    press(0x2801); press(0x12802); press(0x2880); press(0x12840); press(0x2800); press(0x10041);
+    in = next(app); assert(in.kind == BRT_INPUT_TEXT && in.value == 'a');
+    in = next(app); assert(in.kind == BRT_INPUT_TEXT && in.value == 'b');
+    in = next(app); assert(in.kind == BRT_INPUT_COMMAND && in.command == BRT_COMMAND_SELECT);
+    in = next(app); assert(in.kind == BRT_INPUT_COMMAND && in.command == BRT_COMMAND_BACKSPACE);
+    in = next(app); assert(in.kind == BRT_INPUT_TEXT && in.value == ' ');
+    in = next(app); assert(in.kind == BRT_INPUT_TEXT && in.value == 0x10041);   /* not a cell */
+    none(app);
 
     app = fresh();
     size_t extent, occupied;
