@@ -567,6 +567,9 @@ int brt_file_devices_changed(BrtRuntime *);
 int brt_translate_plural(BrtRuntime *, const char *id, unsigned long n, char *buffer, size_t size);
 /* T (seconds since the epoch) in the user's date and time formats (the firmware's TimeManager), like snprintf. */
 int brt_file_date_time(BrtRuntime *, int64_t t, char *buffer, size_t size);
+/* Put the cursor on text field ID of a list CONTAINER and start editing it, as a form does with its
+ * first field: now if CONTAINER is showing, else when it is next shown. */
+int brt_edit_field(BrtRuntime *, uint32_t container, uint32_t id);
 #ifdef __cplusplus
 }
 #endif

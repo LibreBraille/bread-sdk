@@ -386,6 +386,7 @@ struct BrtRuntime {
                                         // BACK and stays open) instead of letting the app close
         unsigned surface_flags = 0;     // a Surface: its BrtSurfaceFlags (it draws and keys like the
                                         // root in surface mode while it is current)
+        void *edit_on_focus = nullptr;  // brt_edit_field: a text field to start editing when shown
         std::vector<uint32_t> keys;     // brt_set_keys: key codes taken before the firmware
         unsigned key_flags = 0;         // brt_set_keys: BrtKeyFlags
         /* A Doc: its MultilineEditPrompt (the SpeakableDocument owns it), its BrtDocFlags, and the
@@ -1161,16 +1162,22 @@ struct BrtRuntime {
     }
     /* An editor container or a Doc, when it gets focus, puts its MultilineEditPrompt into edit mode
      * (the firmware's own editors do this on open), so it is ready to type into; it stays editing
-     * until closed. Idempotent: skipped when already editing. */
+     * until closed. Idempotent: skipped when already editing. A text field brt_edit_field named
+     * while its container was not showing starts editing the same way. */
     void enable_editor(void *container) {
         void *prompt = nullptr;
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             if (closing) return;
             auto node = node_of_native(container);
-            if (!node) return;
-            prompt = node->kind == ContainerKind::Editor ? node->editor : node->kind == ContainerKind::Doc ? node->doc_prompt : nullptr;
-            if (!prompt || static_cast<unsigned char*>(prompt)[profile->edit_mode]) return;   // already editing
+            if (node && node->edit_on_focus) {      // brt_edit_field while it was not showing
+                prompt = node->edit_on_focus; node->edit_on_focus = nullptr;
+                if (static_cast<unsigned char*>(prompt)[profile->edit_mode]) return;
+            } else {
+                if (!node) return;
+                prompt = node->kind == ContainerKind::Editor ? node->editor : node->kind == ContainerKind::Doc ? node->doc_prompt : nullptr;
+                if (!prompt || static_cast<unsigned char*>(prompt)[profile->edit_mode]) return;   // already editing
+            }
         }
         symbol<void(*)(void*)>(libraries[0], "_ZN10EditPrompt14enableEditModeEv")(prompt);
     }
@@ -2137,6 +2144,24 @@ struct BrtRuntime {
             if (last_focus == p) last_focus = nullptr;
         }
         keep_focus(node, spot);
+    }
+    /* brt_edit_field: the cursor on text field ID, editing it now if its container is showing, else
+     * when it is next shown (enable_editor). */
+    void edit_field_now(Container &node, uint32_t id) {
+        void *prompt = nullptr; size_t index = 0;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            for (const auto &text : node.texts) if (text.id == id) prompt = text.prompt;
+            if (!prompt) throw std::runtime_error("unknown text field id");
+            auto at = std::find(node.order.begin(), node.order.end(), prompt);
+            if (at == node.order.end()) throw std::runtime_error("unknown text field id");
+            index = static_cast<size_t>(at - node.order.begin());
+        }
+        set_cursor_now(node, index);
+        if (!visible(node)) { std::lock_guard<std::recursive_mutex> lock(ui_mutex); node.edit_on_focus = prompt; return; }
+        node.edit_on_focus = nullptr;
+        if (!static_cast<unsigned char*>(prompt)[profile->edit_mode])
+            symbol<void(*)(void*)>(libraries[0], "_ZN10EditPrompt14enableEditModeEv")(prompt);
     }
     /* removePrompt, then Container::addPrompt(prompt, TO) with the same prompt: on a form too,
      * where TO stays before its confirm and cancel rows. The cursor stays on its row. */
@@ -4707,5 +4732,17 @@ extern "C" int brt_file_date_time(BrtRuntime *self, int64_t t, char *buffer, siz
         std::string text = date(manager, static_cast<long>(t), false) + " " + clock(manager, static_cast<long>(t), false, false);
         if (size) { size_t k = std::min(text.size(), size - 1); std::memcpy(buffer, text.data(), k); buffer[k] = 0; }
         return static_cast<int>(text.size());
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_edit_field(BrtRuntime *self, uint32_t container, uint32_t id) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid text field");
+        self->check();
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &) {
+            if (!self->projected(container, BrtRuntime::Kind::Text, id)) throw std::runtime_error("unknown text field id");
+        });
+        return self->enqueue_on(serial, [self, id](const std::shared_ptr<BrtRuntime::Container> &node) {
+            self->edit_field_now(*node, id);
+        });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
