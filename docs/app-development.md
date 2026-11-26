@@ -327,6 +327,7 @@ application whether the runtime has it.
 | `bread_app_backtranslate_cells` | 262144 cells. |
 | `bread_app_braille` text | Valid UTF-8 without NUL, at most 65536 bytes, the same as a frame's `text`. Otherwise NULL. |
 | Screen stack | 32 screens, then "too many screens". |
+| File picker | One open at a time; it needs 5 free places on the screen stack. 16382 entries per folder. |
 | Answered dialogs kept until the next poll | 32. More are destroyed at once and cannot be read. |
 | Rows per `bread_app_rows` call | 16384. No SDK limit on label length. |
 | `bread_app_keys` codes | 1024. |
@@ -420,6 +421,9 @@ position, are always kept, past 64 if need be.
 | `BREAD_EVENT_MENU` | The context-menu key, with the focused row, on a list screen or (from runtime 0.3-7) a form. Answer it with a menu such as `bread_app_ask_choice`. |
 | `BREAD_EVENT_KEY` | A key the screen takes with `bread_app_keys`. |
 | `BREAD_EVENT_SYSTEM` | The answer to a system question from `bread_app_system`. |
+| `BREAD_EVENT_CHANGED` | A document's unsaved state changed (0.4-1); see [Document editor](#document-editor). |
+| `BREAD_EVENT_CURSOR` | A key moved a document's cursor (0.4-1), coalesced. |
+| `BREAD_EVENT_FILE` | A file picker renamed or deleted a file or folder (0.4-2); see [File picker](#file-picker). |
 
 These calls work on a list screen, the root or one pushed over it.
 
@@ -513,6 +517,129 @@ reports `focused == 0` (see [Saving state](#saving-state)).
 
 A document shows the user's braille grade, or computer braille with
 `BREAD_DOC_COMPUTER`. NLS eReader 3.0.1 refuses documents.
+
+## File picker
+
+`bread_app_pick_file` (0.4-2) shows the stock text and braille editors' file
+screens: their Open browser, their Save As form, their folder chooser and the
+browser's context menu. They are built from the reader's own rows, dialogs,
+choice lists and messages, so they look, sound and navigate like the stock
+editors'. The picker only chooses a path: the application opens, reads and
+writes the file itself.
+
+```c
+static const char *const types[] = {"txt", "brf", NULL};
+BreadPick pick = {sizeof pick, BREAD_PICK_OPEN, BREAD_PICK_MANAGE,
+                  saved_folder, saved_name, NULL, NULL, NULL, types, NULL};
+bread_app_pick_file(app, 20, &pick);
+/* ... after a poll ... */
+if (event.kind == BREAD_EVENT_ANSWERED && event.screen == 20 && event.value == 1) {
+    char path[4096];
+    if (bread_app_picked_path(app, 20, path, sizeof path) < (int)sizeof path) open_document(path);
+    bread_app_picked_text(app, 20, BREAD_PICKED_FOLDER, saved_folder, sizeof saved_folder);
+    bread_app_picked_text(app, 20, BREAD_PICKED_NAME, saved_name, sizeof saved_name);
+}
+```
+
+The picker is pushed as the screen given, like any other screen. It reports
+nothing but its answer: `BREAD_EVENT_ANSWERED` with value 1 (chosen) or 0
+(cancelled), after which it is already popped. The answer stays readable until
+the next `bread_app_poll`, as a value dialog's does. `bread_app_pop` closes it
+without an answer. Only one picker can be open at a time, and it needs room for
+five more screens on the stack. Screen ids 0xFFFFFF00 to 0xFFFFFFFE are its own
+and every call that creates a screen refuses them.
+
+Set `size` to `sizeof(BreadPick)`. A runtime refuses a request smaller than its
+own `BreadPick`, and a larger one whose extra fields are not zero.
+
+| Mode | Screens |
+| --- | --- |
+| `BREAD_PICK_OPEN` | Folders first, then the files `filter` admits, then "go to parent". Enter on a folder opens it and Enter on a file answers 1. Exit and "go to parent" go up a level, the cursor on the folder just left, and from a medium's root to the storage list: internal storage, then each USB stick or SD card. Exit there answers 0. |
+| `BREAD_PICK_FOLDER` | Folders only, "go to parent", then "select folder", which answers 1 with the folder shown. |
+| `BREAD_PICK_SAVE` | The Save As form: "filename", editing when it opens, then "save", "cancel", "change path" and the destination folder. Enter in the field, or "save", checks the name as the stock editor does. A refusal shows its message ("file name cannot be empty", "invalid character", "invalid name", "write protected", "missing folder") and returns to the field. A file that exists asks "do you want to overwrite?"; a folder of that name is refused. "change path" (or Enter on the folder row) is a folder chooser starting at `start`. "cancel", or Exit, answers 0. |
+
+| Field | Meaning |
+| --- | --- |
+| `start` | The folder to open in, absolute, or NULL for the documents folder. Pass the folder of the file last opened or saved, as the stock editors do. A folder on no storage medium, or one that no longer exists, opens the documents folder instead. |
+| `select` | The name to put the cursor on in `start`. |
+| `folder` | `BREAD_PICK_SAVE`'s destination, or NULL: the folder the last Open picker of the process was left in, else the documents folder. |
+| `name` | `BREAD_PICK_SAVE`'s initial name, without extension. |
+| `extension` | `BREAD_PICK_SAVE`, required: the extension without the dot. It is appended unless the name already ends with it, ignoring case. |
+| `filter` | `BREAD_PICK_OPEN`: a NULL-terminated list of extensions without the dot, matched ignoring case; NULL admits every file. A name without extension is hidden whenever there is a filter. |
+| `encoding` | With `BREAD_PICK_ENCODING`, the current encoding's name. |
+
+Names starting with "." or "~" are never shown. Folders are listed by name,
+files in the user's file manager sort order; folders and files compare without
+regard to ASCII case. A name that is not valid UTF-8 shows a replacement
+character for each bad byte, and the answer carries the name's own bytes. A
+folder with more than 2000 entries shows the reader's wait screen while it is
+listed, and at most 16382 entries are listed.
+
+### Reading the answer
+
+| Call | Returns |
+| --- | --- |
+| `bread_app_picked_path` | The path, absolute: the file for Open and Save, the folder for the folder chooser; "" when cancelled. Like `snprintf`. |
+| `bread_app_picked` | `flags`: `BREAD_PICKED_EXISTS` (the path exists), `BREAD_PICKED_OVERWRITE` (Save, the user confirmed overwriting it), `BREAD_PICKED_REMOVABLE` and `BREAD_PICKED_READ_ONLY` for its medium; `sort`, the order it listed by; `file_size` and `modified` of an existing file. Set `size` first. |
+| `bread_app_picked_text` | `BREAD_PICKED_FOLDER`: the folder the browser was left in, also when cancelled ("" at the storage list); Save's destination. `BREAD_PICKED_NAME`: the chosen name, with Save's extension. `BREAD_PICKED_ENCODING`: the encoding chosen in the menu, or else the request's. |
+
+Keep `BREAD_PICKED_FOLDER` and `BREAD_PICKED_NAME` of each file opened or saved
+and pass them as `start` and `select` next time, as the stock editors keep
+their last path. Browsing elsewhere and leaving without choosing does not
+change where they start.
+
+After a Save answer the application writes the file and shows "saved"
+(`BREAD_TEXT_SAVED`) itself. The stock editors ask "save opened file?" when a
+file is chosen in Open; ask after the answer, and on "cancel" push the picker
+again with the same `start` and `select`.
+
+### The menu
+
+With `BREAD_PICK_MANAGE`, the context-menu key on the browser opens the stock
+menu: info, rename, sort, where am i, select drive, delete and close (and
+"select encoding" with `BREAD_PICK_ENCODING`). The stock shortcut keys work
+from the list too: on a braille keyboard Space+I, Backspace+R, Space+V,
+Space+dots 1-5-6, Space+D and Backspace+dots 2-3-5-6; on a QWERTY keyboard the
+keys the firmware's `KeyPad` keymap gives those commands. A chord the firmware
+binds to a global command is left to it.
+
+| Row | What it does |
+| --- | --- |
+| info | The name, path, type, size, date and attributes of the file or folder. |
+| rename | The value dialog with the full name. A name with no extension keeps the file's own. An illegal character is refused ("invalid character") rather than dropped, and a name taken asks "do you want to overwrite?" first; a folder there is refused. |
+| sort | Name, size, date or file type. It changes the file manager's own setting, shared with the stock file manager and editors (`bread_app_set_file_sort`). |
+| where am i | The folder, as the stock editors show paths ("storage/documents/"). |
+| select drive | The storage list, to go to a medium's root. |
+| delete | After "confirm deletion?"; a folder goes with everything in it. |
+| select encoding | `BREAD_PICK_ENCODING`: the stock text encodings ("UTF-16", "UTF-8", "Windows-1252"), or the braille editor's with `BREAD_PICK_BRAILLE`. The choice is read with `BREAD_PICKED_ENCODING`, also when the picker is cancelled. |
+
+Info, rename and delete play the invalid-key sound on the storage list and on
+"go to parent". On a read-only medium rename and delete show "write
+protected". A rename or delete arrives as `BREAD_EVENT_FILE` with the picker's
+screen and `BREAD_FILE_RENAMED` or `BREAD_FILE_DELETED` as row;
+`bread_app_file_change` gives the paths until the next poll, so the application
+can follow a renamed open document or mark a deleted one as having no file.
+
+### Storage media
+
+The picker follows USB sticks and SD cards coming and going: the storage list
+and "select drive" are rebuilt, and a browser inside a medium that goes returns
+to the storage list, closing anything over it. A Save destination on it becomes
+the documents folder, with "missing folder". A folder deleted under the browser
+is found when it is next listed: the browser goes up to the nearest folder that
+still exists, with "missing folder". When the application comes back into
+focus the browser lists its folder again.
+
+### File helpers
+
+These apply the firmware's rules without a picker.
+
+| Call | Returns |
+| --- | --- |
+| `bread_app_file_name` | Whether a file or folder name is acceptable, as the stock editors judge it: `BREAD_NAME_OK`, `BREAD_NAME_EMPTY`, `BREAD_NAME_INVALID_CHARACTER` (one of `: / \ \| ? * < > "`) or `BREAD_NAME_INVALID` (a reserved name such as "con" or "lpt1.txt", only dots, or no name before the extension). |
+| `bread_app_storage` | Storage medium `index`: 0 is internal storage (`/mnt/user/userdata`), then each medium mounted, with its root, its label (a message id such as `Mess_USB`, or the volume label) and `BREAD_PICKED_REMOVABLE` and `BREAD_PICKED_READ_ONLY`. 1, 0 past the last, -1. |
+| `bread_app_file_sort`, `bread_app_set_file_sort` | The file manager's sort order, `BREAD_SORT_NAME`, `_SIZE`, `_DATE` or `_TYPE`, shared with the stock file manager and editors. Setting it changes only that value in their settings file, atomically. |
+| `bread_app_file_alias` | A path as the stock editors show and speak it: "storage/documents/a.txt", "storage/documents/" for a folder, "usb" for a medium's root. |
 
 ## Building
 
@@ -654,6 +781,10 @@ The rest of this section describes the package for building it another way.
   name.
 - Use `bread-app-runtime (>= 0.4-1)` for `bread_app_doc` and the other
   `bread_app_doc_*` calls, `BREAD_EVENT_CHANGED` and `BREAD_EVENT_CURSOR`.
+- Use `bread-app-runtime (>= 0.4-2)` for `bread_app_pick_file` and the other
+  file picker calls, the file helpers (`bread_app_file_name`,
+  `bread_app_storage`, `bread_app_file_sort`, `bread_app_set_file_sort`,
+  `bread_app_file_alias`) and `BREAD_EVENT_FILE`.
 - An application that must also run on an older runtime can look the calls up
   with `dlsym` and probe a flag with `bread_app_surface` or
   `bread_app_push_surface`, which refuse an unknown flag with -1.
