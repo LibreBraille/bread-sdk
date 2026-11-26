@@ -281,6 +281,9 @@ struct BrtRuntime {
     std::array<void*,30> status_table{};    // >= profile->status_words (26 / 27)
     std::array<void*,30> diff_table{};      // >= profile->diff_words (3.1: 27)
     std::array<void*,56> document_table{};  // >= profile->document_words (53)
+    std::array<void*,50> doc_table{};       // >= profile->doc_words (48): SpeakableDocument's, focus and key hooked
+    bool (*original_doc_key)(void*,const void*) = nullptr;
+    void (*original_doc_focus)(void*) = nullptr;
     void (*status_focus)(void*) = nullptr;
     void (*diff_focus)(void*) = nullptr;
     bool (*original_document_key)(void*,const void*) = nullptr;
@@ -318,16 +321,18 @@ struct BrtRuntime {
      *   Editor    the firmware's MultilineEditPrompt full-screen: free multi-line text editing
      *   Form      the firmware's FormDialog: the app's rows and widgets, then confirm and cancel rows
      *   Surface   an empty Container whose keys and display the app takes while it is current
+     *   Doc       the firmware's SpeakableDocument (the stock editors' document view): the app's text,
+     *             edited by the user with the firmware's own keys; Exit is always the app's (EXIT)
      * Closing returns to the parent, as Container::close() does. The firmware does that itself on
      * Exit for a Container with a parent; the runtime does it when a dialog is answered or
      * dismissed. Closing does not destroy; the app does (brt_destroy_container). List, Surface,
      * Message, AskChoice and Editor are plain Containers sharing root_table, so keys, focus and
      * text-field commits reach the same hooks (the editor's MultilineEditPrompt has editor_table).
-     * Document and Wait have copies of their firmware vtables with the runtime's key hook (and,
-     * for Document, focus and paragraph hooks); Form has FormDialog's with root_table's hooks.
-     * Question and Value keep the firmware's vtables. serial names one instance (applications
-     * may reuse ids). */
-    enum class ContainerKind { List, Message, AskChoice, Question, Document, Wait, Value, Form, Editor, Surface };
+     * Document, Wait and Doc have copies of their firmware vtables with the runtime's key hook
+     * (and, for Document and Doc, focus hooks, for Document paragraph hooks too); Form has
+     * FormDialog's with root_table's hooks. Question and Value keep the firmware's vtables. serial
+     * names one instance (applications may reuse ids). */
+    enum class ContainerKind { List, Message, AskChoice, Question, Document, Wait, Value, Form, Editor, Surface, Doc };
     struct Container {
         uint64_t serial = 0; uint32_t id = 0; ContainerKind kind = ContainerKind::List;
         std::shared_ptr<Container> parent;
@@ -352,6 +357,12 @@ struct BrtRuntime {
                                         // root in surface mode while it is current)
         std::vector<uint32_t> keys;     // brt_set_keys: key codes taken before the firmware
         unsigned key_flags = 0;         // brt_set_keys: BrtKeyFlags
+        /* A Doc: its MultilineEditPrompt (the SpeakableDocument owns it), its BrtDocFlags, and the
+         * key during which its Exit was last reported (key_serial), so a key that reaches both the
+         * runtime's Exit check and the firmware's exit function is reported once. */
+        void *doc_prompt = nullptr;
+        unsigned doc_flags = 0;
+        uint64_t exit_key = UINT64_MAX;
     };
     /* shared_ptr(new ...) not make_shared: the fused make_shared control block pulls in
      * std::_Sp_make_shared_tag::_S_eq@GLIBCXX_3.4.26, a symbol the device's libstdc++ 6.0.24 lacks
@@ -835,6 +846,105 @@ struct BrtRuntime {
         catch (...) { finish_native(); throw; }
         finish_native(); return handled;
     }
+    /* A Doc's key handler (SpeakableDocument::onKey, vtable word 33), on the key thread. Keys the
+     * app takes (brt_set_keys) go to it first. Exit and the context-menu key are the app's (see
+     * doc_command); everything else is the firmware's: moves, selection, typing, find and replace,
+     * routing and panning. Keys the firmware leaves go to the app with BRT_KEYS_UNHANDLED. Should
+     * the firmware close the document to its parent anyway (Container::close), it is put back and
+     * that is reported as Exit: the app alone closes a document. */
+    static bool doc_key(void *container, const void *event) {
+        auto self = instance; if (!self) return false;
+        std::shared_ptr<Container> node;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            if (self->closing) return false;
+            ++self->native_depth; ++self->generation; ++self->key_serial;
+            node = self->node_of_native(container);
+        }
+        bool handled = false;
+        try {
+            handled = node && (self->app_key(node, event, false) || self->doc_command(node, event));
+            if (!handled) {
+                handled = self->original_doc_key(container, event);
+                if (node) self->doc_reopen(node, container);
+                if (!handled && node) handled = self->app_key(node, event, true);
+            }
+        }
+        catch (...) { self->finish_native(); throw; }
+        self->finish_native(); return handled;
+    }
+    /* Exit and the context-menu key in a Doc, before the firmware sees them. While the user edits,
+     * a key that the editing keymap (EditPrompt or MultilineEditPrompt) binds is the editor's,
+     * since an editing key can share its combination with Container's Exit (Dot 7 is BackSpace
+     * there); the editor's own Exit then reaches the exit function (doc_exited) through
+     * MultilineEditPrompt::performExit and Document::onDiscard. Otherwise Container's Exit would
+     * close the document (Container::close), so it is reported as EXIT here and goes no further.
+     * The context-menu key (as menu_key resolves it) is MENU, row 0, with the cursor as value. */
+    bool doc_command(const std::shared_ptr<Container> &node, const void *event) noexcept {
+        try {
+            if (!event) return false;
+            std::array<uint32_t,5> raw{}; std::memcpy(raw.data(), event, 20);
+            if (raw[0] != 2 || (raw[1] != 1 && raw[1] != 255)) return false;
+            void *prompt;
+            {
+                std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+                if (closing || !(prompt = node->doc_prompt)) return false;
+            }
+            if (static_cast<unsigned char*>(prompt)[profile->edit_mode]) {
+                char name[96]{};
+                for (const char *context : {"MultilineEditPrompt", "EditPrompt"})
+                    if (resolve(event, context, name, sizeof name) != 0) return false;   // bound, or unknown: the editor's
+            }
+            if (is_exit(event)) { doc_exited(node); return true; }
+            char name[96]{};
+            if (resolve(event, "BaseBookshelf", name, sizeof name) < 0 ||
+                (std::strcmp(name, "ContextualMenu") && std::strcmp(name, "ContextMenu"))) return false;
+            int32_t cursor = doc_cursor(node->native.get());
+            report({BRT_EVENT_MENU, node->id, 0, cursor});
+            return true;
+        } catch (...) { return false; }
+    }
+    /* Document::getCursorPos, a code point index, saturated for an event's value. */
+    int32_t doc_cursor(void *doc) {
+        int at = symbol<int(*)(void*)>(libraries[0], "_ZN8Document12getCursorPosEv")(doc);
+        return at < 0 ? 0 : at;
+    }
+    /* Exit in a Doc, from doc_command or from the firmware's exit function (Document::onDiscard
+     * calls it instead of closing): reported as EXIT once per key. Key thread; never throws. */
+    void doc_exited(const std::shared_ptr<Container> &node) noexcept {
+        try {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (closing || node->exit_key == key_serial) return;
+            node->exit_key = key_serial;
+            report({BRT_EVENT_EXIT, node->id, 0, 0});
+        } catch (...) {}
+    }
+    /* After the firmware's key handler: if it closed the document to its parent, show the
+     * document again and report the Exit. */
+    void doc_reopen(const std::shared_ptr<Container> &node, void *container) noexcept {
+        try {
+            void *now = current_container ? current_container(app) : nullptr;
+            {
+                std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+                if (closing || !node->parent || now != node->parent->native.get() || now == container) return;
+            }
+            doc_exited(node);
+            set_current(*node);
+        } catch (...) {}
+    }
+    /* A Doc's Container::onFocus (word 30): shown, uncovered or refocused, it puts its editor back
+     * into edit mode (enable_editor), as the stock editors keep it. */
+    static void doc_focus(void *container) {
+        auto self = instance; if (!self) return;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            ++self->native_depth; ++self->generation; ++self->focus_epoch;
+            self->drop_inputs(); ++self->surface_epoch;
+        }
+        try { self->original_doc_focus(container); self->enable_editor(container); }
+        catch (...) { self->finish_native(); throw; }
+        self->finish_native();
+    }
     /* The editor's MultilineEditPrompt::handleKeyCombination (vtable word 17), which receives the
      * key as a KeyCombinationEvent (what getCommand resolves). The editor is a full-screen text
      * editor that swallows every key and has no key of its own that leaves. Exit (Space+E), which
@@ -979,8 +1089,8 @@ struct BrtRuntime {
         catch (abi::__forced_unwind &) { throw; }
         catch (...) { std::fputs("native host: onFocusGet failed\n", stderr); return true; }
     }
-    /* An editor container, when it gets focus, puts its MultilineEditPrompt into edit mode (the
-     * firmware's own editor does this on open), so it is ready to type into; it stays editing
+    /* An editor container or a Doc, when it gets focus, puts its MultilineEditPrompt into edit mode
+     * (the firmware's own editors do this on open), so it is ready to type into; it stays editing
      * until closed. Idempotent: skipped when already editing. */
     void enable_editor(void *container) {
         void *prompt = nullptr;
@@ -988,9 +1098,9 @@ struct BrtRuntime {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             if (closing) return;
             auto node = node_of_native(container);
-            if (!node || node->kind != ContainerKind::Editor || !node->editor) return;
-            if (static_cast<unsigned char*>(node->editor)[profile->edit_mode]) return;   // already editing
-            prompt = node->editor;
+            if (!node) return;
+            prompt = node->kind == ContainerKind::Editor ? node->editor : node->kind == ContainerKind::Doc ? node->doc_prompt : nullptr;
+            if (!prompt || static_cast<unsigned char*>(prompt)[profile->edit_mode]) return;   // already editing
         }
         symbol<void(*)(void*)>(libraries[0], "_ZN10EditPrompt14enableEditModeEv")(prompt);
     }
@@ -2143,6 +2253,44 @@ struct BrtRuntime {
         node->editor_ref = Shared(p, [](void *v){ dispose(v, 2); });
         node->editor = p; node->answer = initial;
         add_prompt(*node, node->editor_ref, []{});   // the sole row; nothing else recorded
+        add_node(node);
+    }
+    /* SpeakableDocument(label, parent), the stock editors' document view, as their file managers
+     * build it: Document(label, "", 0, 0, parent) builds the Container with the parent's BaseApp and
+     * a MultilineEditPrompt, its only row, and puts it in edit mode. The label is empty: a label and
+     * the edit bracket are part of the content's coordinates, as Keypad has them. Its vtable copy
+     * hooks onFocus and onKey. Exit is always the app's: its exit std::function, which
+     * Document::onDiscard calls instead of closing, reports it. The SpeakableDocument owns the
+     * prompt; its deleting destructor (word 6) frees both. */
+    void create_doc_now(uint64_t serial, uint32_t id, uint32_t parent, unsigned flags) {
+        if (!profile->doc_bytes) throw std::runtime_error("document unavailable for this firmware profile");
+        auto node = new_node(serial, id, ContainerKind::Doc, parent);
+        if (!doc_table[2]) {
+            if (profile->doc_words < 34 || static_cast<size_t>(profile->doc_words) > doc_table.size())
+                throw std::runtime_error("document unavailable for this firmware profile");
+            auto source = symbol<void**>(libraries[0], "_ZTV17SpeakableDocument");
+            std::copy(source, source + profile->doc_words, doc_table.begin());
+            original_doc_key = reinterpret_cast<bool(*)(void*,const void*)>(doc_table[33]);
+            doc_table[33] = reinterpret_cast<void*>(doc_key);
+            original_doc_focus = reinterpret_cast<void(*)(void*)>(doc_table[30]);
+            doc_table[30] = reinterpret_cast<void*>(doc_focus);
+        }
+        void *p = ::operator new(profile->doc_bytes);
+        try {
+            symbol<void*(*)(void*,const std::string&,void*)>(libraries[0],
+                "_ZN17SpeakableDocumentC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEP9Container")
+                (p, std::string(), parent_native(*node));
+        }
+        catch (...) { ::operator delete(p); throw; }
+        *static_cast<void***>(p) = doc_table.data() + 2;
+        node->native = Shared(p, [](void *v){ dispose(v, 4); });
+        auto base = static_cast<char*>(p);
+        node->doc_prompt = *reinterpret_cast<void**>(base + profile->doc_prompt);
+        if (!node->doc_prompt) throw std::runtime_error("document has no editor");
+        std::weak_ptr<Container> owner = node;
+        *reinterpret_cast<std::function<void()>*>(base + profile->doc_exit) =
+            [this, owner] { if (auto doc = owner.lock()) doc_exited(doc); };
+        node->doc_flags = flags;
         add_node(node);
     }
     /* EnterValueContainer(parent, app, label, initial, confirm, cancel, forced braille, the
@@ -3406,6 +3554,18 @@ extern "C" int brt_editor_text(BrtRuntime *self, uint32_t id, char *buffer, size
             return static_cast<int>(node->answer.size());
         }
         throw std::runtime_error("unknown container id");
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+/* BrtDocFlags this runtime knows. */
+static constexpr unsigned DOC_FLAGS = 0;
+extern "C" int brt_create_doc(BrtRuntime *self, uint32_t id, uint32_t parent, unsigned flags) {
+    try {
+        error.clear(); if (!self || (flags & ~DOC_FLAGS)) throw std::runtime_error("invalid document flags");
+        self->check();
+        if (!self->profile->doc_bytes) throw std::runtime_error("document unavailable for this firmware profile");
+        return create_container(self, id, ContainerKind::Doc, parent, [self, id, parent, flags](uint64_t serial) {
+            self->create_doc_now(serial, id, parent, flags);
+        });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_create_value(BrtRuntime *self, uint32_t id, uint32_t parent, const char *label, const char *initial,

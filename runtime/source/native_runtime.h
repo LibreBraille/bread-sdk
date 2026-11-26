@@ -173,6 +173,14 @@ int brt_create_editor(BrtRuntime *, uint32_t container, uint32_t parent, const c
 /* The editor's text as of when it was last left (INITIAL before that), into BUFFER (SIZE bytes,
  * NUL-terminated, truncated to fit); returns its full length, like snprintf. */
 int brt_editor_text(BrtRuntime *, uint32_t container, char *buffer, size_t size);
+/* DOCUMENTS (bread-app-runtime 0.4-1). The firmware's document view (SpeakableDocument), as the
+ * stock text and braille editors show it: full screen, the user edits its text with the
+ * firmware's own keys (moves, selection, typing, find and replace, copy, cut and paste, routing,
+ * panning). It needs a PARENT, and is never closed by the firmware: Exit (also from inside the
+ * editor) is BRT_EVENT_EXIT, the context-menu key BRT_EVENT_MENU (row 0, the cursor as value), and
+ * the app closes or destroys it. brt_set_keys applies to it. FLAGS are BrtDocFlags. Refused on a
+ * firmware profile whose document is not characterized (NLS eReader 3.0.1). */
+int brt_create_doc(BrtRuntime *, uint32_t container, uint32_t parent, unsigned flags);
 /* The firmware's FormDialog: the widgets the app adds to it (brt_add_text, brt_add_toggle,
  * brt_add_choice, brt_add_status with its id, in order; not action rows), then a CONFIRM row and a
  * CANCEL row. Shown with a text field first, it opens editing it. Committing a field reports it
@@ -195,7 +203,8 @@ int brt_destroy_container(BrtRuntime *, uint32_t container);
  *   ACTIVATED  container, row: an action row, a toggle flip, a text-field commit, a choice change
  *   CLOSED     container, value BRT_CLOSED_BY_USER / BRT_CLOSED_BY_TIMEOUT: it closed to its parent
  *              by Exit, a dismissed message, or a message's timeout
- *   EXIT       container: Exit in a container without a parent (the firmware leaves it unhandled)
+ *   EXIT       container: Exit in a container without a parent (the firmware leaves it unhandled),
+ *              or in a document (brt_create_doc)
  *   ANSWERED   container, row, value: an askChoice dialog's chosen row id and its index, or a
  *              question's, value dialog's or form's answer (1 confirm, 0 cancel or Exit; row 0);
  *              it has closed to its parent
@@ -210,7 +219,7 @@ int brt_destroy_container(BrtRuntime *, uint32_t container);
  *              it has no rows; on a form's confirm or cancel row, row 0 and -1); not while a text
  *              field is being edited. The firmware has no general
  *              context menu of its own (its apps each build theirs): answer it with a menu, such
- *              as brt_create_ask_choice
+ *              as brt_create_ask_choice. In a document: row 0, with the cursor as value
  *   KEY        container, row, value: a key the container takes (brt_set_keys), with the focused
  *              row's id (0 when none, or not a list), and the key's code as value
  *   SYSTEM     BRT_NO_PARENT, row, value: a system question's answer (brt_system_dialog), its id
@@ -371,7 +380,7 @@ int brt_system_close(BrtRuntime *, uint32_t uid);
  * nothing in the firmware handles (no command of the container's, not Exit, none of the
  * firmware's global commands) goes to the app too, instead of the firmware's invalid-key sound.
  * Each arrives as BRT_EVENT_KEY. Not while a text field is being edited (its keys are typing).
- * It applies to lists, forms, dialogs, documents and wait screens, and not to surfaces
+ * It applies to lists, forms, dialogs, documents (both kinds) and wait screens, and not to surfaces
  * (brt_poll_input), editors or value dialogs.
  * brt_key_command looks up what CODE means in the firmware's keymap CONTEXT ("Container",
  * "BasicAction", "EditPrompt", "BaseBookshelf", "PlatformBaseApp", "BaseApp", "baker"...): 1 with

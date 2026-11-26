@@ -1,7 +1,11 @@
 """Deployment metadata and version providers are part of the shared ABI contract."""
+import shutil
 import struct
+import subprocess
 import unittest
 from test_shared_runtime import ROOT, load
+
+DOCUMENT_CALLS = ('brt_create_doc', 'bread_app_doc')
 
 
 def valid_library():
@@ -66,6 +70,21 @@ class RuntimeAbi(unittest.TestCase):
         self.assertEqual(record['runpath'], '/opt/lib/bread-app-runtime')
         self.assertIsNone(record['rpath'])
         self.assertIn('GLIBCXX_3.4.21', record['version_needs']['libstdc++.so.6'])
+
+    def test_document_calls_are_exported(self):
+        # bread-app-runtime 0.4-1's document calls: an app that uses them fails to link with an
+        # older runtime, which lacks them. ABI 2 is append-only, so the version stays 2.
+        binary = ROOT / 'dist/libbread-app.so'
+        nm = shutil.which('arm-linux-gnueabihf-nm')
+        if not binary.is_file() or not nm:
+            self.skipTest('build native outputs first, with the ARM toolchain')
+        exported = {line.split()[-1] for line in subprocess.run([nm, '-D', '--defined-only', str(binary)],
+                    capture_output=True, text=True, check=True).stdout.splitlines()}
+        for name in DOCUMENT_CALLS:
+            with self.subTest(name=name):
+                self.assertIn(name, exported)
+        header = (ROOT / 'runtime/source/app.h').read_text()
+        self.assertIn('#define BREAD_APP_ABI_VERSION 2', header)
 
 
 

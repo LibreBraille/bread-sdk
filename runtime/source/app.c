@@ -678,3 +678,9 @@ int bread_app_close(BreadApp *self){
  }
  bread_view_free(self->view);bread_translation_close(self->translation);free(self->events);free(self);return 0;
 }
+/* A document reports Exit as BACK and is never closed by the firmware, like a screen pushed with
+ * BREAD_SCREEN_MANUAL_BACK, but it has a parent, which the native document needs. */
+int bread_app_doc(BreadApp *self,uint32_t screen,unsigned flags){
+ if(!room(self))return -1;
+ return over(self,screen,0,brt_create_doc(self->native,screen,top(self),flags));
+}

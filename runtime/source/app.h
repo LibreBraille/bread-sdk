@@ -427,6 +427,14 @@ int bread_app_translate(BreadApp *,const char *id,int speech,char *buffer,size_t
  * from the main loop. Do not call SDK functions from a signal handler. */
 int bread_app_close(BreadApp *);
 const char *bread_app_error(void);
+/* DOCUMENT (bread-app-runtime 0.4-1). The firmware's document view (the stock text and braille
+ * editors' own), full screen. The firmware's own keys work inside it: moves, selection, find and
+ * replace, copy/cut/paste, routing, panning. Exit is always BREAD_EVENT_BACK, and the screen stays:
+ * the app decides (ask to save, then bread_app_pop). The context-menu key is BREAD_EVENT_MENU, row 0
+ * with the cursor as value; bread_app_keys applies. Older runtimes lack these calls, so an app that
+ * uses them needs 0.4-1. On a firmware whose document is not characterized (NLS eReader 3.0.1)
+ * bread_app_doc fails with "document unavailable for this firmware profile". FLAGS: 0. */
+int bread_app_doc(BreadApp *,uint32_t screen,unsigned flags);
 #ifdef __cplusplus
 }
 #endif

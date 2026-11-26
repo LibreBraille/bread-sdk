@@ -35,6 +35,7 @@ int brt_create_value(BrtRuntime *r, uint32_t id, uint32_t parent, const char *l,
 int brt_create_message(BrtRuntime *r, uint32_t id, uint32_t parent, const char *t, unsigned ms, int fb) {
     (void)r; (void)t; (void)ms; (void)fb; return create(id, parent);
 }
+int brt_create_doc(BrtRuntime *r, uint32_t id, uint32_t parent, unsigned flags) { (void)r; (void)flags; return create(id, parent); }
 int brt_show_container(BrtRuntime *r, uint32_t id) { (void)r; return find(id) >= 0 || id == 0 ? 0 : -1; }
 int brt_destroy_container(BrtRuntime *r, uint32_t id) {
     (void)r; int i = find(id);
@@ -169,6 +170,21 @@ int main(void) {
     assert(live[find(11)].parent == BRT_NO_PARENT && live[find(11)].can_back);
     assert(bread_app_top(app) == 11);
     assert(bread_app_pop(app, 11) == 0 && find(11) < 0 && bread_app_top(app) == 10);
+    assert(bread_app_pop(app, 10) == 0 && live_count == 0 && destroy_failures == 0);
+
+    /* A document goes over the top screen, with it as parent (the native document needs one), and
+       its Exit arrives as BACK with the document still on top, for the app to pop. */
+    app = fresh();
+    assert(bread_app_push(app, 10, 0) == 0);
+    assert(bread_app_doc(app, 30, 0) == 0 && live[find(30)].parent == 10 && bread_app_top(app) == 30);
+    native(BRT_EVENT_EXIT, 30, 0);
+    native(BRT_EVENT_MENU, 30, 0);
+    assert(bread_app_poll(app, 0, &input) == 0);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_BACK && e.screen == 30);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_MENU && e.screen == 30);
+    assert(bread_app_event(app, &e) == 0 && bread_app_top(app) == 30 && find(30) >= 0);
+    assert(bread_app_doc(app, 30, 0) == -1);                    /* one screen per id */
+    assert(bread_app_pop(app, 30) == 0 && find(30) < 0 && bread_app_top(app) == 10);
     assert(bread_app_pop(app, 10) == 0 && live_count == 0 && destroy_failures == 0);
 
     /* Popping a screen with a value dialog over it releases the dialog before the screen (the
