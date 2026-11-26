@@ -452,6 +452,51 @@ int bread_app_storage(BreadApp *,size_t index,char *path,size_t path_size,char *
  * below its root ("storage/documents/a.txt"), a folder with a trailing slash ("storage/documents/"),
  * a medium's root as its label alone ("usb"). A path on no medium comes back as it is. */
 int bread_app_file_alias(BreadApp *,const char *path,char *buffer,size_t size);
+/* FILE PICKER (bread-app-runtime 0.4-2). The stock text and braille editors' file screens, built
+ * from the firmware's own rows, dialogs, choice lists and messages, pushed as SCREEN like any
+ * other screen. It is answered once with BREAD_EVENT_ANSWERED (value 1 chosen, 0 cancelled), then
+ * popped. The answer stays readable with bread_app_picked_path, bread_app_picked and
+ * bread_app_picked_text until the next bread_app_poll, as a value dialog's does. The picker never
+ * opens, reads or writes the chosen file: the application does. While it is open its own screens
+ * report nothing to the application but its answer, and bread_app_pop(SCREEN) closes it without
+ * one. One picker at a time; it needs room for 5 more screens on the stack.
+ *   MODE  BREAD_PICK_OPEN    folders first, then the files FILTER admits, then "go to parent";
+ *                            Enter on a folder opens it, on a file answers 1. Exit and "go to
+ *                            parent" go up a level, from a medium's root to the storage list
+ *                            (internal storage, then each USB stick or SD card), where Exit
+ *                            answers 0.
+ *         BREAD_PICK_FOLDER  folders only, "go to parent", then "select folder", which answers 1
+ *                            with the folder shown.
+ *   START     the folder to open in (NULL: the documents folder), absolute. Pass the folder of the
+ *             file last opened or saved, as the stock editors do. A START that is on no storage
+ *             medium, or no longer exists, opens the documents folder instead.
+ *   SELECT    the name to put the cursor on in START (NULL: the first row).
+ *   FILTER    OPEN: NULL-terminated extensions without the dot, matched ignoring case; NULL admits
+ *             every file. A name with no extension is hidden whenever FILTER is set. Names that
+ *             start with "." or "~" are never shown.
+ * Folders are listed by name, files in the user's file manager sort order (bread_app_file_sort).
+ * Set SIZE to sizeof(BreadPick); the fields this runtime does not know must be zero, and a size
+ * smaller than this runtime's BreadPick is refused. -1 (bread_app_error) for an invalid request, a
+ * picker already open, a full stack, or a reserved or duplicate id; otherwise 0 or 1 as
+ * bread_app_push. */
+enum {BREAD_PICK_OPEN=0,BREAD_PICK_FOLDER=1,BREAD_PICK_SAVE=2};
+enum {BREAD_PICK_MANAGE=1,BREAD_PICK_ENCODING=2,BREAD_PICK_BRAILLE=4};
+typedef struct {size_t size;unsigned mode,flags;const char *start,*select,*folder,*name,*extension;
+ const char *const *filter;const char *encoding;} BreadPick;
+int bread_app_pick_file(BreadApp *,uint32_t screen,const BreadPick *);
+/* The answered path, absolute (a file for OPEN and SAVE, a folder for FOLDER; "" when cancelled),
+ * like snprintf; -1 when SCREEN has no answer to read. */
+int bread_app_picked_path(BreadApp *,uint32_t screen,char *buffer,size_t size);
+/* The rest of the answer: FLAGS (BREAD_PICKED_EXISTS, and REMOVABLE and READ_ONLY for its medium),
+ * SORT (the sort order it listed by), FILE_SIZE and MODIFIED (seconds since the epoch) of an
+ * existing file. Set SIZE to sizeof(BreadPicked). 0, or -1. */
+typedef struct {size_t size;unsigned flags;unsigned sort;int64_t file_size,modified;} BreadPicked;
+int bread_app_picked(BreadApp *,uint32_t screen,BreadPicked *);
+/* BREAD_PICKED_FOLDER: the folder the browser was left in, also when cancelled ("" at the storage
+ * list), for the application to start the next picker in; BREAD_PICKED_NAME: the chosen name
+ * (for SELECT next time). Like snprintf; -1 as bread_app_picked_path. */
+enum {BREAD_PICKED_FOLDER=1,BREAD_PICKED_NAME=2,BREAD_PICKED_ENCODING=3};
+int bread_app_picked_text(BreadApp *,uint32_t screen,int what,char *buffer,size_t size);
 /* 0 closed; 1 native handlers still unwinding, poll and retry. While the app is focused it first
  * asks for the main menu and waits for the firmware to pause it.
  * SAVING STATE. The runtime installs no signal handlers: the process keeps the default actions

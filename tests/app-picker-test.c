@@ -3,6 +3,8 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <time.h>
 
 static const char *fake_error = "";
 const char *brt_error(void) { return fake_error; }
@@ -16,6 +18,7 @@ static char root[256];
 static BreadApp *fresh(void) {
     static BreadApp app;
     free(app.events);
+    if (app.picker) bread_picker_free(app.picker);
     memset(&app, 0, sizeof app);
     app.native = (BrtRuntime *)1; app.widgets = 1; app.depth = 1;
     app.seen_focused = app.seen_root = 1;
@@ -242,6 +245,445 @@ static void reserved(void) {
     }
 }
 
+/* THE FAKE NATIVE RUNTIME: containers with their kind, parent, rows (id and label as given, a
+ * message id untranslated, as the firmware takes it), cursor and texts; the one current; a queue of
+ * events for bread_app_poll; the focus state. Destroying refuses a container with children or an
+ * unknown one, as the native runtime does. */
+enum { K_LIST = 1, K_MESSAGE, K_WAIT, K_QUESTION, K_CHOICE, K_VALUE };
+typedef struct {
+    uint32_t id, parent; int kind, can_back, closed; size_t rows, cursor; uint32_t ids[20000]; char *labels[20000];
+    char text[512]; unsigned timeout; size_t widgets;
+} Fake;
+static Fake *fakes[32]; static size_t fake_count; static uint32_t fake_current;
+static int fake_destroy_failures, fake_focused = 1;
+static Fake *fake(uint32_t id) { for (size_t i = 0; i < fake_count; i++) if (fakes[i]->id == id) return fakes[i]; return NULL; }
+static void clear_rows(Fake *f) { for (size_t i = 0; i < f->rows; i++) free(f->labels[i]); f->rows = 0; f->cursor = 0; }
+static int fake_create(uint32_t id, uint32_t parent, int kind, const char *text) {
+    if (fake(id)) { fake_error = "duplicate container id"; return -1; }
+    if (parent != BRT_NO_PARENT && parent != 0 && !fake(parent)) { fake_error = "unknown parent"; return -1; }
+    assert(fake_count < 32);
+    Fake *f = calloc(1, sizeof *f); assert(f);
+    f->id = id; f->parent = parent; f->kind = kind; snprintf(f->text, sizeof f->text, "%s", text ? text : "");
+    fakes[fake_count++] = f; return 0;
+}
+int brt_create_container(BrtRuntime *r, uint32_t id, uint32_t parent, const char *name) { (void)r; (void)name; return fake_create(id, parent, K_LIST, NULL); }
+int brt_create_message(BrtRuntime *r, uint32_t id, uint32_t parent, const char *t, unsigned ms, int fb) {
+    (void)r; (void)fb; int result = fake_create(id, parent, K_MESSAGE, t); if (!result) fake(id)->timeout = ms; return result;
+}
+int brt_create_wait(BrtRuntime *r, uint32_t id, uint32_t parent, const char *t, unsigned flags) {
+    (void)r; (void)flags; return fake_create(id, parent, K_WAIT, t);
+}
+int brt_create_value(BrtRuntime *r, uint32_t id, uint32_t parent, const char *l, const char *i, const char *c,
+                     const char *x, unsigned f) { (void)r; (void)l; (void)c; (void)x; (void)f; return fake_create(id, parent, K_VALUE, i); }
+int brt_set_can_back(BrtRuntime *r, uint32_t id, int on) {
+    (void)r; Fake *f = fake(id); if (!f) { fake_error = "unknown container id"; return -1; } f->can_back = on; return 0;
+}
+int brt_show_container(BrtRuntime *r, uint32_t id) {
+    (void)r; if (id && !fake(id)) { fake_error = "unknown container id"; return -1; }
+    fake_current = id; if (id) fake(id)->closed = 0; return 0;
+}
+int brt_close_container(BrtRuntime *r, uint32_t id) {
+    (void)r; Fake *f = fake(id); if (!f) { fake_error = "unknown container id"; return -1; }
+    if (f->parent == BRT_NO_PARENT) { fake_error = "container has no parent to return to"; return -1; }
+    f->closed = 1; if (fake_current == id) fake_current = f->parent; return 0;
+}
+int brt_destroy_container(BrtRuntime *r, uint32_t id) {
+    (void)r; Fake *f = fake(id);
+    if (!f) { fake_error = "unknown container id"; ++fake_destroy_failures; return -1; }
+    for (size_t j = 0; j < fake_count; j++) if (fakes[j]->parent == id) { fake_error = "container has children"; ++fake_destroy_failures; return -1; }
+    for (size_t i = 0; i < fake_count; i++) if (fakes[i] == f) { fakes[i] = fakes[--fake_count]; break; }
+    if (fake_current == id) fake_current = 0;
+    clear_rows(f); free(f); return 0;
+}
+int brt_set_rows(BrtRuntime *r, uint32_t id, const BrtRow *rows, size_t count) {
+    (void)r; Fake *f = fake(id); if (!f) { fake_error = "unknown container id"; return -1; }
+    assert(count <= 20000);
+    size_t cursor = f->cursor; clear_rows(f);
+    for (size_t i = 0; i < count; i++) { f->ids[i] = rows[i].id; f->labels[i] = strdup(rows[i].label); }
+    f->rows = count; f->widgets = 0; f->cursor = count ? (cursor < count ? cursor : count - 1) : 0; return 0;
+}
+int brt_set_cursor(BrtRuntime *r, uint32_t id, size_t index) {
+    (void)r; Fake *f = fake(id); if (!f || index >= f->rows + f->widgets) { fake_error = "bad cursor"; return -1; }
+    f->cursor = index; return 0;
+}
+int brt_state(BrtRuntime *r, BrtState *s) {
+    (void)r; memset(s, 0, sizeof *s); s->focused = fake_focused; s->root_current = fake_current == 0; s->current = fake_current; return 0;
+}
+int brt_poll_input(BrtRuntime *r, int ms, BrtInput *in) { (void)r; (void)ms; (void)in; return 0; }
+int brt_lost(BrtRuntime *r, uint64_t *lost, uint64_t *overflows) { (void)r; *lost = 0; if (overflows) *overflows = 0; return 0; }
+static BrtEvent native_events[64]; static size_t native_count;
+int brt_poll_event(BrtRuntime *r, int ms, BrtEvent *e) {
+    (void)r; (void)ms; if (!native_count) return 0;
+    *e = native_events[0]; memmove(native_events, native_events + 1, --native_count * sizeof *e); return 1;
+}
+
+/* Driving it: send one native event, poll, and collect what the app sees. */
+static BreadEvent seen[64]; static size_t seen_count;
+static void poll_app(BreadApp *app) {
+    BrtInput input; seen_count = 0;
+    assert(bread_app_poll(app, 0, &input) >= 0);
+    BreadEvent e; while (bread_app_event(app, &e) == 1) { assert(seen_count < 64); seen[seen_count++] = e; }
+}
+static void send(BreadApp *app, enum BrtEventKind kind, uint32_t container, uint32_t row, int32_t value) {
+    assert(native_count < 64);
+    /* The firmware has closed a dialog to its parent before it reports it. */
+    Fake *f = fake(container);
+    if (f && (kind == BRT_EVENT_CLOSED || kind == BRT_EVENT_ANSWERED)) { f->closed = 1; if (fake_current == container) fake_current = f->parent; }
+    native_events[native_count++] = (BrtEvent){kind, container, row, value};
+    poll_app(app);
+}
+/* The current container's rows, "|"-joined, with the cursor's row in brackets. */
+static const char *shown(uint32_t id) {
+    static char out[1 << 16]; size_t k = 0; Fake *f = fake(id); assert(f);
+    out[0] = 0;
+    for (size_t i = 0; i < f->rows; i++)
+        k += (size_t)snprintf(out + k, sizeof out - k, "%s%s%s%s", i ? "|" : "", i == f->cursor ? "[" : "", f->labels[i], i == f->cursor ? "]" : "");
+    return out;
+}
+static void expect_rows(uint32_t id, const char *expected) {
+    const char *got = shown(id);
+    if (strcmp(got, expected)) { fprintf(stderr, "rows of %08x:\n got %s\nwant %s\n", (unsigned)id, got, expected); assert(0); }
+}
+/* Enter on the row labelled LABEL (after the full cell for a folder) of the current container. */
+static void enter(BreadApp *app, const char *label) {
+    Fake *f = fake(fake_current); assert(f);
+    for (size_t i = 0; i < f->rows; i++) {
+        const char *l = f->labels[i];
+        if (!strcmp(l, label) || (!strncmp(l, "\xe2\xa3\xbf", 3) && !strcmp(l + 3, label))) {
+            f->cursor = i; send(app, BRT_EVENT_FOCUSED, f->id, f->ids[i], (int32_t)i);
+            send(app, BRT_EVENT_ACTIVATED, f->id, f->ids[i], 0); return;
+        }
+    }
+    fprintf(stderr, "no row %s in %s\n", label, shown(fake_current)); assert(0);
+}
+static void back(BreadApp *app) {
+    Fake *f = fake(fake_current); assert(f && f->parent == BRT_NO_PARENT && f->can_back);
+    send(app, BRT_EVENT_EXIT, f->id, 0, 0);
+}
+static void touch(const char *relative, size_t size, time_t when) {
+    char path[1024]; snprintf(path, sizeof path, "%s/%s", root, relative);
+    FILE *f = fopen(path, "wb"); assert(f); for (size_t i = 0; i < size; i++) fputc('x', f); fclose(f);
+    if (when) { struct timespec t[2] = {{when, 0}, {when, 0}}; assert(!utimensat(AT_FDCWD, path, t, 0)); }
+}
+static char documents_path[700];
+#define FOLDER "\xe2\xa3\xbf"
+static const char *const keypad_filter[] = {"txt", "brl", "brf", "docx", "doc", "pdf", "ban", "odt", NULL};
+static BreadPick request(unsigned mode) {
+    BreadPick r; memset(&r, 0, sizeof r); r.size = sizeof r; r.mode = mode; r.filter = mode == BREAD_PICK_OPEN ? keypad_filter : NULL; return r;
+}
+static void fixture(void) {
+    static const char *folders[] = {"alpha", "alpha/inner", "Beta", "emptyfolder", "lost+found", "LOST.DIR",
+        "System Volume Information", ".hiddendir", ".Trashes", "~tmpdir", "sorts", "locked"};
+    char dir[1024];
+    for (size_t i = 0; i < sizeof folders / sizeof *folders; i++) { snprintf(dir, sizeof dir, "userdata/documents/%s", folders[i]); mkdirs(dir); }
+    mkdirs("userdata/books"); mkdirs("userdata/release-notes");
+    touch("userdata/documents/a.txt", 105, 1577934245);       /* 2020-01-02 03:04:05 UTC */
+    touch("userdata/documents/B.txt", 2, 1714960000);
+    touch("userdata/documents/c.brf", 3000, 1650000000);
+    touch("userdata/documents/d.pdf", 9, 1560000000);
+    touch("userdata/documents/song.mp3", 1, 0); touch("userdata/documents/.hidden.txt", 1, 0);
+    touch("userdata/documents/~lock.txt", 1, 0); touch("userdata/documents/zeta.doc", 2, 0);
+    touch("userdata/documents/UPPER.TXT", 1, 0); touch("userdata/documents/noext", 1, 0);
+    touch("userdata/documents/dots.tar.txt", 1, 0); touch("userdata/documents/in_alpha.txt", 1, 0);
+    touch("userdata/documents/alpha/in_alpha.txt", 1, 0);
+    touch("userdata/documents/this is a very long file name used to check that a row is panned rather than cut.txt", 5, 0);
+    /* Sorting: the observed sizes and dates. */
+    touch("userdata/documents/sorts/a.txt", 105, 1577934245); touch("userdata/documents/sorts/B.txt", 2, 1714960000);
+    touch("userdata/documents/sorts/c.brf", 3000, 1650000000); touch("userdata/documents/sorts/d.pdf", 9, 1560000000);
+    touch("userdata/documents/sorts/long.txt", 5, 1790000000); touch("userdata/documents/sorts/zeta.doc", 2, 1790000000);
+    snprintf(documents_path, sizeof documents_path, "%s/userdata/documents", root);
+}
+static const char documents_rows[] = "[" FOLDER "alpha]|" FOLDER "Beta|" FOLDER "emptyfolder|" FOLDER "locked|"
+    FOLDER "lost+found|" FOLDER "LOST.DIR|" FOLDER "sorts|" FOLDER "System Volume Information|a.txt|B.txt|c.brf|d.pdf|"
+    "dots.tar.txt|in_alpha.txt|this is a very long file name used to check that a row is panned rather than cut.txt|"
+    "UPPER.TXT|zeta.doc|Mess_GoToParent";
+static char *cursor_on(const char *rows, const char *label) {
+    /* ROWS with the brackets moved to LABEL. */
+    static char out[1 << 14]; char plain[1 << 14]; size_t k = 0;
+    for (const char *s = rows; *s; s++) if (*s != '[' && *s != ']') plain[k++] = *s;
+    plain[k] = 0; k = 0;
+    for (char *s = strtok(plain, "|"); s; s = strtok(NULL, "|"))
+        k += (size_t)snprintf(out + k, sizeof out - k, "%s%s%s%s", k ? "|" : "", strcmp(s, label) ? "" : "[", s, strcmp(s, label) ? "" : "]");
+    return out;
+}
+static void no_fakes_left(void) {
+    if (fake_count) { fprintf(stderr, "left: %08x\n", (unsigned)fakes[0]->id); assert(0); }
+    assert(fake_destroy_failures == 0);
+}
+
+static void browsing(void) {
+    fixture();
+    platform.sort_file = "/nonexistent/filemanager_config.xml";
+    BreadApp *app = fresh();
+    BreadPick r = request(BREAD_PICK_OPEN);
+    /* Starts in the documents folder; the observed rows and order. */
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    assert(bread_app_top(app) == 40 && fake_current == 40 && fake(40)->parent == BRT_NO_PARENT && fake(40)->can_back);
+    expect_rows(40, documents_rows);
+    /* Into alpha and back by "go to parent" and by Exit, the cursor on the folder left. */
+    enter(app, "alpha");
+    expect_rows(40, "[" FOLDER "inner]|in_alpha.txt|Mess_GoToParent");
+    enter(app, "inner"); expect_rows(40, "[Mess_GoToParent]");
+    back(app); expect_rows(40, "[" FOLDER "inner]|in_alpha.txt|Mess_GoToParent");
+    enter(app, "Mess_GoToParent"); expect_rows(40, documents_rows);
+    enter(app, "Beta"); back(app); expect_rows(40, cursor_on(documents_rows, FOLDER "Beta"));
+    /* Up to internal storage's root, then the storage list: no "go to parent" there. */
+    back(app); expect_rows(40, FOLDER "books|[" FOLDER "documents]|" FOLDER "release-notes|Mess_GoToParent");
+    enter(app, "Mess_GoToParent"); expect_rows(40, "[Mess_Storage]");
+    enter(app, "Mess_Storage"); expect_rows(40, "[" FOLDER "books]|" FOLDER "documents|" FOLDER "release-notes|Mess_GoToParent");
+    back(app); expect_rows(40, "[Mess_Storage]");
+    /* Nothing reached the app so far. */
+    assert(seen_count == 0);
+    /* Exit on the storage list answers 0; the picker is popped and everything destroyed. */
+    back(app);
+    assert(seen_count == 1 && seen[0].kind == BREAD_EVENT_ANSWERED && seen[0].screen == 40 && seen[0].value == 0);
+    assert(bread_app_top(app) == 0 && fake_current == 0);
+    no_fakes_left();
+    char text[1024];
+    assert(bread_app_picked_path(app, 40, text, sizeof text) == 0 && !strcmp(text, ""));
+    assert(bread_app_picked_text(app, 40, BREAD_PICKED_FOLDER, text, sizeof text) == 0);
+    poll_app(app);
+    assert(bread_app_picked_path(app, 40, text, sizeof text) == -1 && strstr(bread_app_error(), "no file picker answer"));
+
+    /* START and SELECT; Enter on a file answers 1 with its path. */
+    char alpha[800]; snprintf(alpha, sizeof alpha, "%s/alpha", documents_path);
+    r.start = alpha; r.select = "in_alpha.txt";
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    expect_rows(40, FOLDER "inner|[in_alpha.txt]|Mess_GoToParent");
+    back(app);
+    enter(app, "a.txt");
+    assert(seen_count == 1 && seen[0].kind == BREAD_EVENT_ANSWERED && seen[0].value == 1);
+    no_fakes_left();
+    char expected[1024]; snprintf(expected, sizeof expected, "%s/a.txt", documents_path);
+    assert(bread_app_picked_path(app, 40, text, sizeof text) == (int)strlen(expected) && !strcmp(text, expected));
+    assert(bread_app_picked_text(app, 40, BREAD_PICKED_NAME, text, sizeof text) == 5 && !strcmp(text, "a.txt"));
+    assert(bread_app_picked_text(app, 40, BREAD_PICKED_FOLDER, text, sizeof text) > 0 && !strcmp(text, documents_path));
+    assert(bread_app_picked_text(app, 40, 9, text, sizeof text) == -1);
+    assert(bread_app_picked_text(app, 41, BREAD_PICKED_NAME, text, sizeof text) == -1);
+    BreadPicked picked = {sizeof picked, 99, 99, 0, 0};
+    assert(bread_app_picked(app, 40, &picked) == 0);
+    assert(picked.size == sizeof picked && picked.flags == BREAD_PICKED_EXISTS && picked.sort == BREAD_SORT_NAME &&
+           picked.file_size == 105 && picked.modified == 1577934245);
+    picked.size = 4; assert(bread_app_picked(app, 40, &picked) == -1);
+    /* A new picker may open in the same turn as the last answer; it replaces that answer. */
+    r.start = "/nowhere/at/all"; r.select = "a.txt";
+    assert(bread_app_pick_file(app, 41, &r) == 0);
+    expect_rows(41, documents_rows);                      /* off every medium: the documents folder */
+    assert(bread_app_picked_path(app, 40, text, sizeof text) == -1);
+    assert(bread_app_pop(app, 41) == 0); no_fakes_left();
+    snprintf(expected, sizeof expected, "%s/gone", documents_path);
+    r.start = expected; assert(bread_app_pick_file(app, 41, &r) == 0); expect_rows(41, documents_rows);
+    assert(bread_app_pop(app, 41) == 0);
+    snprintf(expected, sizeof expected, "%s/a.txt", documents_path);
+    r.start = expected; assert(bread_app_pick_file(app, 41, &r) == 0); expect_rows(41, documents_rows);
+    assert(bread_app_pop(app, 41) == 0 && bread_app_top(app) == 0); no_fakes_left();
+    r.start = NULL; r.select = NULL;
+
+    /* No filter: every file but the hidden ones. */
+    r.filter = NULL;
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    assert(strstr(shown(40), "|noext|") && strstr(shown(40), "|song.mp3|") && !strstr(shown(40), "hidden") &&
+           !strstr(shown(40), "~") && !strstr(shown(40), "Trashes"));
+    assert(bread_app_pop(app, 40) == 0); no_fakes_left();
+    static const char *const upper[] = {"TXT", NULL};
+    r.filter = upper;
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    assert(strstr(shown(40), "|a.txt|B.txt|dots.tar.txt|in_alpha.txt|") && !strstr(shown(40), "c.brf"));
+    assert(bread_app_pop(app, 40) == 0); no_fakes_left();
+    r.filter = keypad_filter;
+
+    /* FOLDER mode: folders only, "go to parent", then "select folder", which answers the folder. */
+    BreadPick f = request(BREAD_PICK_FOLDER);
+    assert(bread_app_pick_file(app, 42, &f) == 0);
+    expect_rows(42, "[" FOLDER "alpha]|" FOLDER "Beta|" FOLDER "emptyfolder|" FOLDER "locked|" FOLDER "lost+found|"
+                FOLDER "LOST.DIR|" FOLDER "sorts|" FOLDER "System Volume Information|Mess_GoToParent|Mess_SelectFolder");
+    enter(app, "alpha"); enter(app, "inner");
+    expect_rows(42, "[Mess_GoToParent]|Mess_SelectFolder");
+    back(app); back(app); back(app); back(app);
+    expect_rows(42, "[Mess_Storage]");                    /* no "select folder" on the storage list */
+    enter(app, "Mess_Storage");
+    expect_rows(42, "[" FOLDER "books]|" FOLDER "documents|" FOLDER "release-notes|Mess_GoToParent|Mess_SelectFolder");
+    enter(app, "Mess_SelectFolder");
+    assert(seen_count == 1 && seen[0].kind == BREAD_EVENT_ANSWERED && seen[0].value == 1);
+    assert(bread_app_picked_path(app, 42, text, sizeof text) > 0 && !strcmp(text, platform.internal_root));
+    assert(bread_app_picked_text(app, 42, BREAD_PICKED_NAME, text, sizeof text) == 8 && !strcmp(text, "userdata"));
+    assert(bread_app_picked(app, 42, &(BreadPicked){sizeof(BreadPicked), 0, 0, 0, 0}) == 0);
+    no_fakes_left();
+    poll_app(app);
+}
+
+static void sorted_listing(void) {
+    BreadApp *app = fresh();
+    char file[600]; snprintf(file, sizeof file, "%s/profile/filemanager_config.xml", root);
+    platform.sort_file = file;
+    char sorts[800]; snprintf(sorts, sizeof sorts, "%s/sorts", documents_path);
+    BreadPick r = request(BREAD_PICK_OPEN); r.start = sorts;
+    static const char *const orders[] = {
+        "[a.txt]|B.txt|c.brf|d.pdf|long.txt|zeta.doc|Mess_GoToParent",
+        "[B.txt]|zeta.doc|long.txt|d.pdf|a.txt|c.brf|Mess_GoToParent",
+        "[d.pdf]|a.txt|c.brf|B.txt|long.txt|zeta.doc|Mess_GoToParent",
+        "[c.brf]|zeta.doc|d.pdf|a.txt|B.txt|long.txt|Mess_GoToParent",
+    };
+    for (int order = 0; order < 4; order++) {
+        assert(bread_app_set_file_sort(app, order) == 0);
+        assert(bread_app_pick_file(app, 40, &r) == 0);
+        expect_rows(40, orders[order]);
+        /* Re-read at every listing: changed while the picker is open, the next folder follows it. */
+        assert(bread_app_set_file_sort(app, (order + 1) % 4) == 0);
+        back(app); enter(app, "sorts");
+        expect_rows(40, orders[(order + 1) % 4]);
+        enter(app, "a.txt");
+        BreadPicked picked = {sizeof picked, 0, 0, 0, 0};
+        assert(bread_app_picked(app, 40, &picked) == 0 && picked.sort == (unsigned)(order + 1) % 4);
+        poll_app(app);
+    }
+    /* Folders stay first, by name, whatever the order. */
+    assert(bread_app_set_file_sort(app, BREAD_SORT_SIZE) == 0);
+    r.start = NULL; assert(bread_app_pick_file(app, 40, &r) == 0);
+    assert(!strncmp(shown(40), "[" FOLDER "alpha]|" FOLDER "Beta|", strlen("[" FOLDER "alpha]|" FOLDER "Beta|")));
+    assert(bread_app_pop(app, 40) == 0); no_fakes_left();
+    unlink(file);
+}
+
+static void picker_api(void) {
+    BreadApp *app = fresh();
+    BreadPick r = request(BREAD_PICK_OPEN);
+    /* The request's size: smaller refused; larger accepted when the unknown tail is zero. */
+    struct { BreadPick pick; char tail[16]; } big; memset(&big, 0, sizeof big); big.pick = r; big.pick.size = sizeof big;
+    r.size = sizeof r - 1; assert(bread_app_pick_file(app, 40, &r) == -1 && strstr(bread_app_error(), "too small"));
+    r.size = sizeof r;
+    big.tail[3] = 1; assert(bread_app_pick_file(app, 40, &big.pick) == -1 && strstr(bread_app_error(), "does not know"));
+    big.tail[3] = 0; assert(bread_app_pick_file(app, 40, &big.pick) == 0 && bread_app_pop(app, 40) == 0);
+    assert(bread_app_pick_file(app, 40, NULL) == -1);
+    r.mode = 7; assert(bread_app_pick_file(app, 40, &r) == -1 && strstr(bread_app_error(), "mode")); r.mode = BREAD_PICK_OPEN;
+    r.flags = 64; assert(bread_app_pick_file(app, 40, &r) == -1 && strstr(bread_app_error(), "flags")); r.flags = 0;
+    r.start = "relative/path"; assert(bread_app_pick_file(app, 40, &r) == -1 && strstr(bread_app_error(), "absolute")); r.start = NULL;
+    r.folder = "x"; assert(bread_app_pick_file(app, 40, &r) == -1); r.folder = NULL;
+    assert(bread_app_pick_file(app, BREAD_PICKER_FIRST_ID, &r) == -1 && !strcmp(bread_app_error(), "reserved screen id"));
+    assert(bread_app_pick_file(app, 0, &r) == -1 && !strcmp(bread_app_error(), "duplicate screen id"));
+    no_fakes_left();
+    /* One at a time; a duplicate of an open screen; room for five more screens. */
+    assert(bread_app_push(app, 10, 0) == 0);
+    assert(bread_app_pick_file(app, 10, &r) == -1 && !strcmp(bread_app_error(), "duplicate screen id"));
+    assert(bread_app_pick_file(app, 40, &r) == 0 && fake(40)->parent == BRT_NO_PARENT);
+    assert(bread_app_pick_file(app, 41, &r) == -1 && !strcmp(bread_app_error(), "a file picker is already open"));
+    assert(bread_app_picked_path(app, 40, NULL, 0) == -1);   /* no answer yet */
+    /* Popping the screen below closes the picker too, without an answer. */
+    assert(bread_app_pop(app, 10) == 0 && bread_app_top(app) == 0 && !app->picker);
+    poll_app(app); assert(seen_count == 0); no_fakes_left();
+    for (uint32_t id = 100; app->depth < 27; id++) assert(bread_app_push(app, id, 0) == 0);
+    assert(bread_app_pick_file(app, 40, &r) == 0 && bread_app_pop(app, 40) == 0);
+    assert(bread_app_push(app, 99, 0) == 0);
+    assert(bread_app_pick_file(app, 40, &r) == -1 && !strcmp(bread_app_error(), "too many screens"));
+    assert(bread_app_pop(app, 100) == 0); no_fakes_left();
+    /* The browser's own events never reach the app: cursor moves, Enter, Exit. */
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    send(app, BRT_EVENT_FOCUSED, 40, 1, 1); send(app, BRT_EVENT_KEY, 40, 1, 0xF80D); send(app, BRT_EVENT_MENU, 40, 1, 1);
+    assert(seen_count == 0 && fake_current == 40);
+    /* An event for a screen it no longer has is ignored. */
+    send(app, BRT_EVENT_CLOSED, BREAD_PICKER_FIRST_ID + 5, 0, 0); assert(seen_count == 0);
+    assert(bread_app_pop(app, 40) == 0); no_fakes_left();
+}
+
+/* A listing with a name that is not valid UTF-8 (which not every host file system can hold). */
+static int odd_list(void *user, const char *dir, BreadPickEntry **out, size_t *count) {
+    (void)user; (void)dir;
+    *out = calloc(2, sizeof **out); assert(*out);
+    (*out)[0] = (BreadPickEntry){strdup("b\xff\xc3(.txt"), 0, 1, 0, 0};
+    (*out)[1] = (BreadPickEntry){strdup("\xe2\x82"), 1, 0, 0, 0};
+    *count = 2; return 0;
+}
+
+static void limits(void) {
+    BreadApp *app = fresh();
+    BreadPick r = request(BREAD_PICK_OPEN); r.filter = NULL;
+    char dir[900];
+    char xpath[800]; snprintf(xpath, sizeof xpath, "%s/userdata/x", root);
+    /* A name that is not valid UTF-8: U+FFFD for each bad byte in its label, its own bytes in the
+     * answer. */
+    mkdirs("userdata/x/odd");
+    snprintf(dir, sizeof dir, "%s/odd", xpath); r.start = dir;
+    platform.list = odd_list;
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    expect_rows(40, "[" FOLDER "\xef\xbf\xbd\xef\xbf\xbd]|b\xef\xbf\xbd\xef\xbf\xbd(.txt|Mess_GoToParent");
+    send(app, BRT_EVENT_ACTIVATED, 40, 1, 0);
+    char text[1024], path[1024]; snprintf(path, sizeof path, "%s/b\xff\xc3(.txt", dir);
+    assert(bread_app_picked_path(app, 40, text, sizeof text) > 0 && !strcmp(text, path));
+    platform.list = NULL;
+    poll_app(app);
+    /* A 255-byte name: one row, whole. */
+    char longest[256]; memset(longest, 'n', 251); memcpy(longest + 251, ".txt", 5);
+    char relative[400]; snprintf(relative, sizeof relative, "userdata/x/odd/%s", longest); touch(relative, 1, 0);
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    char expected[600]; snprintf(expected, sizeof expected, "[%s]|Mess_GoToParent", longest);
+    expect_rows(40, expected);
+    assert(bread_app_pop(app, 40) == 0);
+    /* Symbolic links are followed: to a folder, a folder; to a file, a file; dangling, gone. A FIFO
+     * is neither, and is dropped. */
+    mkdirs("userdata/x/links");
+    char target[900], link[900];
+    snprintf(target, sizeof target, "%s/alpha", documents_path); snprintf(link, sizeof link, "%s/links/to-alpha", xpath); assert(!symlink(target, link));
+    snprintf(target, sizeof target, "%s/a.txt", documents_path); snprintf(link, sizeof link, "%s/links/to-a.txt", xpath); assert(!symlink(target, link));
+    snprintf(link, sizeof link, "%s/links/dangling.txt", xpath); assert(!symlink("/nonexistent/x", link));
+    snprintf(link, sizeof link, "%s/links/fifo.txt", xpath); assert(!mkfifo(link, 0644));
+    snprintf(dir, sizeof dir, "%s/links", xpath); r.start = dir;
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    expect_rows(40, "[" FOLDER "to-alpha]|to-a.txt|Mess_GoToParent");
+    enter(app, "to-alpha"); expect_rows(40, "[" FOLDER "inner]|in_alpha.txt|Mess_GoToParent");
+    assert(bread_app_pop(app, 40) == 0); no_fakes_left();
+    /* An unreadable folder lists empty, as an empty one does (not as root, which reads anything). */
+    if (geteuid()) {
+        snprintf(dir, sizeof dir, "%s/locked", documents_path); assert(!chmod(dir, 0));
+        r.start = documents_path; assert(bread_app_pick_file(app, 40, &r) == 0);
+        enter(app, "locked"); expect_rows(40, "[Mess_GoToParent]");
+        assert(bread_app_pop(app, 40) == 0); assert(!chmod(dir, 0755));
+    }
+    /* A folder gone when entered: its nearest folder that exists, and "missing folder". */
+    r.filter = keypad_filter;
+    mkdirs("userdata/documents/doomed/deeper");
+    snprintf(dir, sizeof dir, "%s/doomed", documents_path); r.start = dir;
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    char deeper[1000]; snprintf(deeper, sizeof deeper, "%s/deeper", dir);
+    assert(!rmdir(deeper) && !rmdir(dir));
+    enter(app, "deeper");
+    assert(fake_current == BREAD_PICKER_FIRST_ID + 5 && fake(fake_current)->kind == K_MESSAGE &&
+           !strcmp(fake(fake_current)->text, "Mess_MissingFolder") && fake(fake_current)->timeout == 5000 &&
+           fake(fake_current)->parent == 40);
+    expect_rows(40, documents_rows);
+    send(app, BRT_EVENT_CLOSED, BREAD_PICKER_FIRST_ID + 5, 0, 1);
+    assert(seen_count == 0 && !fake(BREAD_PICKER_FIRST_ID + 5));
+    /* Focus returning lists the folder again, the cursor on the same entry. */
+    enter(app, "Beta"); back(app);
+    fake_focused = 0; poll_app(app);
+    touch("userdata/documents/Aardvark.txt", 1, 0);
+    fake_focused = 1; poll_app(app);
+    assert(strstr(shown(40), "[" FOLDER "Beta]") && strstr(shown(40), "|a.txt|Aardvark.txt|"));
+    snprintf(path, sizeof path, "%s/Aardvark.txt", documents_path); unlink(path);
+    assert(bread_app_pop(app, 40) == 0); no_fakes_left();
+    /* 20 000 entries: a wait screen for one poll, then the first 16382 in order and "go to parent". */
+    mkdirs("userdata/x/many");
+    for (int i = 0; i < 20000; i++) {
+        snprintf(path, sizeof path, "%s/many/f%05d.txt", xpath, i);
+        int fd = open(path, O_CREAT | O_WRONLY, 0644); assert(fd >= 0); close(fd);
+    }
+    snprintf(dir, sizeof dir, "%s/many", xpath); r.start = dir;
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    assert(fake_current == BREAD_PICKER_FIRST_ID + 6 && fake(fake_current)->kind == K_WAIT &&
+           !strcmp(fake(fake_current)->text, "Mess_Loading") && fake(40)->rows == 0);
+    poll_app(app);
+    assert(!fake(BREAD_PICKER_FIRST_ID + 6) && fake_current == 40 && fake(40)->rows == 16383);
+    assert(!strcmp(fake(40)->labels[0], "f00000.txt") && !strcmp(fake(40)->labels[16381], "f16381.txt") &&
+           !strcmp(fake(40)->labels[16382], "Mess_GoToParent"));
+    assert(bread_app_pop(app, 40) == 0);
+    BreadPick f = request(BREAD_PICK_FOLDER);
+    for (int i = 0; i < 16400; i++) { snprintf(path, sizeof path, "%s/many/d%05d", xpath, i); assert(!mkdir(path, 0755)); }
+    f.start = dir; assert(bread_app_pick_file(app, 40, &f) == 0);
+    poll_app(app);
+    assert(fake(40)->rows == 16384 && !strcmp(fake(40)->labels[16383], "Mess_SelectFolder"));
+    assert(bread_app_pop(app, 40) == 0); no_fakes_left();
+    poll_app(app);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     snprintf(root, sizeof root, "%s", argv[1]);
@@ -262,6 +704,10 @@ int main(int argc, char **argv) {
     storage();
     aliases();
     reserved();
+    browsing();
+    sorted_listing();
+    picker_api();
+    limits();
     puts("app picker tests passed");
     return 0;
 }

@@ -47,6 +47,28 @@ int bread_picker_set_sort(const BreadPickPlatform *,int order);
 int bread_picker_storage(const BreadPickPlatform *,size_t index,char *path,size_t path_size,char *label,
  size_t label_size,unsigned *flags);
 int bread_picker_alias(const BreadPickPlatform *,const char *path,char *buffer,size_t size);
+/* THE FILE PICKER behind bread_app_pick_file. It owns SCREEN's container and its own (reserved ids)
+ * over it; app.c keeps SCREEN on its stack and routes every event for them here. */
+typedef struct BreadPicker BreadPicker;
+/* Validate REQUEST, then create and show SCREEN: 0 or 1 as brt_show_container, or -1. */
+int bread_picker_open(BreadPicker **,BrtRuntime *,const BreadPickPlatform *,uint32_t screen,const BreadPick *request);
+void bread_picker_free(BreadPicker *);
+uint32_t bread_picker_screen(const BreadPicker *);
+/* Whether the picker is still open (not answered or released). */
+int bread_picker_is_open(const BreadPicker *);
+/* Whether CONTAINER is SCREEN or one of the picker's own, while it is open. */
+int bread_picker_owns(const BreadPicker *,uint32_t container);
+/* An event for one of its containers: 0 nothing for the app; 1 OUT to report; 2 OUT (the answer)
+ * to report, the picker's own screens destroyed: pop SCREEN. */
+int bread_picker_take(BreadPicker *,const BrtEvent *,BreadEvent *out);
+/* Once per poll: deferred listings, focus returning, storage media coming and going. */
+void bread_picker_tick(BreadPicker *);
+/* Destroy the picker's own screens (SCREEN is app.c's to destroy); it is closed from then on. */
+void bread_picker_release(BreadPicker *);
+int bread_picker_answered(const BreadPicker *);
+int bread_picker_path(const BreadPicker *,char *buffer,size_t size);
+int bread_picker_picked(const BreadPicker *,BreadPicked *);
+int bread_picker_text(const BreadPicker *,int what,char *buffer,size_t size);
 #ifdef BREAD_PICKER_TESTING
 /* Host tests: the platform bread_picker_platform returns instead of the runtime's. */
 extern const BreadPickPlatform *bread_picker_test_platform;

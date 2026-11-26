@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 static char last_error[512];
 static void fail(const char *format,...){va_list a;va_start(a,format);vsnprintf(last_error,sizeof last_error,format,a);va_end(a);}
@@ -324,4 +325,384 @@ int bread_picker_alias(const BreadPickPlatform *p,const char *path,char *buffer,
  if(!alias){fail("out of memory");return -1;}
  int result=copy_out(alias,strlen(alias),buffer,size);
  free(alias);return result;
+}
+
+/* THE FILE PICKER. SCREEN is the browser (OPEN and FOLDER): a parentless list that keeps its Exit,
+ * whose rows are rebuilt for each folder. The picker's own dialogs and messages (layers) go over
+ * it with reserved ids. Each entry's row id is its index, so the answer uses the entry's bytes,
+ * never its label. */
+enum{ENTRY_ROWS=16382,WAIT_ABOVE=2000,LAYERS=8,MESSAGE_MS=5000};
+enum{ROW_PARENT=0xFFFFFFF0u,ROW_SELECT=0xFFFFFFF1u,ROW_MEDIUM=0x80000000u};
+enum{ID_CHOOSER=BREAD_PICKER_FIRST_ID,ID_MENU,ID_DIALOG,ID_QUESTION,ID_INFO,ID_MESSAGE,ID_WAIT};
+enum{L_WAIT=1,L_MESSAGE};
+typedef struct {uint32_t id,parent;int kind,then;} Layer;
+typedef struct {
+ uint32_t id;int folders,at_list,medium;
+ char dir[PATH_MAX];                 /* the folder listed, no trailing slash, unless at_list */
+ BreadPickEntry *entries;size_t count; /* what the rows show, in row order */
+ Medium media[MEDIA_MAX];size_t media_count;
+ size_t cursor;                      /* the focused row's display index */
+ char *pending,*pending_select;      /* a large folder, listed after the wait screen shows */
+} Browser;
+struct BreadPicker{
+ BrtRuntime *native;const BreadPickPlatform *p;uint32_t screen;unsigned mode,flags;
+ char *start,*select,*folder,*name,*extension,*encoding;char **filter;
+ Browser browser;
+ Layer layers[LAYERS];size_t layer_count;
+ int open,answered,answer,focus_known,focused;
+ char *path,*left,*chosen,*chosen_encoding;BreadPicked picked;
+};
+/* Where the last OPEN picker of this process was left (SAVE's default destination). */
+static char last_open_folder[PATH_MAX];
+static char *dupe(const char *s){return s?strdup(s):NULL;}
+static int lower_compare(const char *a,const char *b){
+ size_t n=strlen(a),m=strlen(b),k=n<m?n:m;
+ for(size_t i=0;i<k;i++){int x=lower((unsigned char)a[i]),y=lower((unsigned char)b[i]);if(x!=y)return x<y?-1:1;}
+ return n<m?-1:n>m;
+}
+static const char *extension_of(const char *name){const char *dot=strrchr(name,'.');return dot&&dot!=name?dot+1:"";}
+/* Name and extension compare bytewise after ASCII lower-casing, then by length; ties keep the
+ * name order (a stable sort by name, then by key). Folders come first, by name. */
+static int sort_order;
+typedef struct {BreadPickEntry *e;size_t i;} Sorted;
+static int compare_sorted(const void *x,const void *y){
+ const Sorted *a=x,*b=y;int c=0;
+ if(a->e->is_dir!=b->e->is_dir)return a->e->is_dir?-1:1;
+ if(!a->e->is_dir){
+  if(sort_order==BREAD_SORT_SIZE)c=a->e->size<b->e->size?-1:a->e->size>b->e->size;
+  else if(sort_order==BREAD_SORT_DATE)c=a->e->mtime!=b->e->mtime?(a->e->mtime<b->e->mtime?-1:1):
+   a->e->mtime_ns<b->e->mtime_ns?-1:a->e->mtime_ns>b->e->mtime_ns;
+  else if(sort_order==BREAD_SORT_TYPE)c=lower_compare(extension_of(a->e->name),extension_of(b->e->name));
+ }
+ if(!c)c=lower_compare(a->e->name,b->e->name);
+ if(!c)c=a->i<b->i?-1:a->i>b->i;
+ return c;
+}
+static void sort_entries(BreadPickEntry *list,size_t count,int order){
+ if(count<2)return;
+ Sorted *s=malloc(count*sizeof *s);BreadPickEntry *copy=malloc(count*sizeof *copy);
+ if(!s||!copy){free(s);free(copy);return;}
+ for(size_t i=0;i<count;i++){copy[i]=list[i];s[i].e=&copy[i];s[i].i=i;}
+ sort_order=order;qsort(s,count,sizeof *s,compare_sorted);
+ for(size_t i=0;i<count;i++)list[i]=*s[i].e;
+ free(s);free(copy);
+}
+/* NAME as a row label: valid UTF-8 kept, each bad byte U+FFFD; a folder after the full cell. */
+static char *row_label(const char *name,int folder){
+ size_t n=strlen(name);char *out=malloc(3*n+4);if(!out)return NULL;
+ size_t k=0;
+ if(folder){memcpy(out,"\xe2\xa3\xbf",3);k=3;}
+ const unsigned char *s=(const unsigned char*)name;
+ for(size_t i=0;i<n;){
+  unsigned c=s[i];size_t len=c<0x80?1:(c&0xe0)==0xc0?2:(c&0xf0)==0xe0?3:(c&0xf8)==0xf0?4:0;
+  int good=len&&i+len<=n;
+  uint32_t v=good?(len==1?c:len==2?c&0x1f:len==3?c&0x0f:c&0x07):0;
+  for(size_t j=1;good&&j<len;j++){if((s[i+j]&0xc0)!=0x80)good=0;else v=v<<6|(s[i+j]&0x3f);}
+  if(good&&((len==2&&v<0x80)||(len==3&&(v<0x800||(v>=0xd800&&v<=0xdfff)))||(len==4&&(v<0x10000||v>0x10ffff))))good=0;
+  if(good){memcpy(out+k,s+i,len);k+=len;i+=len;}else{memcpy(out+k,"\xef\xbf\xbd",3);k+=3;i++;}
+ }
+ out[k]=0;return out;
+}
+static int filtered(const BreadPicker *pk,const char *name){
+ if(!pk->filter)return 1;
+ const char *ext=strrchr(name,'.');if(!ext||ext==name)return 0;
+ for(char **f=pk->filter;*f;f++)if(!lower_compare(ext+1,*f))return 1;
+ return 0;
+}
+static void free_list(Browser *b){bread_picker_free_entries(b->entries,b->count);b->entries=NULL;b->count=0;}
+/* LAYERS: the picker's own screens over the browser, newest last. */
+static Layer *layer(BreadPicker *pk,uint32_t id){
+ for(size_t i=0;i<pk->layer_count;i++)if(pk->layers[i].id==id)return &pk->layers[i];
+ return NULL;
+}
+static void drop_layer(BreadPicker *pk,uint32_t id){
+ Layer *l=layer(pk,id);if(!l)return;
+ if(brt_destroy_container(pk->native,id)<0)fprintf(stderr,"bread picker: screen %08x: %s\n",(unsigned)id,brt_error());
+ size_t i=(size_t)(l-pk->layers);
+ memmove(&pk->layers[i],&pk->layers[i+1],(pk->layer_count-i-1)*sizeof *l);pk->layer_count--;
+}
+/* Show a layer CREATED (a brt_create_* result) as ID over PARENT. */
+static int push_layer(BreadPicker *pk,uint32_t id,uint32_t parent,int kind,int then,int created){
+ if(created<0){fprintf(stderr,"bread picker: %s\n",brt_error());return -1;}
+ if(pk->layer_count==LAYERS||brt_show_container(pk->native,id)<0){
+  fprintf(stderr,"bread picker: %s\n",brt_error());(void)brt_destroy_container(pk->native,id);return -1;
+ }
+ pk->layers[pk->layer_count++]=(Layer){id,parent,kind,then};
+ return 0;
+}
+static void message(BreadPicker *pk,uint32_t parent,const char *text,int then){
+ if(layer(pk,ID_MESSAGE)){(void)brt_close_container(pk->native,ID_MESSAGE);drop_layer(pk,ID_MESSAGE);}
+ push_layer(pk,ID_MESSAGE,parent,L_MESSAGE,then,brt_create_message(pk->native,ID_MESSAGE,parent,text,MESSAGE_MS,0));
+}
+/* LISTING */
+static void refresh_media(BreadPicker *pk,Browser *b){
+ int n=media_list(pk->p,b->media,MEDIA_MAX);
+ b->media_count=n<0?1:(size_t)n;
+}
+static int read_only(const Browser *b,const char *dir){
+ int m=medium_of(b->media,b->media_count,dir);
+ if(m>=0&&(b->media[m].flags&BREAD_PICKED_READ_ONLY))return 1;
+ struct statvfs s;
+ return !statvfs(dir,&s)&&(s.f_flag&ST_RDONLY);
+}
+static void set_rows(BreadPicker *pk,Browser *b,size_t cursor){
+ size_t extra=b->at_list?0:(b->folders?2:1),n=b->at_list?b->media_count:b->count+extra;
+ BrtRow *rows=calloc(n?n:1,sizeof *rows);char **labels=calloc(n?n:1,sizeof *labels);
+ if(!rows||!labels){free(rows);free(labels);fprintf(stderr,"bread picker: out of memory\n");return;}
+ size_t k=0;
+ if(b->at_list)for(;k<b->media_count;k++)rows[k]=(BrtRow){ROW_MEDIUM+(uint32_t)k,b->media[k].label};
+ else{
+  for(;k<b->count;k++){labels[k]=row_label(b->entries[k].name,b->entries[k].is_dir);rows[k]=(BrtRow){(uint32_t)k,labels[k]?labels[k]:"?"};}
+  rows[k++]=(BrtRow){ROW_PARENT,"Mess_GoToParent"};
+  if(b->folders)rows[k++]=(BrtRow){ROW_SELECT,"Mess_SelectFolder"};
+ }
+ if(cursor>=n)cursor=0;
+ if(brt_set_rows(pk->native,b->id,rows,n)<0||brt_set_cursor(pk->native,b->id,cursor)<0)
+  fprintf(stderr,"bread picker: %s\n",brt_error());
+ b->cursor=cursor;
+ for(size_t i=0;i<n;i++)free(labels[i]);
+ free(labels);free(rows);
+}
+static void show_media(BreadPicker *pk,Browser *b,size_t cursor){
+ refresh_media(pk,b);free_list(b);b->at_list=1;b->dir[0]=0;b->medium=-1;
+ set_rows(pk,b,cursor);
+}
+static size_t count_names(const char *dir){
+ DIR *d=opendir(dir);if(!d)return 0;
+ size_t n=0;while(readdir(d))n++;
+ closedir(d);return n>2?n-2:0;
+}
+static void list(BreadPicker *pk,Browser *b,const char *dir,const char *select,int defer);
+/* DIR could not be listed because it is gone: the nearest folder above it that exists on its
+ * medium, or the storage list. */
+static void missing(BreadPicker *pk,Browser *b,const char *dir){
+ char up[PATH_MAX];snprintf(up,sizeof up,"%s",dir);
+ int m=medium_of(b->media,b->media_count,dir);
+ for(;;){
+  char *slash=strrchr(up,'/');
+  if(!slash||m<0||strlen(up)<=strlen(b->media[m].root)){show_media(pk,b,m>0?(size_t)m:0);break;}
+  *slash=0;
+  struct stat s;if(!file_stat(up,&s)&&S_ISDIR(s.st_mode)){list(pk,b,up,NULL,0);break;}
+ }
+ message(pk,b->id,"Mess_MissingFolder",0);
+}
+static void list(BreadPicker *pk,Browser *b,const char *dir,const char *select,int defer){
+ if(defer&&count_names(dir)>WAIT_ABOVE&&!layer(pk,ID_WAIT)){
+  free(b->pending);free(b->pending_select);b->pending=strdup(dir);b->pending_select=dupe(select);
+  if(b->pending)push_layer(pk,ID_WAIT,b->id,L_WAIT,0,brt_create_wait(pk->native,ID_WAIT,b->id,"Mess_Loading",0));
+  if(b->pending&&layer(pk,ID_WAIT))return;
+  free(b->pending);free(b->pending_select);b->pending=b->pending_select=NULL;
+ }
+ BreadPickEntry *all=NULL;size_t count=0;
+ const BreadPickPlatform *p=pk->p;
+ if((p->list?p->list:posix_list)(p->user,dir,&all,&count)<0){
+  int saved=errno;
+  if(saved==ENOENT||saved==ENOTDIR){missing(pk,b,dir);return;}
+  fprintf(stderr,"bread picker: cannot list %s: %s\n",dir,strerror(saved));
+  all=NULL;count=0;
+ }
+ size_t kept=0;
+ for(size_t i=0;i<count;i++){
+  BreadPickEntry *e=&all[i];
+  int keep=e->name[0]!='.'&&e->name[0]!='~'&&(e->is_dir||(!b->folders&&filtered(pk,e->name)));
+  if(keep)all[kept++]=*e;else free(e->name);
+ }
+ sort_entries(all,kept,bread_picker_sort(p));
+ if(kept>ENTRY_ROWS){
+  fprintf(stderr,"bread picker: %s has %zu entries; listing the first %d\n",dir,kept,ENTRY_ROWS);
+  for(size_t i=ENTRY_ROWS;i<kept;i++)free(all[i].name);
+  kept=ENTRY_ROWS;
+ }
+ free_list(b);b->entries=all;b->count=kept;b->at_list=0;
+ snprintf(b->dir,sizeof b->dir,"%s",dir);
+ b->medium=medium_of(b->media,b->media_count,dir);
+ size_t cursor=0;
+ if(select)for(size_t i=0;i<kept;i++)if(!strcmp(all[i].name,select)){cursor=i;break;}
+ set_rows(pk,b,cursor);
+}
+/* The folder to start in: FOLDER if it is a folder on a medium, else the documents folder. */
+static void start(BreadPicker *pk,Browser *b,const char *folder,const char *select){
+ refresh_media(pk,b);
+ char dir[PATH_MAX];snprintf(dir,sizeof dir,"%s",folder?folder:pk->p->documents);
+ size_t n=strlen(dir);while(n>1&&dir[n-1]=='/')dir[--n]=0;
+ struct stat s;
+ if(medium_of(b->media,b->media_count,dir)<0||file_stat(dir,&s)||!S_ISDIR(s.st_mode)){
+  snprintf(dir,sizeof dir,"%s",pk->p->documents);select=NULL;
+  if(file_stat(dir,&s)||!S_ISDIR(s.st_mode)){show_media(pk,b,0);return;}
+ }
+ list(pk,b,dir,select,1);
+}
+static void up(BreadPicker *pk,Browser *b){
+ int m=b->medium;
+ if(m<0||!strcmp(b->dir,b->media[m].root)){show_media(pk,b,m>0?(size_t)m:0);return;}
+ char parent[PATH_MAX];snprintf(parent,sizeof parent,"%s",b->dir);
+ char *slash=strrchr(parent,'/');
+ char name[NAME_MAX+1];snprintf(name,sizeof name,"%s",slash+1);
+ if(slash==parent)slash[1]=0;else *slash=0;
+ list(pk,b,parent,name,1);
+}
+static char *join(const char *dir,const char *name){
+ size_t n=strlen(dir),m=strlen(name);char *out=malloc(n+m+2);if(!out)return NULL;
+ memcpy(out,dir,n);size_t k=n;if(!n||dir[n-1]!='/')out[k++]='/';
+ memcpy(out+k,name,m+1);return out;
+}
+/* ANSWERS */
+static int finish(BreadPicker *pk,int answer,const char *path,const char *name,BreadEvent *out){
+ Browser *b=&pk->browser;
+ pk->answer=answer;
+ free(pk->path);pk->path=strdup(answer&&path?path:"");
+ free(pk->chosen);pk->chosen=strdup(answer&&name?name:"");
+ free(pk->left);pk->left=strdup(b->at_list?"":b->dir);
+ if(pk->mode==BREAD_PICK_OPEN)snprintf(last_open_folder,sizeof last_open_folder,"%s",b->at_list?"":b->dir);
+ pk->picked=(BreadPicked){sizeof(BreadPicked),0,(unsigned)bread_picker_sort(pk->p),0,0};
+ if(answer&&pk->path){
+  struct stat s;
+  if(!file_stat(pk->path,&s)){pk->picked.flags|=BREAD_PICKED_EXISTS;if(!S_ISDIR(s.st_mode)){pk->picked.file_size=s.st_size;pk->picked.modified=s.st_mtime;}}
+  if(medium_of(b->media,b->media_count,pk->path)>0)pk->picked.flags|=BREAD_PICKED_REMOVABLE;
+  if(read_only(b,b->dir))pk->picked.flags|=BREAD_PICKED_READ_ONLY;
+ }
+ if(!pk->path||!pk->chosen||!pk->left)fprintf(stderr,"bread picker: out of memory\n");
+ bread_picker_release(pk);
+ pk->answered=1;
+ *out=(BreadEvent){BREAD_EVENT_ANSWERED,pk->screen,0,answer};
+ return 2;
+}
+static int activate(BreadPicker *pk,Browser *b,uint32_t row,BreadEvent *out){
+ if(b->at_list){
+  if(row<ROW_MEDIUM||row-ROW_MEDIUM>=b->media_count)return 0;
+  char root[PATH_MAX];snprintf(root,sizeof root,"%s",b->media[row-ROW_MEDIUM].root);
+  list(pk,b,root,NULL,1);return 0;
+ }
+ if(row==ROW_PARENT){up(pk,b);return 0;}
+ if(row==ROW_SELECT){
+  const char *slash=strrchr(b->dir,'/');
+  return finish(pk,1,b->dir,slash?slash+1:b->dir,out);
+ }
+ if(row>=b->count)return 0;
+ BreadPickEntry *e=&b->entries[row];
+ char *path=join(b->dir,e->name);if(!path){fprintf(stderr,"bread picker: out of memory\n");return 0;}
+ int result=0;
+ if(e->is_dir)list(pk,b,path,NULL,1);
+ else if(!b->folders){char *name=strdup(e->name);result=finish(pk,1,path,name,out);free(name);}
+ free(path);return result;
+}
+static void free_browser(Browser *b){free_list(b);free(b->pending);free(b->pending_select);b->pending=b->pending_select=NULL;}
+int bread_picker_open(BreadPicker **out,BrtRuntime *native,const BreadPickPlatform *p,uint32_t screen,const BreadPick *request){
+ *out=NULL;
+ if(!request){fail("invalid file picker request");return -1;}
+ if(request->size<sizeof(BreadPick)){fail("file picker request too small: this runtime's BreadPick is %zu bytes",sizeof(BreadPick));return -1;}
+ for(size_t i=sizeof(BreadPick);i<request->size;i++)
+  if(((const unsigned char*)request)[i]){fail("file picker request has fields this runtime does not know");return -1;}
+ if(request->mode!=BREAD_PICK_OPEN&&request->mode!=BREAD_PICK_FOLDER){fail("invalid file picker mode");return -1;}
+ if(request->flags){fail("invalid file picker flags");return -1;}
+ if((request->start&&request->start[0]!='/')||(request->folder&&request->folder[0]!='/')){fail("file picker folders must be absolute");return -1;}
+ BreadPicker *pk=calloc(1,sizeof *pk);if(!pk){fail("out of memory");return -1;}
+ pk->native=native;pk->p=p;pk->screen=screen;pk->mode=request->mode;pk->flags=request->flags;
+ pk->start=dupe(request->start);pk->select=dupe(request->select);pk->folder=dupe(request->folder);
+ pk->name=dupe(request->name);pk->extension=dupe(request->extension);pk->encoding=dupe(request->encoding);
+ int good=(!request->start||pk->start)&&(!request->select||pk->select)&&(!request->folder||pk->folder)&&
+  (!request->name||pk->name)&&(!request->extension||pk->extension)&&(!request->encoding||pk->encoding);
+ if(good&&request->filter){
+  size_t n=0;while(request->filter[n])n++;
+  pk->filter=calloc(n+1,sizeof *pk->filter);good=pk->filter!=NULL;
+  for(size_t i=0;good&&i<n;i++)good=(pk->filter[i]=strdup(request->filter[i]))!=NULL;
+ }
+ if(!good){bread_picker_free(pk);fail("out of memory");return -1;}
+ Browser *b=&pk->browser;b->id=screen;b->folders=pk->mode==BREAD_PICK_FOLDER;b->medium=-1;
+ int created=brt_create_container(native,screen,BRT_NO_PARENT,"bread picker");
+ if(created<0){fail("%s",brt_error());bread_picker_free(pk);return -1;}
+ int shown=-1;
+ if(brt_set_can_back(native,screen,1)<0||(shown=brt_show_container(native,screen))<0){
+  fail("%s",brt_error());(void)brt_destroy_container(native,screen);bread_picker_free(pk);return -1;
+ }
+ pk->open=1;
+ start(pk,b,pk->start,pk->select);
+ *out=pk;return created|shown;
+}
+void bread_picker_release(BreadPicker *pk){
+ if(!pk)return;
+ while(pk->layer_count){
+  uint32_t id=pk->layers[pk->layer_count-1].id;
+  (void)brt_close_container(pk->native,id);drop_layer(pk,id);
+ }
+ if(pk->open&&pk->mode==BREAD_PICK_OPEN&&!pk->answered){
+  Browser *b=&pk->browser;snprintf(last_open_folder,sizeof last_open_folder,"%s",b->at_list?"":b->dir);
+ }
+ pk->open=0;free_browser(&pk->browser);
+}
+void bread_picker_free(BreadPicker *pk){
+ if(!pk)return;
+ bread_picker_release(pk);
+ free(pk->start);free(pk->select);free(pk->folder);free(pk->name);free(pk->extension);free(pk->encoding);
+ if(pk->filter)for(char **f=pk->filter;*f;f++)free(*f);
+ free(pk->filter);free(pk->path);free(pk->left);free(pk->chosen);free(pk->chosen_encoding);free(pk);
+}
+uint32_t bread_picker_screen(const BreadPicker *pk){return pk->screen;}
+int bread_picker_is_open(const BreadPicker *pk){return pk&&pk->open;}
+int bread_picker_answered(const BreadPicker *pk){return pk&&pk->answered;}
+int bread_picker_owns(const BreadPicker *pk,uint32_t container){
+ if(!pk||!pk->open)return 0;
+ if(container==pk->screen)return 1;
+ for(size_t i=0;i<pk->layer_count;i++)if(pk->layers[i].id==container)return 1;
+ return 0;
+}
+/* A layer closed or answered (already dropped): what follows from it. */
+static int layer_done(BreadPicker *pk,const Layer *l,const BrtEvent *e,BreadEvent *out){
+ (void)pk;(void)l;(void)e;(void)out;
+ return 0;
+}
+int bread_picker_take(BreadPicker *pk,const BrtEvent *e,BreadEvent *out){
+ Browser *b=&pk->browser;
+ if(e->container==b->id){
+  switch(e->kind){
+   case BRT_EVENT_FOCUSED:b->cursor=e->value<0?0:(size_t)e->value;return 0;
+   case BRT_EVENT_ACTIVATED:return activate(pk,b,e->row,out);
+   case BRT_EVENT_EXIT:
+    if(!b->at_list){up(pk,b);return 0;}
+    return finish(pk,0,NULL,NULL,out);
+   default:return 0;
+  }
+ }
+ Layer *l=layer(pk,e->container);
+ if(!l||(e->kind!=BRT_EVENT_CLOSED&&e->kind!=BRT_EVENT_ANSWERED))return 0;
+ Layer done=*l;drop_layer(pk,done.id);
+ return layer_done(pk,&done,e,out);
+}
+void bread_picker_tick(BreadPicker *pk){
+ if(!pk->open)return;
+ Browser *b=&pk->browser;
+ if(b->pending){
+  char *dir=b->pending,*select=b->pending_select;b->pending=b->pending_select=NULL;
+  list(pk,b,dir,select,0);
+  if(layer(pk,ID_WAIT)){(void)brt_close_container(pk->native,ID_WAIT);drop_layer(pk,ID_WAIT);}
+  free(dir);free(select);
+ }
+ /* Back in focus: the folder may have changed meanwhile; keep the cursor on the same entry. */
+ BrtState s;
+ if(!brt_state(pk->native,&s)){
+  if(pk->focus_known&&s.focused&&!pk->focused&&!pk->layer_count&&!b->at_list){
+   char name[NAME_MAX+1]="";
+   if(b->cursor<b->count)snprintf(name,sizeof name,"%s",b->entries[b->cursor].name);
+   char dir[PATH_MAX];snprintf(dir,sizeof dir,"%s",b->dir);
+   list(pk,b,dir,*name?name:NULL,0);
+  }
+  pk->focus_known=1;pk->focused=s.focused;
+ }
+}
+int bread_picker_path(const BreadPicker *pk,char *buffer,size_t size){
+ if(!pk->answered||!pk->path){fail("no file picker answer to read");return -1;}
+ return copy_out(pk->path,strlen(pk->path),buffer,size);
+}
+int bread_picker_picked(const BreadPicker *pk,BreadPicked *picked){
+ if(!pk->answered){fail("no file picker answer to read");return -1;}
+ if(!picked||picked->size<sizeof(BreadPicked)){fail("invalid BreadPicked size");return -1;}
+ size_t size=picked->size;*picked=pk->picked;picked->size=size;return 0;
+}
+int bread_picker_text(const BreadPicker *pk,int what,char *buffer,size_t size){
+ if(!pk->answered){fail("no file picker answer to read");return -1;}
+ if(what<BREAD_PICKED_FOLDER||what>BREAD_PICKED_ENCODING){fail("invalid picked text");return -1;}
+ const char *text=what==BREAD_PICKED_FOLDER?pk->left:what==BREAD_PICKED_NAME?pk->chosen:
+  pk->chosen_encoding?pk->chosen_encoding:pk->encoding?pk->encoding:"";
+ if(!text){fail("out of memory");return -1;}
+ return copy_out(text,strlen(text),buffer,size);
 }

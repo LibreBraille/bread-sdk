@@ -44,7 +44,7 @@ class AppPicker(unittest.TestCase):
                            check=True)
             tree = temporary / 'tree'
             tree.mkdir()
-            result = subprocess.run([str(binary), str(tree)], capture_output=True, text=True, timeout=600,
+            result = subprocess.run([str(binary), str(tree)], capture_output=True, text=True, errors='replace', timeout=600,
                                     env=sanitizers.ENVIRONMENT)
             self.assertEqual(result.returncode, 0, result.stderr[-4000:])
             self.assertIn('app picker tests passed', result.stdout)
