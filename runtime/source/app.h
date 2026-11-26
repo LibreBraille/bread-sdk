@@ -21,7 +21,7 @@ typedef struct {const char *name,*service_name;int activity;size_t width;unsigne
  * COMPUTER. It must be valid UTF-8 of at most 65536 bytes; each control character (tabs and line
  * breaks too) shows as a space. The frame keeps no position information: CURSOR, PAN and DOTS
  * are physical display cells after translation, not text positions. To place a cursor at a text
- * position or map a routing key back to text, translate with bread_app_braille and draw
+ * position or map a routing key back to text, translate with bread_app_braille (0.3-6) and draw
  * its cells as DOTS with TEXT "". A frame presented again
  * after any screen change is spoken again, even if unchanged.
  * Progress and status belong in widgets (a wait screen, progress or status rows). */
@@ -147,7 +147,7 @@ int bread_app_backtranslate(BreadApp *,unsigned dots,uint32_t *,size_t);
  * of a contraction) should be translated with it. bread-app-runtime 0.3-5. */
 int bread_app_backtranslate_cells(BreadApp *,const uint8_t *cells,size_t count,int computer,
  uint32_t *text,size_t capacity);
-/* BRAILLE WITH POSITIONS. bread_app_braille translates SIZE bytes of
+/* BRAILLE WITH POSITIONS (bread-app-runtime 0.3-6). bread_app_braille translates SIZE bytes of
  * UTF-8 TEXT (no NUL, at most 65536 bytes) as a frame's TEXT would be shown: with the table the
  * firmware uses for the display, or computer braille with BREAD_BRAILLE_COMPUTER. Text indices
  * count code points as the runtime decodes them, each control character (tab, line break) one,

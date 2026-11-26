@@ -199,7 +199,7 @@ position. With contracted braille this is not one cell per character. In grade
 2, "standing" is three cells (st, and, ing), a capital or number sign belongs to
 the character after it, and the translator collapses whitespace: two spaces
 become one cell and three become two, even in grade 1. Ask the runtime
-instead of guessing:
+(0.3-6) instead of guessing:
 
 ```c
 BreadBraille *b = bread_app_braille(app, line, strlen(line), 0, cursor);
@@ -592,8 +592,11 @@ The rest of this section describes the package for building it another way.
   `bread_app_input_frame`, `bread_app_translation_revision`, `bread_app_lost`,
   the surface flags `BRT_RAW_CELLS`, `BRT_EDIT_KEYS` and
   `BRT_RECOVER_OVERFLOW`, or `bread_app_present` returning -1 for text it can
-  never show. An application that must also run on an older runtime can look
-  the calls up with `dlsym` and probe a flag with `bread_app_surface` or
+  never show.
+- Use `bread-app-runtime (>= 0.3-6)` for `bread_app_braille` and the other
+  `bread_app_braille_*` calls.
+- An application that must also run on an older runtime can look the calls up
+  with `dlsym` and probe a flag with `bread_app_surface` or
   `bread_app_push_surface`, which refuse an unknown flag with -1.
 - Ship the registry file in `opt/etc/bread-menu/apps.d/`, mode 644. opkg takes
   over a registry file that is already on disk.
