@@ -757,3 +757,11 @@ int bread_app_file_name(BreadApp *self,const char *name){
  if(!self){error("invalid app");return -1;}
  return picker_failed(bread_picker_name(bread_picker_platform(self->native),name));
 }
+int bread_app_file_sort(BreadApp *self){
+ if(!self){error("invalid app");return -1;}
+ return bread_picker_sort(bread_picker_platform(self->native));
+}
+int bread_app_set_file_sort(BreadApp *self,int order){
+ if(!self){error("invalid app");return -1;}
+ return picker_failed(bread_picker_set_sort(bread_picker_platform(self->native),order));
+}

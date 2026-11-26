@@ -104,3 +104,106 @@ int bread_picker_name(const BreadPickPlatform *p,const char *name){
  int result=p->name_check?p->name_check(p->user,name):-1;
  return result>=0?result:bread_picker_name_rule(name);
 }
+
+/* THE SHARED SORT SETTING: FileManager.SortOrder in the file manager's settings file (0 name, 1
+ * size, 2 date, 3 file type), which the stock file manager and editors read for every listing.
+ * Only the first SortOrder element's text is changed (inserted before </FileManager> if there is
+ * none); everything else stays byte for byte. A missing file is written in Keypad's form. The
+ * file is replaced atomically, so no reader sees half of it. */
+enum{SETTINGS_MAX=1<<20};
+static char *read_file(const char *path,size_t *size){
+ int fd=open(path,O_RDONLY|O_CLOEXEC);if(fd<0)return NULL;
+ size_t cap=4096,n=0;char *data=malloc(cap+1);
+ for(;data;){
+  if(n==cap){
+   if(cap>=SETTINGS_MAX){free(data);data=NULL;errno=EFBIG;break;}
+   char *more=realloc(data,cap*2+1);if(!more){free(data);data=NULL;break;}
+   data=more;cap*=2;
+  }
+  ssize_t r=read(fd,data+n,cap-n);
+  if(r<0&&errno==EINTR)continue;
+  if(r<0){free(data);data=NULL;break;}
+  if(!r)break;
+  n+=(size_t)r;
+ }
+ close(fd);
+ if(data){data[n]=0;*size=n;}
+ return data;
+}
+/* The root element's name starts at the returned pointer (after the declaration, comments and
+ * processing instructions), or NULL. */
+static const char *xml_root(const char *text){
+ const char *s=text;
+ if(!strncmp(s,"\xef\xbb\xbf",3))s+=3;
+ for(;;){
+  while(*s==' '||*s=='\t'||*s=='\r'||*s=='\n')s++;
+  if(!strncmp(s,"<?",2)){s=strstr(s,"?>");if(!s)return NULL;s+=2;}
+  else if(!strncmp(s,"<!--",4)){s=strstr(s,"-->");if(!s)return NULL;s+=3;}
+  else if(*s=='<')return s+1;
+  else return NULL;
+ }
+}
+static int file_manager(const char *text){
+ const char *root=xml_root(text);
+ return root&&!strncmp(root,"FileManager",11)&&(root[11]=='>'||root[11]==' '||root[11]=='\t'||root[11]=='\r'||root[11]=='\n');
+}
+int bread_picker_sort(const BreadPickPlatform *p){
+ size_t size;char *text=read_file(p->sort_file,&size);if(!text)return BREAD_SORT_NAME;
+ int order=BREAD_SORT_NAME;
+ const char *element=file_manager(text)?strstr(text,"<SortOrder>"):NULL;
+ if(element){
+  element+=11;while(*element==' '||*element=='\t'||*element=='\r'||*element=='\n')element++;
+  if(*element>='0'&&*element<='3'){
+   const char *end=element+1;while(*end==' '||*end=='\t'||*end=='\r'||*end=='\n')end++;
+   if(!strncmp(end,"</SortOrder>",12))order=*element-'0';
+  }
+ }
+ free(text);return order;
+}
+static int write_atomically(const char *path,const char *data,size_t size){
+ char temporary[PATH_MAX];
+ if(snprintf(temporary,sizeof temporary,"%s.XXXXXX",path)>=(int)sizeof temporary){errno=ENAMETOOLONG;return -1;}
+ int fd=mkstemp(temporary);if(fd<0)return -1;
+ size_t done=0;int good=fchmod(fd,0644)==0;
+ while(good&&done<size){ssize_t w=write(fd,data+done,size-done);if(w<0&&errno==EINTR)continue;if(w<=0)good=0;else done+=(size_t)w;}
+ good=good&&fsync(fd)==0;
+ int saved=errno;
+ if(close(fd))good=0;
+ if(good&&rename(temporary,path)==0)return 0;
+ saved=errno?errno:saved;unlink(temporary);errno=saved;return -1;
+}
+int bread_picker_set_sort(const BreadPickPlatform *p,int order){
+ if(order<BREAD_SORT_NAME||order>BREAD_SORT_TYPE){fail("invalid sort order");return -1;}
+ size_t size;char *text=read_file(p->sort_file,&size);
+ if(!text&&errno!=ENOENT){fail("cannot read the file manager settings: %s",strerror(errno));return -1;}
+ char value[2]={(char)('0'+order),0};
+ char *out=NULL;size_t out_size=0;
+ if(!text){
+  static const char form[]="<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<FileManager>\n    <Path/>\n"
+   "    <SortOrder>%s</SortOrder>\n    <CurrentMedia>0</CurrentMedia>\n</FileManager>\n";
+  out_size=sizeof form-2;out=malloc(out_size+1);
+  if(out)snprintf(out,out_size+1,form,value);
+ }else{
+  if(memchr(text,0,size)||!file_manager(text)){free(text);fail("the file manager settings are not a FileManager document");return -1;}
+  const char *open_tag=strstr(text,"<SortOrder>"),*empty=strstr(text,"<SortOrder/>");
+  const char *from,*to;char insert[64];
+  if(open_tag&&(!empty||open_tag<empty)){
+   const char *close_tag=strstr(open_tag,"</SortOrder>");
+   if(!close_tag){free(text);fail("the file manager settings are malformed");return -1;}
+   from=open_tag+11;to=close_tag;snprintf(insert,sizeof insert,"%s",value);
+  }else if(empty){from=empty;to=empty+12;snprintf(insert,sizeof insert,"<SortOrder>%s</SortOrder>",value);}
+  else{
+   const char *end=strstr(text,"</FileManager>");
+   if(!end){free(text);fail("the file manager settings are malformed");return -1;}
+   from=to=end;snprintf(insert,sizeof insert,"    <SortOrder>%s</SortOrder>\n",value);
+  }
+  size_t head=(size_t)(from-text),tail=size-(size_t)(to-text),middle=strlen(insert);
+  out_size=head+middle+tail;out=malloc(out_size+1);
+  if(out){memcpy(out,text,head);memcpy(out+head,insert,middle);memcpy(out+head+middle,to,tail);out[out_size]=0;}
+  free(text);
+ }
+ if(!out){fail("out of memory");return -1;}
+ int result=write_atomically(p->sort_file,out,out_size);
+ if(result)fail("cannot write the file manager settings: %s",strerror(errno));
+ free(out);return result;
+}

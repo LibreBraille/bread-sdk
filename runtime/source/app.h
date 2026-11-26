@@ -434,6 +434,12 @@ int bread_app_translate(BreadApp *,const char *id,int speech,char *buffer,size_t
  * -1. */
 enum {BREAD_NAME_OK=0,BREAD_NAME_EMPTY=1,BREAD_NAME_INVALID_CHARACTER=2,BREAD_NAME_INVALID=3};
 int bread_app_file_name(BreadApp *,const char *name);
+/* The shared file manager sort order, BREAD_SORT_*: what the stock file manager and editors list files
+ * by (folders always come first, by name). bread_app_set_file_sort changes it for every application
+ * that shares it, as the stock "sort" does: 0, or -1. */
+enum {BREAD_SORT_NAME=0,BREAD_SORT_SIZE=1,BREAD_SORT_DATE=2,BREAD_SORT_TYPE=3};
+int bread_app_file_sort(BreadApp *);
+int bread_app_set_file_sort(BreadApp *,int order);
 /* 0 closed; 1 native handlers still unwinding, poll and retry. While the app is focused it first
  * asks for the main menu and waits for the firmware to pause it.
  * SAVING STATE. The runtime installs no signal handlers: the process keeps the default actions
