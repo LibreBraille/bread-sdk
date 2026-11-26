@@ -4691,3 +4691,21 @@ extern "C" int brt_translate_plural(BrtRuntime *self, const char *id, unsigned l
         return static_cast<int>(text.size());
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
+/* T in the user's date and time formats, as the stock editors' info screen shows it:
+ * TimeManager::getDateString(T, false) + " " + getTimeString(T, false, false). */
+extern "C" int brt_file_date_time(BrtRuntime *self, int64_t t, char *buffer, size_t size) {
+    try {
+        error.clear(); if (!self || (!buffer && size)) throw std::runtime_error("invalid date query");
+        self->check();
+        void *library = self->libraries[2];
+        auto instance = reinterpret_cast<void*(*)()>(dlsym(library, "_ZN11TimeManager11getInstanceEv"));
+        auto date = reinterpret_cast<std::string(*)(void*, long, bool)>(dlsym(library, "_ZN11TimeManager13getDateStringB5cxx11Elb"));
+        auto clock = reinterpret_cast<std::string(*)(void*, long, bool, bool)>(dlsym(library, "_ZN11TimeManager13getTimeStringB5cxx11Elbb"));
+        if (!instance || !date || !clock) return -1;
+        void *manager = instance();
+        if (!manager) return -1;
+        std::string text = date(manager, static_cast<long>(t), false) + " " + clock(manager, static_cast<long>(t), false, false);
+        if (size) { size_t k = std::min(text.size(), size - 1); std::memcpy(buffer, text.data(), k); buffer[k] = 0; }
+        return static_cast<int>(text.size());
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}

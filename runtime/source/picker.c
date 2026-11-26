@@ -65,9 +65,10 @@ static int native_translate(void *user,const char *id,unsigned long n,char *buff
 static int native_name_check(void *user,const char *name){return brt_file_name_check(user,name);}
 static int native_devices(void *user,char *xml,size_t size){return brt_file_devices(user,xml,size);}
 static int native_devices_changed(void *user){return brt_file_devices_changed(user);}
+static int native_date_time(void *user,int64_t t,char *buffer,size_t size){return brt_file_date_time(user,t,buffer,size);}
 static BreadPickPlatform runtime_platform={NULL,"/mnt/user/userdata","/mnt/user/userdata/documents",
  "/mnt/profile/userprofile/filemanager_config.xml","/proc/mounts",posix_list,native_name_check,native_devices,
- native_devices_changed,NULL,native_translate,NULL,NULL};
+ native_devices_changed,native_date_time,native_translate,NULL,NULL};
 #ifdef BREAD_PICKER_TESTING
 const BreadPickPlatform *bread_picker_test_platform;
 #endif
@@ -336,7 +337,7 @@ int bread_picker_alias(const BreadPickPlatform *p,const char *path,char *buffer,
 enum{ENTRY_ROWS=16382,WAIT_ABOVE=2000,LAYERS=8,MESSAGE_MS=5000};
 enum{ROW_PARENT=0xFFFFFFF0u,ROW_SELECT=0xFFFFFFF1u,ROW_MEDIUM=0x80000000u};
 enum{ID_CHOOSER=BREAD_PICKER_FIRST_ID,ID_MENU,ID_DIALOG,ID_QUESTION,ID_INFO,ID_MESSAGE,ID_WAIT};
-enum{L_WAIT=1,L_MESSAGE,L_MENU,L_SORT,L_DRIVE};
+enum{L_WAIT=1,L_MESSAGE,L_MENU,L_SORT,L_DRIVE,L_INFO};
 typedef struct {uint32_t id,parent;int kind,then;} Layer;
 typedef struct {
  uint32_t id;int folders,at_list,medium;
@@ -730,10 +731,67 @@ static int key(BreadPicker *pk,Browser *b,uint32_t code){
  if(brt_feedback(pk->native,8)<0)fprintf(stderr,"bread picker: %s\n",brt_error());  /* as the firmware would */
  return 0;
 }
+/* INFO: a list of status rows (name, path, type, size, modified, attributes), then "close". */
+enum{INFO_CLOSE=100};
+/* A growing string: LABEL's text, ": ", then the parts appended. */
+typedef struct {char *s;size_t n,cap;} Text;
+static void add(Text *t,const char *s,size_t n){
+ if(!t->s&&t->cap)return;   /* out of memory before */
+ if(t->n+n+1>t->cap){
+  size_t cap=(t->n+n+1)*2;char *more=realloc(t->s,cap);
+  if(!more){free(t->s);t->s=NULL;t->cap=1;return;}
+  t->s=more;t->cap=cap;
+ }
+ memcpy(t->s+t->n,s,n);t->n+=n;t->s[t->n]=0;
+}
+static void add_text(Text *t,const char *s){add(t,s,strlen(s));}
+static void add_id(Text *t,const BreadPicker *pk,const char *id,unsigned long n){
+ char buffer[512];int length=translate(pk->p,id,n,buffer,sizeof buffer);
+ if(length<0)return;
+ if((size_t)length<sizeof buffer){add(t,buffer,(size_t)length);return;}
+ char *big=malloc((size_t)length+1);if(!big)return;
+ translate(pk->p,id,n,big,(size_t)length+1);add(t,big,(size_t)length);free(big);
+}
+static void field(Text *t,const BreadPicker *pk,const char *id){t->n=0;if(t->s)t->s[0]=0;add_id(t,pk,id,0);add_text(t,": ");}
+/* The user's date and time of T (the firmware's), or mm/dd/yy hh:mm:ss am in local time. */
+static void add_date(Text *t,const BreadPicker *pk,int64_t when){
+ char buffer[128];
+ int length=pk->p->date_time?pk->p->date_time(pk->p->user,when,buffer,sizeof buffer):-1;
+ if(length>=0&&(size_t)length<sizeof buffer){add(t,buffer,(size_t)length);return;}
+ time_t seconds=(time_t)when;struct tm tm;
+ if(!localtime_r(&seconds,&tm)||!strftime(buffer,sizeof buffer,"%m/%d/%y %I:%M:%S %p",&tm))return;
+ for(char *s=buffer;*s;s++)*s=(char)lower((unsigned char)*s);
+ add_text(t,buffer);
+}
+static void info(BreadPicker *pk,Browser *b,const BreadPickEntry *e){
+ char *path=join(b->dir,e->name);if(!path){fprintf(stderr,"bread picker: out of memory\n");return;}
+ struct stat s;
+ if(file_stat(path,&s)){free(path);message(pk,b->id,"Mess_Error",0);return;}
+ int folder=S_ISDIR(s.st_mode);
+ if(brt_create_container(pk->native,ID_INFO,b->id,"bread picker info")<0){fprintf(stderr,"bread picker: %s\n",brt_error());free(path);return;}
+ Text t={0};char number[32];
+ char *label=row_label(e->name,0),*alias=alias_of(pk->p,b->media,b->media_count,path,folder);
+ field(&t,pk,"Mess_Name");add_text(&t,label?label:"");if(t.s)brt_add_status(pk->native,ID_INFO,1,t.s,0);
+ field(&t,pk,"Mess_Path");add_text(&t,alias?alias:path);if(t.s)brt_add_status(pk->native,ID_INFO,2,t.s,0);
+ field(&t,pk,"Mess_Type");add_id(&t,pk,folder?"Mess_Folder":"Mess_File",2);if(t.s)brt_add_status(pk->native,ID_INFO,3,t.s,0);
+ field(&t,pk,"Mess_Size");snprintf(number,sizeof number,"%lld ",(long long)s.st_size);add_text(&t,number);
+ add_id(&t,pk,"Mess_Byte",(unsigned long)s.st_size);if(t.s)brt_add_status(pk->native,ID_INFO,4,t.s,0);
+ field(&t,pk,"Mess_LastModDate");add_date(&t,pk,(int64_t)s.st_mtime);if(t.s)brt_add_status(pk->native,ID_INFO,5,t.s,0);
+ field(&t,pk,"Mess_ReadWriteStatus");add_id(&t,pk,access(path,R_OK)?"Mess_NotReadable":"Mess_Readable",0);add_text(&t,", ");
+ add_id(&t,pk,access(path,W_OK)||read_only(b,b->dir)?"Mess_NotWritable":"Mess_Writable",0);
+ if(t.s)brt_add_status(pk->native,ID_INFO,6,t.s,0);
+ if(!t.s)fprintf(stderr,"bread picker: out of memory\n");
+ brt_insert_row(pk->native,ID_INFO,6,INFO_CLOSE,"Mess_Close");
+ free(t.s);free(label);free(alias);free(path);
+ push_layer(pk,ID_INFO,b->id,L_INFO,0,0);
+}
 static int entry_action(BreadPicker *pk,Browser *b,int action){
  BreadPickEntry *e=target(pk,b);
- if(!e||action){if(brt_feedback(pk->native,8)<0)fprintf(stderr,"bread picker: %s\n",brt_error());return 0;}
- return 0;
+ if(!e){if(brt_feedback(pk->native,8)<0)fprintf(stderr,"bread picker: %s\n",brt_error());return 0;}
+ switch(action){
+  case M_INFO:info(pk,b,e);return 0;
+  default:if(brt_feedback(pk->native,8)<0)fprintf(stderr,"bread picker: %s\n",brt_error());return 0;
+ }
 }
 /* A layer closed or answered (already dropped): what follows from it. */
 static int layer_done(BreadPicker *pk,const Layer *l,const BrtEvent *e,BreadEvent *out){
@@ -776,6 +834,9 @@ int bread_picker_take(BreadPicker *pk,const BrtEvent *e,BreadEvent *out){
   }
  }
  Layer *l=layer(pk,e->container);
+ if(l&&l->kind==L_INFO&&e->kind==BRT_EVENT_ACTIVATED&&e->row==INFO_CLOSE){
+  (void)brt_close_container(pk->native,l->id);drop_layer(pk,l->id);return 0;
+ }
  if(!l||(e->kind!=BRT_EVENT_CLOSED&&e->kind!=BRT_EVENT_ANSWERED))return 0;
  Layer done=*l;drop_layer(pk,done.id);
  return layer_done(pk,&done,e,out);

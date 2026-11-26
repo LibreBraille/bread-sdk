@@ -565,6 +565,8 @@ int brt_file_devices(BrtRuntime *, char *xml, size_t size);
 int brt_file_devices_changed(BrtRuntime *);
 /* As brt_translate (braille), the plural form for N of an id whose catalog entry has one. */
 int brt_translate_plural(BrtRuntime *, const char *id, unsigned long n, char *buffer, size_t size);
+/* T (seconds since the epoch) in the user's date and time formats (the firmware's TimeManager), like snprintf. */
+int brt_file_date_time(BrtRuntime *, int64_t t, char *buffer, size_t size);
 #ifdef __cplusplus
 }
 #endif

@@ -866,6 +866,82 @@ static void managing_menu(void) {
     fake_devices = "<ExternDevice></ExternDevice>"; platform.devices_changed = NULL; unlink(file);
 }
 
+/* Widgets: a status row appends; an action row is inserted at its index. */
+int brt_add_status(BrtRuntime *r, uint32_t id, uint32_t row, const char *text, unsigned flags) {
+    (void)r; (void)flags; Fake *f = fake(id); assert(f && f->rows < 20000);
+    f->ids[f->rows] = row; f->labels[f->rows++] = strdup(text); return 0;
+}
+int brt_insert_row(BrtRuntime *r, uint32_t id, size_t index, uint32_t row, const char *label) {
+    (void)r; Fake *f = fake(id); assert(f && index <= f->rows);
+    memmove(&f->ids[index + 1], &f->ids[index], (f->rows - index) * sizeof *f->ids);
+    memmove(&f->labels[index + 1], &f->labels[index], (f->rows - index) * sizeof *f->labels);
+    f->ids[index] = row; f->labels[index] = strdup(label); f->rows++;
+    if (f->cursor >= index && f->rows > 1 && index < f->rows - 1) f->cursor++;
+    return 0;
+}
+static int fake_date(void *user, int64_t t, char *buffer, size_t size) {
+    (void)user; return snprintf(buffer, size, "DATE(%lld)", (long long)t);
+}
+#define INFO (BREAD_PICKER_FIRST_ID + 4)
+/* The row labelled LABEL in the current container gets the cursor, as the user moving there. */
+static void focus(BreadApp *app, const char *label) {
+    Fake *f = fake(fake_current); assert(f);
+    for (size_t i = 0; i < f->rows; i++) {
+        const char *l = f->labels[i];
+        if (!strcmp(l, label) || (!strncmp(l, FOLDER, 3) && !strcmp(l + 3, label))) {
+            f->cursor = i; send(app, BRT_EVENT_FOCUSED, f->id, f->ids[i], (int32_t)i); return;
+        }
+    }
+    fprintf(stderr, "no row %s in %s\n", label, shown(fake_current)); assert(0);
+}
+
+static void information(void) {
+    BreadApp *app = fresh();
+    platform.date_time = fake_date;
+    BreadPick r = request(BREAD_PICK_OPEN); r.flags = BREAD_PICK_MANAGE;
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    focus(app, "a.txt");
+    menu(app); choose(app, MENU, "Mess_CommandFileInfo");
+    assert(fake_current == INFO && fake(INFO)->parent == 40);
+    expect_rows(INFO, "[name: a.txt]|path: storage/documents/a.txt|type: files|size: 105 bytes|"
+                "modified: DATE(1577934245)|attributes: readable, writable|Mess_Close");
+    /* "close" and Exit return to the same row. */
+    enter(app, "Mess_Close"); assert(fake_current == 40 && !fake(INFO));
+    assert(!strcmp(fake(40)->labels[fake(40)->cursor], "a.txt"));
+    send(app, BRT_EVENT_KEY, 40, 0, 0xF80A); assert(fake_current == INFO);
+    send(app, BRT_EVENT_CLOSED, INFO, 0, 0); assert(fake_current == 40 && !fake(INFO) && seen_count == 0);
+    /* A folder: its own size and date; one byte is singular. */
+    char path[900]; struct stat s; snprintf(path, sizeof path, "%s/alpha", documents_path); assert(!stat(path, &s));
+    focus(app, "alpha"); send(app, BRT_EVENT_KEY, 40, 0, 0xF80A);
+    char expected[1024];
+    snprintf(expected, sizeof expected, "[name: alpha]|path: storage/documents/alpha/|type: folders|size: %lld bytes|"
+             "modified: DATE(%lld)|attributes: readable, writable|Mess_Close", (long long)s.st_size, (long long)s.st_mtime);
+    expect_rows(INFO, expected);
+    send(app, BRT_EVENT_CLOSED, INFO, 0, 0);
+    focus(app, "UPPER.TXT"); send(app, BRT_EVENT_KEY, 40, 0, 0xF80A);
+    assert(!strcmp(fake(INFO)->labels[3], "size: 1 byte"));
+    send(app, BRT_EVENT_CLOSED, INFO, 0, 0);
+    /* Without the firmware's date: mm/dd/yy hh:mm:ss am|pm, local time. */
+    platform.date_time = NULL;
+    focus(app, "a.txt"); send(app, BRT_EVENT_KEY, 40, 0, 0xF80A);
+    const char *date = fake(INFO)->labels[4];
+    assert(!strncmp(date, "modified: ", 10) && strlen(date) == 30 && date[12] == '/' && date[15] == '/' &&
+           date[21] == ':' && date[24] == ':' && (!strcmp(date + 28, "am") || !strcmp(date + 28, "pm")));
+    send(app, BRT_EVENT_CLOSED, INFO, 0, 0);
+    platform.date_time = fake_date;
+    /* On a read-only medium: not writable. */
+    fake_devices = usb_xml;
+    send(app, BRT_EVENT_KEY, 40, 0, 0xF819); choose(app, DIALOG, "Mess_USB");
+    focus(app, "one.txt"); send(app, BRT_EVENT_KEY, 40, 0, 0xF80A);
+    assert(!strcmp(fake(INFO)->labels[1], "path: usb/one.txt") && !strcmp(fake(INFO)->labels[5], "attributes: readable, not writable"));
+    send(app, BRT_EVENT_CLOSED, INFO, 0, 0);
+    /* Not on the storage list. */
+    back(app); int invalid = fake_feedback[8];
+    send(app, BRT_EVENT_KEY, 40, 0, 0xF80A); assert(fake_feedback[8] == invalid + 1 && fake_current == 40);
+    assert(bread_app_pop(app, 40) == 0); no_fakes_left();
+    fake_devices = "<ExternDevice></ExternDevice>";
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     snprintf(root, sizeof root, "%s", argv[1]);
@@ -892,6 +968,7 @@ int main(int argc, char **argv) {
     limits();
     hotplug();
     managing_menu();
+    information();
     puts("app picker tests passed");
     return 0;
 }
