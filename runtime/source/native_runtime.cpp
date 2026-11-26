@@ -127,6 +127,7 @@ struct SystemBus {
     Bool (*is_signal)(void*, const char*, const char*) = nullptr;
     void (*connection_close)(void*) = nullptr;
     void (*connection_unref)(void*) = nullptr;
+    void *(*send_with_reply_and_block)(void*, void*, int, void*) = nullptr;
     Bool (*get_unix_fd)(void*, int*) = nullptr;     // optional: only for waiting on it
     void *connection = nullptr;
     static constexpr const char *interface = "hwcommon.notification";
@@ -157,6 +158,7 @@ struct SystemBus {
         load(read_write, "dbus_connection_read_write"); load(dispatch, "dbus_connection_dispatch");
         load(is_signal, "dbus_message_is_signal"); load(connection_close, "dbus_connection_close");
         load(connection_unref, "dbus_connection_unref");
+        load(send_with_reply_and_block, "dbus_connection_send_with_reply_and_block");
         get_unix_fd = reinterpret_cast<decltype(get_unix_fd)>(dlsym(lib, "dbus_connection_get_unix_fd"));
         if (!good) return false;
         connection = bus_get_private(1 /* DBUS_BUS_SYSTEM */, nullptr);
@@ -229,6 +231,23 @@ struct SystemBus {
             return true;
         }
         return false;
+    }
+    /* The storage media Baker has mounted, as its XML (com.humanware.service.baker, /Hardware,
+     * hwcommon.hardware getDevices), for the file picker. Waits up to a second for Baker. */
+    std::string devices() {
+        if (!open()) throw std::runtime_error("storage media unavailable: no system bus");
+        void *m = new_method_call("com.humanware.service.baker", "/Hardware", "hwcommon.hardware", "getDevices");
+        if (!m) throw std::runtime_error("getDevices failed");
+        void *reply = send_with_reply_and_block(connection, m, 1000, nullptr);
+        message_unref(m);
+        if (!reply) throw std::runtime_error("getDevices: no reply");
+        Iter it{}; const char *text = nullptr;
+        if (message_type(reply) != 3 /* DBUS_MESSAGE_TYPE_ERROR */ && iter_init(reply, &it) && iter_get_arg_type(&it) == 's')
+            iter_get_basic(&it, &text);
+        std::string result = text ? text : "";
+        message_unref(reply);
+        if (!text) throw std::runtime_error("getDevices failed");
+        return result;
     }
     /* Its socket, to wait on for replies and answers; -1 when it is not open. */
     int fd() {
@@ -4626,5 +4645,15 @@ extern "C" int brt_file_name_check(BrtRuntime *self, const char *name) {
         if (text.find_first_not_of(" \t\n\r\v\f") == std::string::npos) return 1;
         if (text.find('/') != std::string::npos || remove(text, table) != text) return 2;
         return legal(text, table) ? 0 : 3;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_file_devices(BrtRuntime *self, char *xml, size_t size) {
+    try {
+        error.clear(); if (!self || (!xml && size)) throw std::runtime_error("invalid device query");
+        self->check();
+        std::string text = self->system_bus.devices();
+        if (text.size() > INT32_MAX) throw std::runtime_error("device list too long");
+        if (size) { size_t n = std::min(text.size(), size - 1); std::memcpy(xml, text.data(), n); xml[n] = 0; }
+        return static_cast<int>(text.size());
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }

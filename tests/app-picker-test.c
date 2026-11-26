@@ -11,7 +11,7 @@ const char *brt_error(void) { return fake_error; }
 static int fake_name = -1;
 static int fake_name_check(void *user, const char *name) { (void)user; (void)name; return fake_name; }
 static BreadPickPlatform platform;
-static char root[512];
+static char root[256];
 
 static BreadApp *fresh(void) {
     static BreadApp app;
@@ -119,13 +119,71 @@ static void sorting(void) {
     unlink(file);
 }
 
+/* Fake devices: Baker's getDevices XML (NULL: the call fails). */
+static const char *fake_devices = "<ExternDevice></ExternDevice>";
+static int fake_devices_calls;
+static int fake_device_list(void *user, char *xml, size_t size) {
+    (void)user; fake_devices_calls++;
+    if (!fake_devices) return -1;
+    size_t n = strlen(fake_devices);
+    if (size) { size_t k = n < size - 1 ? n : size - 1; memcpy(xml, fake_devices, k); xml[k] = 0; }
+    return (int)n;
+}
+static char usb_root[600], sd_root[600];
+static char usb_xml[2048];
+
+static void storage(void) {
+    BreadApp *app = fresh();
+    char path[700], label[300]; unsigned flags = 99;
+    /* Internal storage alone. */
+    fake_devices = "<ExternDevice></ExternDevice>";
+    assert(bread_app_storage(app, 0, path, sizeof path, label, sizeof label, &flags) == 1);
+    assert(!strcmp(path, platform.internal_root) && !strcmp(label, "Mess_Storage") && flags == 0);
+    assert(bread_app_storage(app, 1, path, sizeof path, label, sizeof label, &flags) == 0);
+    /* Baker's own reply with a stick: the type's message id, not the volume label; read-only. */
+    assert(bread_app_storage(app, 0, NULL, 0, NULL, 0, NULL) == 1);
+    fake_devices = usb_xml;
+    assert(bread_app_storage(app, 1, path, sizeof path, label, sizeof label, &flags) == 1);
+    assert(!strcmp(path, usb_root) && !strcmp(label, "Mess_USB") &&
+           flags == (BREAD_PICKED_REMOVABLE | BREAD_PICKED_READ_ONLY));
+    /* An SD card, a medium of another type (its label, entities decoded), and one not mounted. */
+    static char xml[4096];
+    snprintf(xml, sizeof xml, "<ExternDevice><Device id=\"mmc\" mountPoint=\"%s/\" type=\"sdcard\" label=\"X\" readOnly=\"0\"/>"
+             "<Device mountPoint=\"\" type=\"usb\" label=\"gone\"/>"
+             "<Device type='undefined' label='A &amp; B&apos;s' mountPoint='/mnt/other' readOnly='0'/></ExternDevice>", sd_root);
+    fake_devices = xml;
+    assert(bread_app_storage(app, 1, path, sizeof path, label, sizeof label, &flags) == 1);
+    assert(!strcmp(path, sd_root) && !strcmp(label, "Mess_SD") && flags == BREAD_PICKED_REMOVABLE);
+    assert(bread_app_storage(app, 2, path, sizeof path, label, sizeof label, &flags) == 1);
+    assert(!strcmp(path, "/mnt/other") && !strcmp(label, "A & B's") && flags == BREAD_PICKED_REMOVABLE);
+    assert(bread_app_storage(app, 3, path, sizeof path, label, sizeof label, &flags) == 0);
+    /* Like snprintf. */
+    assert(bread_app_storage(app, 2, path, 4, label, 2, NULL) == 1 && !strcmp(path, "/mn") && !strcmp(label, "A"));
+    /* No answer from Baker: internal storage still, the rest an error. */
+    fake_devices = NULL;
+    assert(bread_app_storage(app, 0, path, sizeof path, label, sizeof label, &flags) == 1 && !strcmp(label, "Mess_Storage"));
+    assert(bread_app_storage(app, 1, path, sizeof path, label, sizeof label, &flags) == -1);
+    assert(bread_app_storage(app, 0, NULL, 5, NULL, 0, NULL) == -1);
+    fake_devices = "<ExternDevice></ExternDevice>";
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     snprintf(root, sizeof root, "%s", argv[1]);
     platform.name_check = fake_name_check;
+    platform.devices = fake_device_list;
+    static char internal[600], documents[700];
+    snprintf(internal, sizeof internal, "%s/userdata", root); mkdir(internal, 0755);
+    snprintf(documents, sizeof documents, "%s/documents", internal); mkdir(documents, 0755);
+    platform.internal_root = internal; platform.documents = documents;
+    snprintf(usb_root, sizeof usb_root, "%s/usb", root); mkdir(usb_root, 0755);
+    snprintf(sd_root, sizeof sd_root, "%s/sd", root); mkdir(sd_root, 0755);
+    snprintf(usb_xml, sizeof usb_xml, "<ExternDevice><Device id=\"sda1\" path=\"/dev/sda1\" mountPoint=\"%s\" type=\"usb\" "
+             "label=\"BREADEMU\" productId=\"0001\" vendorId=\"46f4\" readOnly=\"1\" readOnlyType=\"0\"/></ExternDevice>", usb_root);
     bread_picker_test_platform = &platform;
     names();
     sorting();
+    storage();
     puts("app picker tests passed");
     return 0;
 }

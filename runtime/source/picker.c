@@ -13,6 +13,12 @@
 static char last_error[512];
 static void fail(const char *format,...){va_list a;va_start(a,format);vsnprintf(last_error,sizeof last_error,format,a);va_end(a);}
 const char *bread_picker_error(void){return last_error;}
+/* Copy TEXT (LENGTH bytes) like snprintf: the full length, or -1 past INT_MAX. */
+static int copy_out(const char *text,size_t length,char *buffer,size_t size){
+ if(length>INT_MAX){fail("text too long");return -1;}
+ if(size){size_t n=length<size-1?length:size-1;memcpy(buffer,text,n);buffer[n]=0;}
+ return (int)length;
+}
 static int lower(int c){return c>='A'&&c<='Z'?c+32:c;}
 /* stat() as glibc 2.4 has it: the reader's glibc (2.26) predates the stat symbol of 2.33. */
 #if defined(__arm__)&&defined(__GLIBC__)
@@ -55,8 +61,9 @@ static int native_translate(void *user,const char *id,unsigned long n,char *buff
  (void)n;return brt_translate(user,id,0,buffer,size);
 }
 static int native_name_check(void *user,const char *name){return brt_file_name_check(user,name);}
+static int native_devices(void *user,char *xml,size_t size){return brt_file_devices(user,xml,size);}
 static BreadPickPlatform runtime_platform={NULL,"/mnt/user/userdata","/mnt/user/userdata/documents",
- "/mnt/profile/userprofile/filemanager_config.xml","/proc/mounts",posix_list,native_name_check,NULL,
+ "/mnt/profile/userprofile/filemanager_config.xml","/proc/mounts",posix_list,native_name_check,native_devices,
  NULL,NULL,native_translate,NULL,NULL};
 #ifdef BREAD_PICKER_TESTING
 const BreadPickPlatform *bread_picker_test_platform;
@@ -206,4 +213,71 @@ int bread_picker_set_sort(const BreadPickPlatform *p,int order){
  int result=write_atomically(p->sort_file,out,out_size);
  if(result)fail("cannot write the file manager settings: %s",strerror(errno));
  free(out);return result;
+}
+
+/* STORAGE MEDIA: internal storage, then each medium of Baker's getDevices XML in its order, as the
+ * stock editors' storage list has them. A medium is labelled with the firmware's message id for its
+ * type (Mess_USB for a USB stick, not its volume label), or its volume label for another type. */
+enum{MEDIA_MAX=16};
+typedef struct {char root[PATH_MAX];char label[256];unsigned flags;} Medium;
+/* The value of attribute NAME in the element starting at TAG (up to its '>'), XML entities
+ * decoded, into OUT; 0 if absent. */
+static int attribute(const char *tag,const char *name,char *out,size_t size){
+ size_t n=strlen(name);const char *end=strchr(tag,'>');if(!end)end=tag+strlen(tag);
+ for(const char *s=tag;s<end;s++){
+  if((s[-1]!=' '&&s[-1]!='\t'&&s[-1]!='\n'&&s[-1]!='\r')||strncmp(s,name,n)||s[n]!='=')continue;
+  char quote=s[n+1];if(quote!='"'&&quote!='\'')continue;
+  const char *v=s+n+2;size_t k=0;
+  while(v<end&&*v!=quote){
+   static const struct {const char *entity;char c;} entities[]={{"&amp;",'&'},{"&lt;",'<'},{"&gt;",'>'},{"&quot;",'"'},{"&apos;",'\''}};
+   char c=*v;size_t skip=1;
+   if(c=='&')for(size_t e=0;e<5;e++)if(!strncmp(v,entities[e].entity,strlen(entities[e].entity))){c=entities[e].c;skip=strlen(entities[e].entity);break;}
+   if(k+1<size)out[k++]=c;
+   v+=skip;
+  }
+  if(size)out[k]=0;
+  return 1;
+ }
+ if(size)*out=0;
+ return 0;
+}
+/* The media now: their count (internal storage at least), or -1 when the list cannot be read
+ * (then internal storage alone is in MEDIA). */
+static int media_list(const BreadPickPlatform *p,Medium *media,size_t cap){
+ snprintf(media[0].root,sizeof media[0].root,"%s",p->internal_root);
+ snprintf(media[0].label,sizeof media[0].label,"Mess_Storage");media[0].flags=0;
+ size_t n=1;
+ if(!p->devices)return 1;
+ int length=p->devices(p->user,NULL,0);
+ if(length<0)return -1;
+ char *xml=malloc((size_t)length+1);if(!xml)return -1;
+ if(p->devices(p->user,xml,(size_t)length+1)!=length){free(xml);return -1;}
+ for(const char *s=xml;(s=strstr(s,"<Device"))&&n<cap;s++){
+  if(s[7]!=' '&&s[7]!='\t'&&s[7]!='\n'&&s[7]!='\r'&&s[7]!='/'&&s[7]!='>')continue;
+  char root[PATH_MAX],type[64],label[256],read_only[8];
+  attribute(s+7,"mountPoint",root,sizeof root);attribute(s+7,"type",type,sizeof type);
+  attribute(s+7,"label",label,sizeof label);attribute(s+7,"readOnly",read_only,sizeof read_only);
+  size_t r=strlen(root);while(r>1&&root[r-1]=='/')root[--r]=0;
+  if(root[0]!='/'||r<2)continue;   /* not mounted */
+  Medium *m=&media[n++];
+  snprintf(m->root,sizeof m->root,"%s",root);
+  const char *id=!strcmp(type,"usb")?"Mess_USB":!strcmp(type,"sdcard")?"Mess_SD":
+   !strcmp(type,"nls_cartridge")?"Mess_Cartridge":!strcmp(type,"internal_memory")?"Mess_Storage":label;
+  copy_out(*id?id:root,strlen(*id?id:root),m->label,sizeof m->label);
+  m->flags=BREAD_PICKED_REMOVABLE|(!strcmp(read_only,"1")||!strcmp(read_only,"true")?BREAD_PICKED_READ_ONLY:0);
+ }
+ free(xml);return (int)n;
+}
+int bread_picker_storage(const BreadPickPlatform *p,size_t index,char *path,size_t path_size,char *label,
+ size_t label_size,unsigned *flags){
+ if((!path&&path_size)||(!label&&label_size)){fail("invalid storage query");return -1;}
+ Medium *media=malloc(MEDIA_MAX*sizeof *media);if(!media){fail("out of memory");return -1;}
+ int count=media_list(p,media,MEDIA_MAX);
+ if(count<0&&index>0){free(media);fail("the storage media are unavailable");return -1;}
+ if(count<0)count=1;
+ if(index>=(size_t)count){free(media);return 0;}
+ int good=copy_out(media[index].root,strlen(media[index].root),path,path_size)>=0&&
+  copy_out(media[index].label,strlen(media[index].label),label,label_size)>=0;
+ if(flags)*flags=media[index].flags;
+ free(media);return good?1:-1;
 }

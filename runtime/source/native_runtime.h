@@ -557,6 +557,9 @@ const char *brt_error(void);
  * with Keypad's ExcludedCharacters defaults unless the firmware's ExcludedCharacters.xml loads:
  * 0 acceptable, 1 empty (blank), 2 an illegal character, 3 an illegal name. */
 int brt_file_name_check(BrtRuntime *, const char *name);
+/* The storage media Baker has mounted: its getDevices XML (com.humanware.service.baker, /Hardware,
+ * hwcommon.hardware), like snprintf. Internal storage is never in it. */
+int brt_file_devices(BrtRuntime *, char *xml, size_t size);
 #ifdef __cplusplus
 }
 #endif

@@ -440,6 +440,12 @@ int bread_app_file_name(BreadApp *,const char *name);
 enum {BREAD_SORT_NAME=0,BREAD_SORT_SIZE=1,BREAD_SORT_DATE=2,BREAD_SORT_TYPE=3};
 int bread_app_file_sort(BreadApp *);
 int bread_app_set_file_sort(BreadApp *,int order);
+/* Storage medium INDEX: 0 is internal storage, then the media Baker has mounted (USB sticks, SD
+ * cards), fetched afresh on each call. 1 with its root PATH (no trailing slash) and LABEL (a message
+ * id such as "Mess_USB", shown as "usb", or the volume label of a medium of another type), 0 past
+ * the last, -1 error. FLAGS (may be NULL) gets BREAD_PICKED_REMOVABLE and BREAD_PICKED_READ_ONLY. */
+enum {BREAD_PICKED_EXISTS=1,BREAD_PICKED_OVERWRITE=2,BREAD_PICKED_REMOVABLE=4,BREAD_PICKED_READ_ONLY=8};
+int bread_app_storage(BreadApp *,size_t index,char *path,size_t path_size,char *label,size_t label_size,unsigned *flags);
 /* 0 closed; 1 native handlers still unwinding, poll and retry. While the app is focused it first
  * asks for the main menu and waits for the firmware to pause it.
  * SAVING STATE. The runtime installs no signal handlers: the process keeps the default actions
