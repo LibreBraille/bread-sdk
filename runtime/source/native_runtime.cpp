@@ -1079,9 +1079,13 @@ struct BrtRuntime {
     void validate(void *container, void *prompt, const std::wstring *value,
                   void (*original)(void*,void*,const std::wstring*)) noexcept {
         auto self = this;
+        bool counted = false;
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             bool done = self->closing;
+            /* Updates the app makes on hearing the commit wait until the stock body has left
+             * edit mode (and a form moved on), as for a key. */
+            if (!done) { ++native_depth; ++generation; counted = true; }
             for (const auto &node : self->nodes) {
                 if (done) break;
                 for (auto &text : node->texts) if (text.prompt == prompt) {
@@ -1092,6 +1096,7 @@ struct BrtRuntime {
             }
         }
         try { original(container, prompt, value); } catch (...) {}
+        if (counted) finish_native();
     }
     /* Exit while editing cancels: after the stock body leaves edit mode, put back the last
      * committed value, so the display and brt_text_value agree. Not reported. */
@@ -1592,14 +1597,16 @@ struct BrtRuntime {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             for (const auto &text : node.texts) if (text.id == id) { p = text.prompt; keep = text.ref; break; }
             if (!p) throw std::runtime_error("unknown text field id");
-            /* Being edited: the edit buffer is the key thread's, so it is replaced only while
-             * nothing has been typed into it (the field just landed on, as a form does when it
-             * becomes current). Otherwise the value is held as the committed one: Exit puts it
-             * back (root_discard), and Enter commits what was typed, reported as usual. */
+            /* Being edited: the edit buffer is the key thread's, so it is replaced only while it
+             * still holds the committed value (the field just landed on, as a form does when it
+             * becomes current; the firmware's changed flag stays set from earlier edits).
+             * Otherwise the value is held as the committed one: Exit puts it back (root_discard),
+             * and Enter commits what was typed, reported as usual. */
             editing = static_cast<unsigned char*>(p)[profile->edit_mode];
-            if (editing && symbol<bool(*)(void*)>(libraries[0], "_ZN10EditPrompt16isChangedContentEv")(p)) {
-                for (auto &text : node.texts) if (text.prompt == p) { text.value = value; break; }
-                return;
+            if (editing) {
+                auto &text = *std::find_if(node.texts.begin(), node.texts.end(), [&](const Text &t) { return t.prompt == p; });
+                auto shown = symbol<std::string(*)(void*)>(libraries[0], "_ZN10EditPrompt8getValueB5cxx11Ev")(p);
+                if (shown != text.value) { text.value = value; return; }
             }
         }
         text_set_value(p, value);
@@ -1741,9 +1748,9 @@ struct BrtRuntime {
         return index >= 0 && static_cast<size_t>(index) < node.order.size() ? node.order[index] : nullptr;
     }
     /* addPrompt(prompt, index) and removePrompt leave the cursor's index where it was, so a row
-     * inserted or removed above it would silently change the current row under a display still
-     * showing the old one. Put the cursor back on FOCUS (setIndex does not redraw: the same row
-     * stays shown); if FOCUS was removed, show the row that took its place. */
+     * inserted or removed above it would silently change the current row. Put the cursor back on
+     * FOCUS (setIndex does not redraw), drawn again silently; if FOCUS was removed, show the row
+     * that took its place. */
     void keep_focus(Container &node, void *focus) {
         if (!running || !focus) return;
         auto set_index = symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi");
@@ -1756,7 +1763,12 @@ struct BrtRuntime {
             size = static_cast<int>(node.order.size());
         }
         if (position >= 0) {
-            if (position != now) set_index(node.native.get(), position);
+            if (position != now) {
+                set_index(node.native.get(), position);
+                /* addPrompt at or above the cursor can draw the row that took the index meanwhile;
+                 * draw FOCUS again, without speaking it. */
+                if (visible(node)) symbol<void(*)(void*,bool)>(libraries[0], "_ZN6Prompt14refreshDisplayEb")(focus, false);
+            }
         } else if (size) {
             int index = std::max(0, std::min(now, size - 1));
             if (index != now) set_index(node.native.get(), index);
