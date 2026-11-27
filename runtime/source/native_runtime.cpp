@@ -3936,6 +3936,34 @@ extern "C" int brt_doc_paginate(BrtRuntime *self, uint32_t id, int paginate) {
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
+/* EditableContent::whereAmI: the words the firmware speaks for "where am I", eleven of them in a
+ * six-dot document with a BRF page layout (a page label, " ", the page, ", ", a line label, " ",
+ * the line, ", ", a column label, " ", the column), one message otherwise. */
+extern "C" int brt_doc_position(BrtRuntime *self, uint32_t id, int *page, int *line, int *column) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid document request");
+        self->check();
+        auto call = doc_call(self, id);
+        auto words = symbol<std::vector<std::string>(*)(void*)>(RTLD_DEFAULT, "_ZN15EditableContent8whereAmIB5cxx11Ev")
+            (self->doc_editable(call.prompt));
+        if (words.size() != 11) throw std::runtime_error("no BRF page layout");
+        int at[3];
+        for (int i = 0; i < 3; ++i) {
+            const std::string &word = words[2 + 4 * i];
+            long long value = 0;
+            for (char c : word) {
+                if (c < '0' || c > '9' || value > INT32_MAX) { value = -1; break; }
+                value = value * 10 + (c - '0');
+            }
+            if (word.empty() || value < 1 || value > INT32_MAX) throw std::runtime_error("unexpected position from the firmware");
+            at[i] = static_cast<int>(value);
+        }
+        if (page) *page = at[0];
+        if (line) *line = at[1];
+        if (column) *column = at[2];
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
 /* The Document calls the stock editors' menus make, by BrtDocCommand. */
 static const char *const doc_commands[] = {nullptr, "_ZN8Document11performFindEv", "_ZN8Document15performFindNextEv",
     "_ZN8Document19performFindPreviousEv", "_ZN8Document14performReplaceEv", "_ZN8Document11performCopyEv",

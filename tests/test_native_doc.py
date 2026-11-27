@@ -151,6 +151,10 @@ extern "C" void fake_read_mode(void *, bool) __asm__("_ZN8Document11setReadModeE
 extern "C" void fake_read_mode(void *, bool on) { ++read_mode_calls; prompt[host.edit_readonly] = on; }
 extern "C" void fake_brackets(void *, bool) __asm__("_ZN19MultilineEditPrompt26setDisplayBeginEndBracketsEb");
 extern "C" void fake_brackets(void *, bool on) { ++brackets_calls; selection_shift = on ? 2 : 1; }
+/* EditableContent::whereAmI: eleven words with a page layout, one message without. */
+static std::vector<std::string> where = {"Mess_Page", " ", "3", ", ", "Mess_Line", " ", "12", ", ", "Mess_Char", " ", "7"};
+extern "C" std::vector<std::string> fake_where(void *) __asm__("_ZN15EditableContent8whereAmIB5cxx11Ev");
+extern "C" std::vector<std::string> fake_where(void *content) { assert(content == editable); return where; }
 static int command_calls[13];
 #define COMMAND(n, name) extern "C" void fake_command##n(void *) __asm__(name); \
     extern "C" void fake_command##n(void *) { ++command_calls[n]; }
@@ -544,6 +548,15 @@ int main() {
         assert(std::string(brt_error()) == "invalid BRF page layout");
         assert(brt_doc_paginate(&rt, 70, 1) == 0 && formatted == 1 && brt_doc_paginate(&rt, 70, 0) == 0 && cancelled == 1);
         assert(brt_doc_brf(&rt, 70, 0, 0) == 0 && brf_on == 0);
+        // The firmware's page, line and column; none without a page layout.
+        int page = 0, line = 0, column = 0;
+        assert(brt_doc_position(&rt, 70, &page, &line, &column) == 0 && page == 3 && line == 12 && column == 7);
+        assert(brt_doc_position(&rt, 70, nullptr, nullptr, nullptr) == 0);
+        where = {"Mess_NotBrf"};
+        assert(brt_doc_position(&rt, 70, &page, &line, &column) == -1 && std::string(brt_error()) == "no BRF page layout");
+        where = {"Mess_Page", " ", "x", ", ", "Mess_Line", " ", "1", ", ", "Mess_Char", " ", "1"};
+        assert(brt_doc_position(&rt, 70, &page, nullptr, nullptr) == -1 && std::string(brt_error()) == "unexpected position from the firmware");
+        assert(brt_doc_position(&rt, 0, &page, &line, &column) == -1 && std::string(brt_error()) == "not a document");
         rt.events.clear();
     }
 

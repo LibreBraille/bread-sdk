@@ -238,6 +238,11 @@ int brt_doc_command(BrtRuntime *, uint32_t container, int command);
  * removes the pagination again (cancelFormatting). */
 int brt_doc_brf(BrtRuntime *, uint32_t container, int cells, int lines);
 int brt_doc_paginate(BrtRuntime *, uint32_t container, int paginate);
+/* Where the cursor is on the BRF page, as the firmware's own "where am I" computes it
+ * (EditableContent::whereAmI): *PAGE, *LINE on that page and *COLUMN on that line, each from 1 (any
+ * may be NULL). Only in a six-dot document with a BRF page layout; otherwise -1 with "no BRF page
+ * layout". */
+int brt_doc_position(BrtRuntime *, uint32_t container, int *page, int *line, int *column);
 /* The firmware's FormDialog: the widgets the app adds to it (brt_add_text, brt_add_toggle,
  * brt_add_choice, brt_add_status with its id, in order; not action rows), then a CONFIRM row and a
  * CANCEL row. Shown with a text field first, it opens editing it. Committing a field reports it

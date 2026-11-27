@@ -725,3 +725,6 @@ int bread_app_doc_brf(BreadApp *self,uint32_t screen,int cells,int lines){
 int bread_app_doc_paginate(BreadApp *self,uint32_t screen,int paginate){
  return self?failed(brt_doc_paginate(self->native,screen,paginate)):-1;
 }
+int bread_app_doc_position(BreadApp *self,uint32_t screen,int *page,int *line,int *column){
+ return self?failed(brt_doc_position(self->native,screen,page,line,column)):-1;
+}

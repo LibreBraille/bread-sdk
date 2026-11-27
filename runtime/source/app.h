@@ -479,6 +479,10 @@ int bread_app_doc_command(BreadApp *,uint32_t screen,int command);
  * save), 0 removes the pagination. */
 int bread_app_doc_brf(BreadApp *,uint32_t screen,int cells,int lines);
 int bread_app_doc_paginate(BreadApp *,uint32_t screen,int paginate);
+/* Where the cursor is on the BRF page, as the firmware's "where am I" computes it: page, line on
+ * the page and column on the line, from 1 (any pointer may be NULL). Only in a BRAILLE document
+ * with a page layout (bread_app_doc_brf); otherwise -1, "no BRF page layout". */
+int bread_app_doc_position(BreadApp *,uint32_t screen,int *page,int *line,int *column);
 #ifdef __cplusplus
 }
 #endif
