@@ -611,7 +611,7 @@ command is left to it.
 | where am i | The folder, as the stock editors show paths ("storage/documents/"). |
 | select drive | The storage list, to go to a medium's root. |
 | delete | After "confirm deletion?"; a folder goes with everything in it. |
-| select encoding | `BREAD_PICK_ENCODING`: the stock text encodings ("UTF-16", "UTF-8", "Windows-1252"), or the braille editor's with `BREAD_PICK_BRAILLE`. The choice is read with `BREAD_PICKED_ENCODING`, also when the picker is cancelled. |
+| select encoding | `BREAD_PICK_ENCODING`: the reader's text encodings, in its order and wording (in English on Braille Reader 2.6: "utf-16", "utf-8", "ansi / windows-1252"), or with `BREAD_PICK_BRAILLE` its braille file encodings (there: ISO-8859-15 and UTF-8). The choice, the encoding's name ("UTF-8", "ISO-8859-15"), is read with `BREAD_PICKED_ENCODING`, also when the picker is cancelled. |
 
 Info, rename and delete play the invalid-key sound on the storage list and on
 "go to parent". On a read-only medium rename and delete show "write

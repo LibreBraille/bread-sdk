@@ -493,10 +493,11 @@ int bread_app_file_alias(BreadApp *,const char *path,char *buffer,size_t size);
  *             editors have it: info, rename, sort, where am i, select drive and delete, and their
  *             shortcut keys. A rename or delete is reported as BREAD_EVENT_FILE (below).
  *             BREAD_PICK_ENCODING: the menu also offers "select encoding" (the stock text editor's;
- *             the braille editor has none), the stock list of text encodings with the cursor on
- *             ENCODING ("UTF-8", "UTF-16" or "Windows-1252"); the choice is reported with
- *             BREAD_PICKED_ENCODING, also when the picker is then cancelled. With
- *             BREAD_PICK_BRAILLE the braille editor's encodings instead ("BRF", "Octobraille").
+ *             the braille editor has none), the firmware's text encodings (Encodings::getEncodingsMap:
+ *             "UTF-16", "UTF-8", "Windows-1252" on Braille Reader 2.6 in English) with the cursor
+ *             on ENCODING; the choice, an encoding name, is reported with BREAD_PICKED_ENCODING,
+ *             also when the picker is then cancelled. With BREAD_PICK_BRAILLE the firmware's
+ *             braille file encodings instead (getBrfEncodingsMap: "ISO-8859-15", "UTF-8").
  *   ENCODING  with BREAD_PICK_ENCODING, the current encoding's name.
  * Folders are listed by name, files in the user's file manager sort order (bread_app_file_sort).
  * Set SIZE to sizeof(BreadPick); the fields this runtime does not know must be zero, and a size

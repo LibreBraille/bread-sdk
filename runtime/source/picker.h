@@ -34,6 +34,10 @@ typedef struct {
  /* 0, or -1 with errno. */
  int (*rename)(void*,const char *from,const char *to);
  int (*remove)(void*,const char *path,int recursive);
+ /* Encoding INDEX of the firmware's text encodings, or with BRAILLE its braille ones, in their
+  * order: its message id in ID and name in NAME, 1; 0 past the last; -1 unavailable (the built-in
+  * ones apply). */
+ int (*encodings)(void*,int braille,size_t index,char *id,size_t id_size,char *name,size_t name_size);
 } BreadPickPlatform;
 const BreadPickPlatform *bread_picker_platform(BrtRuntime *);
 const char *bread_picker_error(void);

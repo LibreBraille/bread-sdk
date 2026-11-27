@@ -1097,6 +1097,14 @@ static void deleting(void) {
     fake_devices = "<ExternDevice></ExternDevice>";
 }
 
+/* The firmware's encodings: one text encoding, and three braille ones (the current one is "UTF-8"). */
+static int fake_encodings(void *user, int braille, size_t index, char *id, size_t id_size, char *name, size_t name_size) {
+    (void)user;
+    static const char *const text[][2] = {{"Mess_Text1", "T1"}}, *const brf[][2] = {{"Mess_Braille1", "b1"}, {"Mess_Braille2", "b2"}, {"Mess_Braille3", "UTF-8"}};
+    if (index >= (braille ? 3u : 1u)) return 0;
+    snprintf(id, id_size, "%s", braille ? brf[index][0] : text[index][0]); snprintf(name, name_size, "%s", braille ? brf[index][1] : text[index][1]);
+    return 1;
+}
 static void encodings(void) {
     BreadApp *app = fresh();
     BreadPick r = request(BREAD_PICK_OPEN); r.flags = BREAD_PICK_MANAGE | BREAD_PICK_ENCODING; r.encoding = "UTF-8";
@@ -1121,12 +1129,26 @@ static void encodings(void) {
     assert(bread_app_pick_file(app, 40, &r) == 0); enter(app, "a.txt");
     assert(bread_app_picked_text(app, 40, BREAD_PICKED_ENCODING, text, sizeof text) == 5 && !strcmp(text, "UTF-8"));
     poll_app(app);
-    r.flags |= BREAD_PICK_BRAILLE; r.encoding = "octobraille";
+    r.flags |= BREAD_PICK_BRAILLE; r.encoding = "utf-8";
     assert(bread_app_pick_file(app, 40, &r) == 0);
-    menu(app); choose(app, MENU, "Mess_SelectEncoding"); expect_rows(DIALOG, "Mess_DefaultBrfEncoding|[Mess_Octobraille]|Mess_Close");
-    choose(app, DIALOG, "Mess_DefaultBrfEncoding"); enter(app, "a.txt");
-    assert(bread_app_picked_text(app, 40, BREAD_PICKED_ENCODING, text, sizeof text) == 3 && !strcmp(text, "BRF"));
+    menu(app); choose(app, MENU, "Mess_SelectEncoding"); expect_rows(DIALOG, "Mess_ISO-8859-15|[Mess_DefaultBrfEncoding]|Mess_Close");
+    choose(app, DIALOG, "Mess_ISO-8859-15"); enter(app, "a.txt");
+    assert(bread_app_picked_text(app, 40, BREAD_PICKED_ENCODING, text, sizeof text) == 11 && !strcmp(text, "ISO-8859-15"));
     poll_app(app);
+    /* The firmware's own lists where it has them (Encodings::getEncodingsMap, getBrfEncodingsMap). */
+    platform.encodings = fake_encodings;
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    menu(app); choose(app, MENU, "Mess_SelectEncoding"); expect_rows(DIALOG, "Mess_Braille1|Mess_Braille2|[Mess_Braille3]|Mess_Close");
+    choose(app, DIALOG, "Mess_Braille2"); enter(app, "a.txt");
+    assert(bread_app_picked_text(app, 40, BREAD_PICKED_ENCODING, text, sizeof text) == 2 && !strcmp(text, "b2"));
+    poll_app(app);
+    r.flags &= ~(unsigned)BREAD_PICK_BRAILLE; r.encoding = "T1";
+    assert(bread_app_pick_file(app, 40, &r) == 0);
+    menu(app); choose(app, MENU, "Mess_SelectEncoding"); expect_rows(DIALOG, "[Mess_Text1]|Mess_Close");
+    choose(app, DIALOG, "Mess_Close"); enter(app, "a.txt");
+    assert(bread_app_picked_text(app, 40, BREAD_PICKED_ENCODING, text, sizeof text) == 2 && !strcmp(text, "T1"));
+    poll_app(app);
+    platform.encodings = NULL;
     r.flags = BREAD_PICK_MANAGE; r.encoding = NULL;
     assert(bread_app_pick_file(app, 40, &r) == 0); menu(app); expect_rows(MENU, menu_rows); choose(app, MENU, "Mess_Close");
     enter(app, "a.txt");

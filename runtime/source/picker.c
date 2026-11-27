@@ -70,9 +70,12 @@ static int native_name_check(void *user,const char *name){return brt_file_name_c
 static int native_devices(void *user,char *xml,size_t size){return brt_file_devices(user,xml,size);}
 static int native_devices_changed(void *user){return brt_file_devices_changed(user);}
 static int native_date_time(void *user,int64_t t,char *buffer,size_t size){return brt_file_date_time(user,t,buffer,size);}
+static int native_encodings(void *user,int braille,size_t index,char *id,size_t id_size,char *name,size_t name_size){
+ return brt_file_encodings(user,braille,index,id,id_size,name,name_size);
+}
 static BreadPickPlatform runtime_platform={NULL,"/mnt/user/userdata","/mnt/user/userdata/documents",
  "/mnt/profile/userprofile/filemanager_config.xml","/proc/mounts",posix_list,native_name_check,native_devices,
- native_devices_changed,native_date_time,native_translate,NULL,NULL};
+ native_devices_changed,native_date_time,native_translate,NULL,NULL,native_encodings};
 #ifdef BREAD_PICKER_TESTING
 const BreadPickPlatform *bread_picker_test_platform;
 #endif
@@ -342,6 +345,7 @@ enum{ENTRY_ROWS=16382,WAIT_ABOVE=2000,LAYERS=8,MESSAGE_MS=5000};
 enum{ROW_PARENT=0xFFFFFFF0u,ROW_SELECT=0xFFFFFFF1u,ROW_MEDIUM=0x80000000u};
 enum{ID_CHOOSER=BREAD_PICKER_FIRST_ID,ID_MENU,ID_DIALOG,ID_QUESTION,ID_INFO,ID_MESSAGE,ID_WAIT};
 enum{L_WAIT=1,L_MESSAGE,L_MENU,L_SORT,L_DRIVE,L_INFO,L_RENAME,L_RENAME_OVERWRITE,L_DELETE,L_ENCODING,L_SAVE_OVERWRITE};
+enum{ENCODINGS_MAX=16};   /* select encoding's rows, at most */
 typedef struct {uint32_t id,parent;int kind,then;} Layer;
 typedef struct {
  uint32_t id;int folders,at_list,medium;
@@ -361,10 +365,12 @@ struct BreadPicker{
  char *from,*to,*typed;int from_dir;  /* a rename: the entry, its new path, the name typed */
  int change;char *change_from,*change_to;  /* the last rename or delete, until the next poll */
  char *path,*left,*chosen,*chosen_encoding;BreadPicked picked;
+ char *encoding_ids[ENCODINGS_MAX],*encoding_names[ENCODINGS_MAX];size_t encoding_count;  /* select encoding's rows */
  char *mounts;time_t mounts_read;   /* the mounts file as last read, and when */
  int chooser,overwrite;char dest[PATH_MAX];  /* SAVE: the folder chooser showing; overwriting; the destination */
 };
 static void take_keys(BreadPicker *,Browser *);
+static void free_encodings(BreadPicker *);
 static int form_event(BreadPicker *,const BrtEvent *,BreadEvent *);
 static void chooser_selected(BreadPicker *,Browser *);
 static void close_chooser(BreadPicker *);
@@ -662,7 +668,7 @@ void bread_picker_free(BreadPicker *pk){
  bread_picker_release(pk);
  free(pk->start);free(pk->select);free(pk->folder);free(pk->name);free(pk->extension);free(pk->encoding);
  if(pk->filter)for(char **f=pk->filter;*f;f++)free(*f);
- free(pk->filter);free(pk->path);free(pk->left);free(pk->chosen);free(pk->chosen_encoding);free(pk->mounts);
+ free(pk->filter);free(pk->path);free(pk->left);free(pk->chosen);free(pk->chosen_encoding);free_encodings(pk);free(pk->mounts);
  free(pk->from);free(pk->to);free(pk->typed);free(pk->change_from);free(pk->change_to);free(pk);
 }
 uint32_t bread_picker_screen(const BreadPicker *pk){return pk->screen;}
@@ -731,28 +737,48 @@ static void where(BreadPicker *pk,Browser *b){
  message(pk,b->id,alias,0);free(alias);
 }
 static int entry_action(BreadPicker *pk,Browser *b,int action);
-/* SELECT ENCODING (BREAD_PICK_ENCODING): the stock editors' text encodings, in the firmware's order
- * (Encodings::getEncodingsMap; its value type is not established, so the entries the stock editor
- * shows are fixed here), or with BREAD_PICK_BRAILLE the braille editor's. */
+/* SELECT ENCODING (BREAD_PICK_ENCODING): the firmware's text encodings in its order
+ * (Encodings::getEncodingsMap), or with BREAD_PICK_BRAILLE its braille ones (getBrfEncodingsMap),
+ * each row its message id; where the firmware has none, the ones Braille Reader 2.6 gives in
+ * English. The rows' names are kept for the answer. */
 static const struct {const char *id,*name;} text_encodings[]={{"Mess_UTF-16","UTF-16"},{"Mess_UTF-8","UTF-8"},
- {"Mess_Windows-1252","Windows-1252"}},braille_encodings[]={{"Mess_DefaultBrfEncoding","BRF"},{"Mess_Octobraille","Octobraille"}};
+ {"Mess_Windows-1252","Windows-1252"}},braille_encodings[]={{"Mess_ISO-8859-15","ISO-8859-15"},{"Mess_DefaultBrfEncoding","UTF-8"}};
 enum{ENCODING_CLOSE=100};
-static void choose_encoding(BreadPicker *pk,Browser *b){
+static void free_encodings(BreadPicker *pk){
+ for(size_t i=0;i<pk->encoding_count;i++){free(pk->encoding_ids[i]);free(pk->encoding_names[i]);}
+ pk->encoding_count=0;
+}
+static void list_encodings(BreadPicker *pk){
  int braille=(pk->flags&BREAD_PICK_BRAILLE)!=0;
- size_t n=braille?2:3,initial=0;BrtRow rows[4];
+ free_encodings(pk);
+ char id[128],name[128];size_t n=0;
+ if(pk->p->encodings)
+  while(n<ENCODINGS_MAX&&pk->p->encodings(pk->p->user,braille,n,id,sizeof id,name,sizeof name)==1){
+   if(!(pk->encoding_ids[n]=strdup(id))||!(pk->encoding_names[n]=strdup(name))){free(pk->encoding_ids[n]);break;}
+   pk->encoding_count=++n;
+  }
+ if(n)return;
+ size_t fixed=braille?2:3;
+ for(;n<fixed;n++){
+  if(!(pk->encoding_ids[n]=strdup(braille?braille_encodings[n].id:text_encodings[n].id))||
+     !(pk->encoding_names[n]=strdup(braille?braille_encodings[n].name:text_encodings[n].name))){free(pk->encoding_ids[n]);break;}
+  pk->encoding_count=n+1;
+ }
+}
+static void choose_encoding(BreadPicker *pk,Browser *b){
+ list_encodings(pk);
+ size_t n=pk->encoding_count,initial=0;BrtRow rows[ENCODINGS_MAX+1];
  const char *current=pk->chosen_encoding?pk->chosen_encoding:pk->encoding;
  for(size_t i=0;i<n;i++){
-  const char *id=braille?braille_encodings[i].id:text_encodings[i].id,*name=braille?braille_encodings[i].name:text_encodings[i].name;
-  rows[i]=(BrtRow){(uint32_t)i,id};
-  if(current&&!lower_compare(current,name))initial=i;
+  rows[i]=(BrtRow){(uint32_t)i,pk->encoding_ids[i]};
+  if(current&&!lower_compare(current,pk->encoding_names[i]))initial=i;
  }
  rows[n]=(BrtRow){ENCODING_CLOSE,"Mess_Close"};
  push_layer(pk,ID_DIALOG,b->id,L_ENCODING,0,brt_create_ask_choice(pk->native,ID_DIALOG,b->id,"bread picker encodings",rows,n+1,initial));
 }
 static void encoding_chosen(BreadPicker *pk,uint32_t row){
- int braille=(pk->flags&BREAD_PICK_BRAILLE)!=0;
- if(row>=(braille?2u:3u))return;
- free(pk->chosen_encoding);pk->chosen_encoding=strdup(braille?braille_encodings[row].name:text_encodings[row].name);
+ if(row>=pk->encoding_count)return;
+ free(pk->chosen_encoding);pk->chosen_encoding=strdup(pk->encoding_names[row]);
 }
 static int act(BreadPicker *pk,Browser *b,int action){
  switch(action){

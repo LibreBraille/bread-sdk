@@ -4735,6 +4735,31 @@ extern "C" int brt_file_date_time(BrtRuntime *self, int64_t t, char *buffer, siz
         return static_cast<int>(text.size());
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
+/* The firmware's text encodings, or its braille ones: Encodings::getEncodingsMap and
+ * getBrfEncodingsMap return a copy of a static std::map<std::string, std::string> (64-byte nodes,
+ * key at +0x10 and value at +0x28: the encoding's name, such as "UTF-8", and its message id,
+ * "Mess_UTF-8"), filled for the system language the first time. Entry INDEX in key order, the
+ * order the stock editors list them (Braille Reader 2.6 in English: UTF-16, UTF-8, Windows-1252;
+ * braille ISO-8859-15, then UTF-8 as Mess_DefaultBrfEncoding). */
+extern "C" int brt_file_encodings(BrtRuntime *self, int braille, size_t index, char *id, size_t id_size, char *name, size_t name_size) {
+    try {
+        error.clear(); if (!self || (!id && id_size) || (!name && name_size)) throw std::runtime_error("invalid encoding query");
+        self->check();
+        using Map = std::map<std::string, std::string>;
+        auto get = reinterpret_cast<Map(*)()>(dlsym(self->libraries[2], braille
+            ? "_ZN9Encodings18getBrfEncodingsMapB5cxx11Ev" : "_ZN9Encodings15getEncodingsMapB5cxx11Ev"));
+        if (!get) return -1;
+        Map map = get();
+        if (index >= map.size()) return 0;
+        auto at = std::next(map.begin(), static_cast<long>(index));
+        auto copy = [](const std::string &text, char *out, size_t size) {
+            if (!size) return;
+            size_t k = std::min(text.size(), size - 1); std::memcpy(out, text.data(), k); out[k] = 0;
+        };
+        copy(at->second, id, id_size); copy(at->first, name, name_size);
+        return 1;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
 extern "C" int brt_edit_field(BrtRuntime *self, uint32_t container, uint32_t id) {
     try {
         error.clear(); if (!self) throw std::runtime_error("invalid text field");

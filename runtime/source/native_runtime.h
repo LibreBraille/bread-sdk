@@ -567,6 +567,10 @@ int brt_file_devices_changed(BrtRuntime *);
 int brt_translate_plural(BrtRuntime *, const char *id, unsigned long n, char *buffer, size_t size);
 /* T (seconds since the epoch) in the user's date and time formats (the firmware's TimeManager), like snprintf. */
 int brt_file_date_time(BrtRuntime *, int64_t t, char *buffer, size_t size);
+/* The firmware's text encodings (Encodings::getEncodingsMap), or with BRAILLE its braille ones
+ * (getBrfEncodingsMap), in the stock editors' order: entry INDEX's message id in ID and encoding
+ * name in NAME (each cut to its size), 1; 0 past the last; -1 unavailable. */
+int brt_file_encodings(BrtRuntime *, int braille, size_t index, char *id, size_t id_size, char *name, size_t name_size);
 /* Put the cursor on text field ID of a list CONTAINER and start editing it, as a form does with its
  * first field: now if CONTAINER is showing, else when it is next shown. */
 int brt_edit_field(BrtRuntime *, uint32_t container, uint32_t id);
