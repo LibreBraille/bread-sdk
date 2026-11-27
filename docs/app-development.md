@@ -488,6 +488,7 @@ bread_app_pop(app, 9);
 | `bread_app_doc_set_changed`, `bread_app_doc_set_flags` | Clear the changed state after a save; change flags. |
 | `bread_app_doc_command` | A firmware command, as the stock menus run it: find, find next and previous, replace, copy, cut, paste, select all, mark, cancel selection, insert date or time. |
 | `bread_app_doc_brf`, `bread_app_doc_paginate` | BRF page layout, and the text paginated as it will be saved. |
+| `bread_app_doc_bookmark`, `bread_app_doc_bookmark_go`, `bread_app_doc_bookmark_remove`, `bread_app_doc_bookmarks`, `bread_app_doc_set_bookmarks` | The firmware's bookmarks, numbered 1 to 98: insert (at the start of the word at the cursor, as the stock editors do), go to, remove, list and replace them. The firmware keeps one list for the application, shared by its documents, and moves the positions as the text changes; it does not keep them for a file, so an application that wants them back sets them again. |
 | `bread_app_doc_position` | The cursor's page, line and column in a braille document with a BRF page layout, as the firmware's "where am I" computes them. |
 
 Events: Exit is always `BREAD_EVENT_BACK` and the document stays on top until

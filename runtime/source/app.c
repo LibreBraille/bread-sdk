@@ -728,3 +728,19 @@ int bread_app_doc_paginate(BreadApp *self,uint32_t screen,int paginate){
 int bread_app_doc_position(BreadApp *self,uint32_t screen,int *page,int *line,int *column){
  return self?failed(brt_doc_position(self->native,screen,page,line,column)):-1;
 }
+_Static_assert(sizeof(BreadBookmark)==sizeof(BrtBookmark)&&offsetof(BreadBookmark,position)==offsetof(BrtBookmark,position),"BreadBookmark layout");
+int bread_app_doc_bookmark(BreadApp *self,uint32_t screen,int number,size_t position){
+ return self?failed(brt_doc_bookmark(self->native,screen,number,position)):-1;
+}
+int bread_app_doc_bookmark_go(BreadApp *self,uint32_t screen,int number){
+ return self?failed(brt_doc_bookmark_go(self->native,screen,number)):-1;
+}
+int bread_app_doc_bookmark_remove(BreadApp *self,uint32_t screen,int number){
+ return self?failed(brt_doc_bookmark_remove(self->native,screen,number)):-1;
+}
+int bread_app_doc_bookmarks(BreadApp *self,uint32_t screen,BreadBookmark *list,size_t capacity){
+ return self?failed(brt_doc_bookmarks(self->native,screen,(BrtBookmark *)list,capacity)):-1;
+}
+int bread_app_doc_set_bookmarks(BreadApp *self,uint32_t screen,const BreadBookmark *list,size_t count){
+ return self?failed(brt_doc_set_bookmarks(self->native,screen,(const BrtBookmark *)list,count)):-1;
+}

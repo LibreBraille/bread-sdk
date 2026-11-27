@@ -484,6 +484,20 @@ int bread_app_doc_paginate(BreadApp *,uint32_t screen,int paginate);
  * the page and column on the line, from 1 (any pointer may be NULL). Only in a BRAILLE document
  * with a page layout (bread_app_doc_brf); otherwise -1, "no BRF page layout". */
 int bread_app_doc_position(BreadApp *,uint32_t screen,int *page,int *line,int *column);
+/* Bookmarks, the firmware's own: numbered 1..98, each at a position. The firmware keeps one list
+ * for the app, which all its documents share; the document moves the positions as its text
+ * changes, and removes a bookmark whose text is removed (with its own message). It does not keep
+ * them for a file: to restore them, read them (bread_app_doc_bookmarks) and set them again
+ * (bread_app_doc_set_bookmarks), for example when the file is opened again.
+ * bread_app_doc_bookmark inserts NUMBER (0: the lowest free) at POSITION (SIZE_MAX: the start of
+ * the word at the cursor, as the stock editors do) and returns its number; a number or position
+ * already used is refused. bread_app_doc_bookmarks writes up to CAPACITY and returns the count. */
+typedef struct {int number; size_t position;} BreadBookmark;
+int bread_app_doc_bookmark(BreadApp *,uint32_t screen,int number,size_t position);
+int bread_app_doc_bookmark_go(BreadApp *,uint32_t screen,int number);
+int bread_app_doc_bookmark_remove(BreadApp *,uint32_t screen,int number);
+int bread_app_doc_bookmarks(BreadApp *,uint32_t screen,BreadBookmark *list,size_t capacity);
+int bread_app_doc_set_bookmarks(BreadApp *,uint32_t screen,const BreadBookmark *list,size_t count);
 #ifdef __cplusplus
 }
 #endif

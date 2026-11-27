@@ -25,6 +25,8 @@
 #include <vector>
 #include <pthread.h>
 #include <fcntl.h>
+#include <libintl.h>
+#include <list>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -453,6 +455,11 @@ struct BrtRuntime {
      * handler may itself wait on the bus that only the opening thread dispatches. Lock order: the
      * gate before ui_mutex; the document's callbacks never take it. */
     std::recursive_mutex doc_gate;
+    /* The firmware's Bookmark (libBaseApp), built on first use: it holds only the BaseApp, through
+     * which it shows its own messages; the bookmarks themselves are the class's, one list for the
+     * process (opening thread, under the document gate). */
+    alignas(8) unsigned char bookmark_object[16]{};
+    bool bookmark_made = false;
     static constexpr std::chrono::milliseconds DOC_WAIT{250};
     pthread_t creator_thread = pthread_self();
     bool running = false, async = false, closing = false, focused = false, root_current = false;
@@ -2452,6 +2459,20 @@ struct BrtRuntime {
      * which binds the user and not the app, so the byte is cleared for the call. It sets changed. */
     void doc_replace(Container &node, const std::wstring &text) {
         auto prompt = static_cast<unsigned char*>(node.doc_prompt);
+        /* The firmware's bookmarks in the replaced text go first, silently (Bookmark::removeBookmark).
+         * Left to the document, MultilineEditPrompt::onRemove would remove them itself and say so
+         * with BaseApp::showMessage, which waits about 5 s on this thread; on 2.6 the edit then
+         * throws (std::string::replace, from the message's text) though the text was replaced. */
+        DocSpan span = doc_span(node);
+        if (span.start != span.end) {
+            struct Entry { int number, position; };
+            auto list = reinterpret_cast<std::list<Entry>(*)()>(dlsym(libraries[0], "_ZN8Bookmark12getBookmarksB5cxx11Ev"));
+            auto remove = reinterpret_cast<bool(*)(int)>(dlsym(libraries[0], "_ZN8Bookmark14removeBookmarkEi"));
+            if (list && remove)
+                for (const auto &entry : list())
+                    if (entry.position >= 0 && static_cast<size_t>(entry.position) >= span.start &&
+                        static_cast<size_t>(entry.position) < span.end) remove(entry.number);
+        }
         unsigned char held = prompt[profile->edit_readonly];
         prompt[profile->edit_readonly] = 0;
         try {
@@ -3972,6 +3993,101 @@ extern "C" int brt_doc_position(BrtRuntime *self, uint32_t id, int *page, int *l
         if (page) *page = at[0];
         if (line) *line = at[1];
         if (column) *column = at[2];
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+/* BOOKMARKS: the firmware's Bookmark class (libBaseApp), as the stock editors use it. Its list of
+ * {number, position} is the class's own, one for the process; the document's MultilineEditPrompt
+ * moves the positions as text is inserted and removed (onInsert / onRemove), and removes a bookmark
+ * whose text is removed. The calls that show a message on an error (insertBookmark, goToBookmark,
+ * deleteBookmark) are only made once the error is ruled out, with the class's own checks. */
+struct BookmarkEntry { int number, position; };
+static void *bookmark(BrtRuntime *self) {
+    if (!self->bookmark_made) {
+        symbol<void(*)(void*,void*)>(self->libraries[0], "_ZN8BookmarkC1EP7BaseApp")(self->bookmark_object, self->app);
+        self->bookmark_made = true;
+    }
+    return self->bookmark_object;
+}
+static bool bookmark_free(BrtRuntime *self, int number) {
+    return symbol<bool(*)(void*,const int&)>(self->libraries[0], "_ZNK8Bookmark25isBookmarkNumberAvailableERKi")(bookmark(self), number);
+}
+static std::list<BookmarkEntry> bookmark_list(BrtRuntime *self) {
+    return symbol<std::list<BookmarkEntry>(*)()>(self->libraries[0], "_ZN8Bookmark12getBookmarksB5cxx11Ev")();
+}
+/* Numbers 1..98, as the class takes them (99 is its own "last position"). */
+static constexpr int BOOKMARK_LAST = 98;
+extern "C" int brt_doc_bookmark(BrtRuntime *self, uint32_t id, int number, size_t position) {
+    try {
+        error.clear(); if (!self || number < 0 || number > BOOKMARK_LAST) throw std::runtime_error("invalid bookmark number");
+        self->check();
+        auto call = doc_call(self, id);
+        auto lib = self->libraries[0];
+        if (position == SIZE_MAX) position = symbol<unsigned(*)(void*)>(lib, "_ZN8Document23getWordStartForBookmarkEv")(call.doc);
+        else if (position > self->doc_content(call.doc).size()) throw std::runtime_error("bookmark position out of range");
+        if (position > INT32_MAX) throw std::runtime_error("bookmark position out of range");
+        if (!number) number = symbol<int(*)()>(lib, "_ZN8Bookmark30getNextAvailableBookmarkNumberEv")();
+        if (number < 1 || number > BOOKMARK_LAST) throw std::runtime_error("no bookmark number free");
+        if (!bookmark_free(self, number)) throw std::runtime_error("bookmark number in use");
+        int at = static_cast<int>(position);
+        if (!symbol<bool(*)(void*,const int&)>(lib, "_ZNK8Bookmark22isBookmarkPosAvailableERKi")(bookmark(self), at))
+            throw std::runtime_error("a bookmark is already at that position");
+        BookmarkEntry made = symbol<BookmarkEntry(*)(void*,int,int)>(lib, "_ZN8Bookmark14insertBookmarkEii")(bookmark(self), number, at);
+        if (made.number != number) throw std::runtime_error("bookmark not inserted");
+        return number;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_bookmark_go(BrtRuntime *self, uint32_t id, int number) {
+    try {
+        error.clear(); if (!self || number < 1 || number > BOOKMARK_LAST) throw std::runtime_error("invalid bookmark number");
+        self->check();
+        auto call = doc_call(self, id);
+        int at = symbol<int(*)(void*,int)>(self->libraries[0], "_ZN8Bookmark20getBookmarkCursorPosEi")(bookmark(self), number);
+        if (at < 0) throw std::runtime_error("no such bookmark");
+        self->doc_position(call.doc, static_cast<size_t>(at), SIZE_MAX);
+        self->doc_settle(*call.node);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_bookmark_remove(BrtRuntime *self, uint32_t id, int number) {
+    try {
+        error.clear(); if (!self || number < 1 || number > BOOKMARK_LAST) throw std::runtime_error("invalid bookmark number");
+        self->check();
+        auto call = doc_call(self, id);
+        if (!symbol<bool(*)(int)>(self->libraries[0], "_ZN8Bookmark14removeBookmarkEi")(number)) throw std::runtime_error("no such bookmark");
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_bookmarks(BrtRuntime *self, uint32_t id, BrtBookmark *out, size_t capacity) {
+    try {
+        error.clear(); if (!self || (!out && capacity)) throw std::runtime_error("invalid bookmark request");
+        self->check();
+        auto call = doc_call(self, id);
+        size_t n = 0;
+        for (const auto &entry : bookmark_list(self)) {
+            if (n < capacity) out[n] = {entry.number, static_cast<size_t>(entry.position < 0 ? 0 : entry.position)};
+            ++n;
+        }
+        return static_cast<int>(n);
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_set_bookmarks(BrtRuntime *self, uint32_t id, const BrtBookmark *list, size_t count) {
+    try {
+        error.clear(); if (!self || (!list && count) || count > BOOKMARK_LAST) throw std::runtime_error("invalid bookmark list");
+        self->check();
+        auto call = doc_call(self, id);
+        size_t length = self->doc_content(call.doc).size();
+        for (size_t i = 0; i < count; ++i) {
+            if (list[i].number < 1 || list[i].number > BOOKMARK_LAST) throw std::runtime_error("invalid bookmark number");
+            if (list[i].position > length || list[i].position > INT32_MAX) throw std::runtime_error("bookmark position out of range");
+            for (size_t k = 0; k < i; ++k)
+                if (list[k].number == list[i].number || list[k].position == list[i].position)
+                    throw std::runtime_error("bookmarks repeat a number or a position");
+        }
+        auto lib = self->libraries[0];
+        symbol<void(*)()>(lib, "_ZN8Bookmark18removeAllBookmarksEv")();
+        auto add = symbol<void(*)(void*,BookmarkEntry,bool)>(lib, "_ZN8Bookmark11addBookmarkE13BookmarkEntryb");
+        for (size_t i = 0; i < count; ++i) add(bookmark(self), {list[i].number, static_cast<int>(list[i].position)}, true);
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }

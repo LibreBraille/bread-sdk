@@ -135,6 +135,7 @@ extern "C" void fake_label(void *p, const std::string &text) { *static_cast<void
 extern "C" void fake_toast(void *, const Shared *, int, int, int)
     __asm__("_ZN7BaseApp12displayToastERKSt10shared_ptrI5LabelE12FeedbackTypeN13Notifications5QueueENS6_7LoggingE");
 extern "C" void fake_toast(void *, const Shared *, int sound, int, int) { ++toasts; toast_text = label_text; toast_sound = sound; }
+static unsigned char fake_app[0x200];
 static std::vector<int> changed_calls;
 static int read_mode_calls, brackets_calls;
 extern "C" void fake_replace(void *, std::wstring, bool)
@@ -163,6 +164,43 @@ extern "C" void fake_grade_reset(void *) __asm__("_ZN11BaseContent25resetBraille
 extern "C" void fake_grade_reset(void *content) { assert(content == editable); grade_override = -1; }
 extern "C" void fake_refresh(void *) __asm__("_ZN15EditableContent22refreshEditableContentEv");
 extern "C" void fake_refresh(void *content) { assert(content == editable); ++refreshes; }
+/* The firmware's Bookmark class: one list for the process, as the class keeps it. */
+static std::list<BookmarkEntry> marks;
+static void *bookmark_app; static int bookmark_built, word_start = 4;
+extern "C" void fake_bm_ctor(void *, void *) __asm__("_ZN8BookmarkC1EP7BaseApp");
+extern "C" void fake_bm_ctor(void *self, void *app) { std::memcpy(self, &app, sizeof app); bookmark_app = app; ++bookmark_built; }
+extern "C" bool fake_bm_number_free(void *, const int &) __asm__("_ZNK8Bookmark25isBookmarkNumberAvailableERKi");
+extern "C" bool fake_bm_number_free(void *, const int &n) { for (auto &m : marks) if (m.number == n) return false; return true; }
+extern "C" bool fake_bm_pos_free(void *, const int &) __asm__("_ZNK8Bookmark22isBookmarkPosAvailableERKi");
+extern "C" bool fake_bm_pos_free(void *, const int &p) { for (auto &m : marks) if (m.position == p) return false; return true; }
+extern "C" std::list<BookmarkEntry> fake_bm_list() __asm__("_ZN8Bookmark12getBookmarksB5cxx11Ev");
+extern "C" std::list<BookmarkEntry> fake_bm_list() { return marks; }
+extern "C" int fake_bm_next() __asm__("_ZN8Bookmark30getNextAvailableBookmarkNumberEv");
+extern "C" int fake_bm_next() { for (int n = 1;; ++n) if (fake_bm_number_free(nullptr, n)) return n; }
+static void bm_add(BookmarkEntry e) {
+    auto at = marks.begin();
+    while (at != marks.end() && at->number < e.number) ++at;
+    marks.insert(at, e);
+}
+extern "C" BookmarkEntry fake_bm_insert(void *, int, int) __asm__("_ZN8Bookmark14insertBookmarkEii");
+extern "C" BookmarkEntry fake_bm_insert(void *self, int n, int p) {
+    assert(*static_cast<void**>(self) == bookmark_app);
+    assert(fake_bm_number_free(self, n) && fake_bm_pos_free(self, p));     // the runtime checked first: no message
+    bm_add({n, p}); return {n, p};
+}
+extern "C" int fake_bm_pos(void *, int) __asm__("_ZN8Bookmark20getBookmarkCursorPosEi");
+extern "C" int fake_bm_pos(void *, int n) { for (auto &m : marks) if (m.number == n) return m.position; return -1; }
+extern "C" bool fake_bm_remove(int) __asm__("_ZN8Bookmark14removeBookmarkEi");
+extern "C" bool fake_bm_remove(int n) {
+    for (auto at = marks.begin(); at != marks.end(); ++at) if (at->number == n) { marks.erase(at); return true; }
+    return false;
+}
+extern "C" void fake_bm_clear() __asm__("_ZN8Bookmark18removeAllBookmarksEv");
+extern "C" void fake_bm_clear() { marks.clear(); }
+extern "C" void fake_bm_add(void *, BookmarkEntry, bool) __asm__("_ZN8Bookmark11addBookmarkE13BookmarkEntryb");
+extern "C" void fake_bm_add(void *, BookmarkEntry e, bool sorted) { assert(sorted); bm_add(e); }
+extern "C" unsigned fake_word_start(void *) __asm__("_ZN8Document23getWordStartForBookmarkEv");
+extern "C" unsigned fake_word_start(void *) { return static_cast<unsigned>(word_start); }
 static int command_calls[13];
 #define COMMAND(n, name) extern "C" void fake_command##n(void *) __asm__(name); \
     extern "C" void fake_command##n(void *) { ++command_calls[n]; }
@@ -570,6 +608,42 @@ int main() {
         where = {"Mess_Page", " ", "x", ", ", "Mess_Line", " ", "1", ", ", "Mess_Char", " ", "1"};
         assert(brt_doc_position(&rt, 70, &page, nullptr, nullptr) == -1 && std::string(brt_error()) == "unexpected position from the firmware");
         assert(brt_doc_position(&rt, 0, &page, &line, &column) == -1 && std::string(brt_error()) == "not a document");
+        rt.app = fake_app;
+        // Bookmarks: the firmware's class, built once with the app; inserted at the word start or
+        // a position, refused (before the firmware would show a message) when taken.
+        assert(brt_doc_set_text(&rt, 70, hello, 11, 6, SIZE_MAX) == 0);
+        assert(brt_doc_bookmark(&rt, 70, 0, SIZE_MAX) == 1 && marks.size() == 1 && marks.front().position == 4);
+        assert(bookmark_built == 1 && bookmark_app == fake_app);
+        assert(brt_doc_bookmark(&rt, 70, 5, 9) == 5 && brt_doc_bookmark(&rt, 70, 0, 2) == 2 && bookmark_built == 1);
+        assert(brt_doc_bookmark(&rt, 70, 5, 3) == -1 && std::string(brt_error()) == "bookmark number in use");
+        assert(brt_doc_bookmark(&rt, 70, 7, 9) == -1 && std::string(brt_error()) == "a bookmark is already at that position");
+        assert(brt_doc_bookmark(&rt, 70, 7, 12) == -1 && std::string(brt_error()) == "bookmark position out of range");
+        assert(brt_doc_bookmark(&rt, 70, 99, 3) == -1 && brt_doc_bookmark(&rt, 70, -1, 3) == -1 &&
+               std::string(brt_error()) == "invalid bookmark number");
+        BrtBookmark list[4]{};
+        assert(brt_doc_bookmarks(&rt, 70, list, 4) == 3 && list[0].number == 1 && list[0].position == 4 &&
+               list[1].number == 2 && list[1].position == 2 && list[2].number == 5 && list[2].position == 9);
+        assert(brt_doc_bookmarks(&rt, 70, list, 1) == 3 && brt_doc_bookmarks(&rt, 70, nullptr, 0) == 3);
+        assert(brt_doc_bookmark_go(&rt, 70, 5) == 0 && cursor == 9 && last_display == UINT_MAX);
+        assert(brt_doc_bookmark_go(&rt, 70, 6) == -1 && std::string(brt_error()) == "no such bookmark");
+        assert(brt_doc_bookmark_remove(&rt, 70, 2) == 0 && marks.size() == 2);
+        assert(brt_doc_bookmark_remove(&rt, 70, 2) == -1 && std::string(brt_error()) == "no such bookmark");
+        // Replaced as a whole (what an app restores for a file), checked first.
+        const BrtBookmark again[] = {{3, 1}, {9, 10}};
+        assert(brt_doc_set_bookmarks(&rt, 70, again, 2) == 0 && marks.size() == 2 && marks.front().number == 3 &&
+               marks.back().position == 10);
+        const BrtBookmark twice[] = {{3, 1}, {4, 1}}, far[] = {{3, 12}}, zero[] = {{0, 1}};
+        assert(brt_doc_set_bookmarks(&rt, 70, twice, 2) == -1 && std::string(brt_error()) == "bookmarks repeat a number or a position");
+        assert(brt_doc_set_bookmarks(&rt, 70, far, 1) == -1 && brt_doc_set_bookmarks(&rt, 70, zero, 1) == -1);
+        assert(marks.size() == 2);                                         // a refused list changes nothing
+        // The app replacing text removes the bookmarks in it first, silently, not the document.
+        const BrtBookmark three[] = {{1, 2}, {2, 5}, {3, 8}};
+        assert(brt_doc_set_bookmarks(&rt, 70, three, 3) == 0 && brt_doc_select(&rt, 70, 4, 8) == 0);
+        assert(brt_doc_replace(&rt, 70, "\xe2\xa0\x81", 3) == 0 && marks.size() == 2 &&
+               marks.front().number == 1 && marks.back().number == 3);
+        assert(brt_doc_set_bookmarks(&rt, 70, nullptr, 0) == 0 && marks.empty());
+        assert(brt_doc_bookmarks(&rt, 0, list, 4) == -1 && std::string(brt_error()) == "not a document");
+        rt.app = nullptr;
         rt.events.clear();
     }
 

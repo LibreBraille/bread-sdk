@@ -244,6 +244,24 @@ int brt_doc_paginate(BrtRuntime *, uint32_t container, int paginate);
  * may be NULL). Only in a six-dot document with a BRF page layout; otherwise -1 with "no BRF page
  * layout". */
 int brt_doc_position(BrtRuntime *, uint32_t container, int *page, int *line, int *column);
+/* Bookmarks, the firmware's own (its Bookmark class, as the stock editors use it): numbered 1..98,
+ * each at a position (code points). The firmware keeps one list for the app's process, which its
+ * documents share; the document moves the positions as its text changes, and removes a bookmark
+ * whose text is removed (saying so with its own message). The firmware does not keep them for a
+ * file: an app that wants them back reads them (brt_doc_bookmarks) and sets them again
+ * (brt_doc_set_bookmarks).
+ * brt_doc_bookmark inserts one numbered NUMBER (0: the lowest free) at POSITION (SIZE_MAX: the
+ * start of the word at the cursor, as the stock editors place it) and returns its number;
+ * refused if the number or the position already has one. brt_doc_bookmark_go puts the cursor at
+ * one; brt_doc_bookmark_remove removes one. brt_doc_bookmarks writes up to CAPACITY of them, in
+ * the firmware's order, and returns how many there are. brt_doc_set_bookmarks replaces them all
+ * with COUNT given (numbers and positions unique, positions within the text). */
+typedef struct { int number; size_t position; } BrtBookmark;
+int brt_doc_bookmark(BrtRuntime *, uint32_t container, int number, size_t position);
+int brt_doc_bookmark_go(BrtRuntime *, uint32_t container, int number);
+int brt_doc_bookmark_remove(BrtRuntime *, uint32_t container, int number);
+int brt_doc_bookmarks(BrtRuntime *, uint32_t container, BrtBookmark *, size_t capacity);
+int brt_doc_set_bookmarks(BrtRuntime *, uint32_t container, const BrtBookmark *, size_t count);
 /* The firmware's FormDialog: the widgets the app adds to it (brt_add_text, brt_add_toggle,
  * brt_add_choice, brt_add_status with its id, in order; not action rows), then a CONFIRM row and a
  * CANCEL row. Shown with a text field first, it opens editing it. Committing a field reports it
