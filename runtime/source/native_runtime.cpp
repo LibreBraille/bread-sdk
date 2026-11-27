@@ -365,6 +365,7 @@ struct BrtRuntime {
         void *doc_prompt = nullptr;
         size_t doc_offset = 0;          // a Doc: the content index of its text's first character (doc_calibrate)
         unsigned doc_flags = 0;
+        unsigned doc_filter = 0;        // brt_doc_filter: typed cells with any of these dots go to the app
         uint64_t exit_key = UINT64_MAX;
         /* The cursor last reported (or set by the app), and whether the unsaved callback is muted
          * (while the app replaces the whole text, which clears the changed state unreported). */
@@ -905,12 +906,23 @@ struct BrtRuntime {
         try {
             if (!event) return false;
             std::array<uint32_t,5> raw{}; std::memcpy(raw.data(), event, 20);
-            if (raw[0] != 2 || (raw[1] != 1 && raw[1] != 255)) return false;
-            void *prompt; unsigned flags;
+            if ((raw[0] != 1 && raw[0] != 2) || (raw[1] != 1 && raw[1] != 255)) return false;
+            void *prompt; unsigned flags, filter;
             {
                 std::lock_guard<std::recursive_mutex> lock(ui_mutex);
                 if (closing || !(prompt = node->doc_prompt)) return false;
-                flags = node->doc_flags;
+                flags = node->doc_flags; filter = node->doc_filter;
+            }
+            if (raw[0] == 1) {
+                /* The app's key filter (brt_doc_filter): a typed cell with any of its dots is the
+                 * app's, as KEY with the cell, and is not typed. Only reported here: the app
+                 * decides on its own thread (it may insert the cell itself). */
+                uint32_t typed = raw[3] & ~0x10000u;
+                if (typed >= 0x2800 && typed <= 0x28ff && (typed & filter & 0xff)) {
+                    report({BRT_EVENT_KEY, node->id, 0, static_cast<int32_t>(typed)});
+                    return true;
+                }
+                return false;
             }
             bool editing = static_cast<unsigned char*>(prompt)[profile->edit_mode];
             for (const char *context : {"MultilineEditPrompt", "EditPrompt"}) {
@@ -3993,6 +4005,16 @@ extern "C" int brt_doc_position(BrtRuntime *self, uint32_t id, int *page, int *l
         if (page) *page = at[0];
         if (line) *line = at[1];
         if (column) *column = at[2];
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_filter(BrtRuntime *self, uint32_t id, unsigned dots) {
+    try {
+        error.clear(); if (!self || dots > 0xff) throw std::runtime_error("invalid document key filter");
+        self->check();
+        auto call = doc_call(self, id);
+        std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+        call.node->doc_filter = dots;
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }

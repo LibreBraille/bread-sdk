@@ -493,6 +493,11 @@ int bread_app_doc_position(BreadApp *,uint32_t screen,int *page,int *line,int *c
  * the word at the cursor, as the stock editors do) and returns its number; a number or position
  * already used is refused. bread_app_doc_bookmarks writes up to CAPACITY and returns the count. */
 typedef struct {int number; size_t position;} BreadBookmark;
+/* The document's key filter: a typed braille cell (U+2800 plus its dots) with any of DOTS (bit n-1
+ * for dot n: 0xC0 is dots 7 and 8; 0 none) is not typed but arrives as BREAD_EVENT_KEY with the
+ * cell as value. The app decides: refuse it with its own message, or type it itself
+ * (bread_app_doc_replace). */
+int bread_app_doc_filter(BreadApp *,uint32_t screen,unsigned dots);
 int bread_app_doc_bookmark(BreadApp *,uint32_t screen,int number,size_t position);
 int bread_app_doc_bookmark_go(BreadApp *,uint32_t screen,int number);
 int bread_app_doc_bookmark_remove(BreadApp *,uint32_t screen,int number);

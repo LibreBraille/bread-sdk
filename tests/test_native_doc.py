@@ -590,7 +590,21 @@ int main() {
         assert(brt_doc_replace(&rt, 70, "x", 1) == -1 && brt_doc_replace(&rt, 70, "\xe2\xa0\x81", 3) == 0);
         int keys_before = key_calls;
         uint32_t dot78[5] = {1, 1, 0, 0x128c1, 1};                  // dots 1, 7, 8, with the firmware's 0x10000 bit
-        assert(BrtRuntime::doc_key(native, dot78) && key_calls == keys_before + 1);   // the firmware's: typed
+        // No filter: the firmware's (it types the cell).
+        rt.events.clear();
+        assert(BrtRuntime::doc_key(native, dot78) && key_calls == keys_before + 1 && !events_of(rt, BRT_EVENT_KEY));
+        // The app's key filter: a typed cell with one of its dots is the app's, as KEY with the cell.
+        keys_before = key_calls;
+        assert(brt_doc_filter(&rt, 70, 0xc0) == 0 && doc->doc_filter == 0xc0);
+        assert(BrtRuntime::doc_key(native, dot78) && key_calls == keys_before);
+        assert(events_of(rt, BRT_EVENT_KEY) == 1 && rt.events.back().kind == BRT_EVENT_KEY && rt.events.back().container == 70 &&
+               rt.events.back().value == 0x28c1);
+        uint32_t plain[5] = {1, 1, 0, 0x2803, 1};
+        BrtRuntime::doc_key(native, plain);
+        assert(key_calls == keys_before + 1 && events_of(rt, BRT_EVENT_KEY) == 1);     // without those dots: typed
+        assert(brt_doc_filter(&rt, 70, 0x100) == -1 && std::string(brt_error()) == "invalid document key filter");
+        assert(brt_doc_filter(&rt, 70, 0) == 0);
+        rt.events.clear();
         assert(brt_doc_set_flags(&rt, 70, 0, BRT_DOC_BRAILLE) == 0 && use_table == 1);
         assert(brt_doc_set_text(&rt, 70, hello, 11, 0, SIZE_MAX) == 0);
         // BRF page layout and pagination.

@@ -257,6 +257,12 @@ int brt_doc_position(BrtRuntime *, uint32_t container, int *page, int *line, int
  * the firmware's order, and returns how many there are. brt_doc_set_bookmarks replaces them all
  * with COUNT given (numbers and positions unique, positions within the text). */
 typedef struct { int number; size_t position; } BrtBookmark;
+/* The document's key filter: a typed braille cell (U+2800 plus its dots) with any of DOTS (bit n-1
+ * for dot n; 0 none) is not typed but reported as BRT_EVENT_KEY with the cell as value, for the app
+ * to decide on: refuse it with its own message, or insert it (brt_doc_replace). The cell is only
+ * reported on the key thread; the app's decision is on its own. brt_set_keys still takes other
+ * keys by code. */
+int brt_doc_filter(BrtRuntime *, uint32_t container, unsigned dots);
 int brt_doc_bookmark(BrtRuntime *, uint32_t container, int number, size_t position);
 int brt_doc_bookmark_go(BrtRuntime *, uint32_t container, int number);
 int brt_doc_bookmark_remove(BrtRuntime *, uint32_t container, int number);
