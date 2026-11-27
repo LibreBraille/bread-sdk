@@ -690,13 +690,15 @@ static const char *const menu_labels[]={NULL,"Mess_CommandFileInfo","Mess_Comman
  "Mess_SelectEncoding","Mess_Close"};
 static const char *const sort_labels[]={"Mess_Name","Mess_Size","Mess_Date","Mess_FileType","Mess_Close"};
 /* The shortcuts as the stock editors' keymap (keymap_keypad.xml, context KeyPad) has them: the
- * braille chords (Space+dots is 0xF800|dots, Backspace dot 7), and the Mantis Q40's QWERTY keys
+ * braille chords (Space+dots is 0xF800|dots, Backspace dot 7; the NLS eReader adds its "fake space"
+ * bit 0x2000000 to the Backspace ones), and the Mantis Q40's QWERTY keys
  * as the firmware codes them (the Linux key code, Ctrl 0x8000, Shift 0x4000). The KeyPad keymap is
  * loaded only in the stock editor, so its codes are fixed here: Ctrl+I, F2, Ctrl+Shift+V, Ctrl+W,
  * Ctrl+D and Delete. They are taken before the firmware, which would read Ctrl+I and Ctrl+W as
  * first-letter navigation and leave the others unhandled. */
 static const struct {uint32_t code;int action;} shortcuts[]={
  {0xF80Au,M_INFO},{0xF857u,M_RENAME},{0xF827u,M_SORT},{0xF831u,M_WHERE},{0xF819u,M_DRIVE},{0xF876u,M_DELETE},
+ {0x200F857u,M_RENAME},{0x200F876u,M_DELETE},
  {0x8017u,M_INFO},{0x003Cu,M_RENAME},{0xC02Fu,M_SORT},{0x8011u,M_WHERE},{0x8020u,M_DRIVE},{0x006Fu,M_DELETE}};
 enum{SHORTCUTS=sizeof shortcuts/sizeof *shortcuts};
 static int managing(const BreadPicker *pk,const Browser *b){return (pk->flags&BREAD_PICK_MANAGE)&&b->id==pk->screen;}

@@ -792,11 +792,11 @@ static void managing_menu(void) {
     /* The shortcuts: the six chords and six QWERTY keys, less those the firmware binds globally. */
     fake_global_drive = 1;
     assert(bread_app_pick_file(app, 40, &r) == 0);
-    assert(fake_keys_of == 40 && fake_key_flags == 0 && fake_key_count == 10);
+    assert(fake_keys_of == 40 && fake_key_flags == 0 && fake_key_count == 12);
     for (size_t i = 0; i < fake_key_count; i++) assert(fake_keys[i] != 0xF819 && fake_keys[i] != 0x8020);
     assert(bread_app_pop(app, 40) == 0);
     fake_global_drive = 0;
-    assert(bread_app_pick_file(app, 40, &r) == 0 && fake_key_count == 12);
+    assert(bread_app_pick_file(app, 40, &r) == 0 && fake_key_count == 14);
     /* The menu: its rows in order, the cursor on info; close and Exit go back to the same row. */
     enter(app, "Beta"); back(app);
     menu(app); expect_rows(MENU, menu_rows);
@@ -1016,7 +1016,7 @@ static void renaming(void) {
     snprintf(want_to, sizeof want_to, "%s/sub2", dir); assert(!strcmp(to, want_to));
     expect_rows(40, "[" FOLDER "other]|" FOLDER "sub2|c.txt|Mess_GoToParent");
     /* A folder onto a name taken, or a file onto a folder: "folder already exists". */
-    focus(app, "sub2"); send(app, BRT_EVENT_KEY, 40, 0, 0xF857); type(app, "other", 1);
+    focus(app, "sub2"); send(app, BRT_EVENT_KEY, 40, 0, 0x200F857); type(app, "other", 1);
     dismiss(app, "Mess_FileFolderNameAlreadyExists"); expect_dialog("other");
     type(app, "x", 0); assert(fake_current == 40 && seen_count == 0);              /* cancel */
     mkdirs("userdata/documents/ren/f.txt");
@@ -1068,7 +1068,7 @@ static void deleting(void) {
     dismiss(app, "Mess_Canceled"); expect_rows(40, "[" FOLDER "full]|a.txt|b.txt|Mess_GoToParent");
     assert(seen_count == 0 && slurp("userdata/documents/del/b.txt"));
     /* Ok: deleted, BREAD_EVENT_FILE, "deleted" spoken, the first row. */
-    focus(app, "b.txt"); send(app, BRT_EVENT_KEY, 40, 0, 0xF876); assert(fake_current == QUESTION);
+    focus(app, "b.txt"); send(app, BRT_EVENT_KEY, 40, 0, 0x200F876); assert(fake_current == QUESTION);
     send(app, BRT_EVENT_ANSWERED, QUESTION, 0, 1);
     assert(seen_count == 1 && seen[0].kind == BREAD_EVENT_FILE && seen[0].row == BREAD_FILE_DELETED);
     char from[900], to[900], want[900]; snprintf(want, sizeof want, "%s/b.txt", dir);
