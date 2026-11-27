@@ -502,9 +502,9 @@ turn until the next poll has built it. Retry after the next `bread_app_poll`.
 Keys pressed during a call wait for it.
 
 Measured on the NLS eReader 3.1 emulator: setting 1 MB takes about 1.1 s,
-reading it about 0.1 s, moving the cursor to its middle about 0.17 s. Copy, cut
-and paste show the firmware's "copied" or "pasted" message and return only when
-it closes, about 5 s later; keys wait meanwhile. Save at the state change that
+reading it about 0.1 s, moving the cursor to its middle about 0.17 s.
+`BREAD_DOC_COPY`, `BREAD_DOC_CUT` and `BREAD_DOC_PASTE` return at once and say
+"copied", "cut" or "pasted" with a toast. Save at the state change that
 reports `focused == 0` (see [Saving state](#saving-state)).
 
 There is no override for the braille grade yet: the document shows the user's

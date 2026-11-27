@@ -125,6 +125,16 @@ extern "C" void fake_format(void *, bool) __asm__("_ZN10EditPrompt9formatBrfEb")
 extern "C" void fake_format(void *, bool) { ++formatted; }
 extern "C" void fake_cancel_format(void *) __asm__("_ZN10EditPrompt16cancelFormattingEv");
 extern "C" void fake_cancel_format(void *) { ++cancelled; }
+/* The firmware's toast (with a classic Label). */
+static int toasts, toast_sound;
+static std::string toast_text, label_text;
+static void delete_label(void *p) { ::operator delete(p); }
+static void *label_vtable[2] = {nullptr, reinterpret_cast<void*>(delete_label)};
+extern "C" void fake_label(void *, const std::string &) __asm__("_ZN5LabelC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
+extern "C" void fake_label(void *p, const std::string &text) { *static_cast<void***>(p) = label_vtable; label_text = text; }
+extern "C" void fake_toast(void *, const Shared *, int, int, int)
+    __asm__("_ZN7BaseApp12displayToastERKSt10shared_ptrI5LabelE12FeedbackTypeN13Notifications5QueueENS6_7LoggingE");
+extern "C" void fake_toast(void *, const Shared *, int sound, int, int) { ++toasts; toast_text = label_text; toast_sound = sound; }
 static std::vector<int> changed_calls;
 static int read_mode_calls, brackets_calls;
 extern "C" void fake_replace(void *, std::wstring, bool)
@@ -146,8 +156,11 @@ static int command_calls[13];
     extern "C" void fake_command##n(void *) { ++command_calls[n]; }
 COMMAND(1, "_ZN8Document11performFindEv") COMMAND(2, "_ZN8Document15performFindNextEv")
 COMMAND(3, "_ZN8Document19performFindPreviousEv") COMMAND(4, "_ZN8Document14performReplaceEv")
-COMMAND(5, "_ZN8Document11performCopyEv") COMMAND(6, "_ZN8Document10performCutEv")
-COMMAND(7, "_ZN8Document12performPasteEv") COMMAND(8, "_ZN8Document16performSelectAllEv")
+COMMAND(8, "_ZN8Document16performSelectAllEv")
+/* Copy, cut and paste: EditPrompt's own, on the prompt (the Document's would wait on a message). */
+static bool edit_result = true;
+#define EDIT(n, name) extern "C" bool fake_command##n(void *) __asm__(name);     extern "C" bool fake_command##n(void *p) { assert(p == prompt); ++command_calls[n]; return edit_result; }
+EDIT(5, "_ZN10EditPrompt11performCopyEv") EDIT(6, "_ZN10EditPrompt10performCutEv") EDIT(7, "_ZN10EditPrompt12performPasteEv")
 COMMAND(9, "_ZN8Document15handleSelectionEv") COMMAND(11, "_ZN8Document17performInsertDateEv")
 COMMAND(12, "_ZN8Document17performInsertTimeEv")
 static std::function<void()> &exit_function(void *doc) {
@@ -228,6 +241,7 @@ int main() {
     for (const auto &candidate : bread_native::profiles)
         assert(static_cast<size_t>(candidate.doc_words) <= BrtRuntime().doc_table.size());
     host = *nls31;
+    host.hwlabel = false;                       // classic labels: the toast's is a fake
     host.doc_bytes = 0x200; host.doc_prompt = 0xf8; host.doc_exit = 0x100; host.doc_read_mode = 0x130; host.doc_unsaved = 0x160;
     fake_doc_vtable[6] = reinterpret_cast<void*>(fake_d0);
     fake_doc_vtable[30] = reinterpret_cast<void*>(fake_focus);
@@ -430,6 +444,13 @@ int main() {
     rt.current = native;
     for (int command = BRT_DOC_FIND; command <= BRT_DOC_INSERT_TIME; ++command) assert(brt_doc_command(&rt, 70, command) == 0);
     for (int command = 1; command <= 12; ++command) assert(command == 10 || command_calls[command] == 1);
+    // Copy, cut and paste say so with a toast; nothing when the firmware did nothing.
+    assert(toasts == 3 && toast_text == "Mess_Pasted" && toast_sound == 0);
+    assert(brt_doc_command(&rt, 70, BRT_DOC_COPY) == 0 && toasts == 4 && toast_text == "Mess_Copied");
+    assert(brt_doc_command(&rt, 70, BRT_DOC_CUT) == 0 && toasts == 5 && toast_text == "Mess_Cut");
+    edit_result = false;
+    assert(brt_doc_command(&rt, 70, BRT_DOC_PASTE) == 0 && toasts == 5 && command_calls[7] == 2);
+    edit_result = true; toasts = 0;
     assert(brt_doc_command(&rt, 70, 0) == -1 && brt_doc_command(&rt, 70, 13) == -1);
     assert(rt.current == native);
     // Flags given at creation are applied as it is built.

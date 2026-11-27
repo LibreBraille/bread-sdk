@@ -3951,7 +3951,17 @@ extern "C" int brt_doc_command(BrtRuntime *self, uint32_t id, int command) {
         /* Find and replace open the firmware's dialog over the document. */
         if ((command == BRT_DOC_FIND || command == BRT_DOC_REPLACE) && !self->visible(*call.node))
             throw std::runtime_error("document is not showing");
-        symbol<void(*)(void*)>(self->libraries[0], doc_commands[command])(call.doc);
+        if (command == BRT_DOC_COPY || command == BRT_DOC_CUT || command == BRT_DOC_PASTE) {
+            /* MultilineEditPrompt::performCopy / performCut / performPaste (what the Document's
+             * calls reach) run EditPrompt's and then say so with BaseApp::showMessage, which waits
+             * on the calling thread until the message closes, about 5 s. Here EditPrompt's runs
+             * and the same message is a toast, so the app thread and the keys do not wait. */
+            static const char *const edits[][2] = {{"_ZN10EditPrompt11performCopyEv", "Mess_Copied"},
+                {"_ZN10EditPrompt10performCutEv", "Mess_Cut"}, {"_ZN10EditPrompt12performPasteEv", "Mess_Pasted"}};
+            auto edit = edits[command - BRT_DOC_COPY];
+            if (symbol<bool(*)(void*)>(self->libraries[0], edit[0])(call.prompt))
+                try { self->toast_now(edit[1], 0, 1, 0); } catch (...) {}
+        } else symbol<void(*)(void*)>(self->libraries[0], doc_commands[command])(call.doc);
         self->doc_settle(*call.node);
         void *now = self->current_container ? self->current_container(self->app) : nullptr;
         std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
