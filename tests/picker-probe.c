@@ -62,6 +62,22 @@ static void vectors(BreadApp *app) {
                          : bread_app_translate(app, plurals[i].id, 0, text, sizeof text);
         fprintf(stderr, "probe: translate %s %lu -> \"%s\"\n", plurals[i].id, plurals[i].n, n >= 0 ? text : "?");
     }
+    for (int braille = 0; braille < 2; braille++)
+        for (size_t i = 0; i < 16; i++) {
+            char id[128], name[128];
+            n = brt_file_encodings(native, braille, i, id, sizeof id, name, sizeof name);
+            fprintf(stderr, "probe: encoding %d %zu -> %d \"%s\" \"%s\"\n", braille, i, n, n == 1 ? id : "", n == 1 ? name : "");
+            if (n != 1) break;
+        }
+    /* fileUtil::isIgnoredPath(const std::string &): the string passed as {data, length, ...}. */
+    int (*ignored)(const void *) = (int (*)(const void *))dlsym(RTLD_DEFAULT, "_ZN8hwcommon8fileUtil13isIgnoredPathERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
+    static const char *const ignored_paths[] = {"/mnt/user/userdata/documents/.x/y", "/mnt/user/userdata/documents/~tmp",
+        "/mnt/user/userdata/documents/a~b", "/mnt/user/userdata/documents/a.txt", ".x", "~", "a/.b/c", "/mnt/user/userdata/documents/",
+        "x.", "/mnt/user/userdata/documents/ .x", "$RECYCLE.BIN", "lost+found"};
+    for (size_t i = 0; ignored && i < sizeof ignored_paths / sizeof *ignored_paths; i++) {
+        struct { const char *data; size_t length; char local[16]; } s = {ignored_paths[i], strlen(ignored_paths[i]), {0}};
+        fprintf(stderr, "probe: ignored \"%s\" firmware %d\n", ignored_paths[i], ignored(&s) & 1);
+    }
     fprintf(stderr, "probe: sort %d\n", bread_app_file_sort(app));
     static const char *const paths[] = {"/mnt/user/userdata/documents/a.txt", "/mnt/user/userdata/documents", "/mnt/usb", "/mnt/usb/sub", "/etc"};
     for (size_t i = 0; i < sizeof paths / sizeof *paths; i++) {
@@ -112,7 +128,7 @@ int main(void) {
                 if (e.row == 1) pick(app, 11, BREAD_PICK_OPEN, BREAD_PICK_MANAGE | BREAD_PICK_ENCODING);
                 else if (e.row == 2) pick(app, 12, BREAD_PICK_FOLDER, 0);
                 else if (e.row == 3) pick(app, 13, BREAD_PICK_SAVE, 0);
-                else if (e.row == 4) pick(app, 14, BREAD_PICK_OPEN, BREAD_PICK_MANAGE | BREAD_PICK_BRAILLE);
+                else if (e.row == 4) pick(app, 14, BREAD_PICK_OPEN, BREAD_PICK_MANAGE | BREAD_PICK_ENCODING | BREAD_PICK_BRAILLE);
                 else if (e.row == 5) vectors(app);
                 else if (e.row == 6) stopping = 1;
             } else if (e.kind == BREAD_EVENT_ANSWERED && e.screen >= 11 && e.screen <= 14) answered(app, &e);
