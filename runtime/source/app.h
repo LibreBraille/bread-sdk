@@ -447,9 +447,10 @@ const char *bread_app_error(void);
  *   READ_ONLY       the user cannot change the text (the app still can); the read-mode key is held
  *   BRAILLE         six-dot braille editing (the braille editor's mode): text is U+2800..U+283F
  *                   cells and line breaks, shown untranslated
+ *   COMPUTER        computer braille instead of the user's braille grade
  *   CONFIRM_DELETE  the firmware's delete confirmation (the stock "require confirmation")
  *   BRACKETS        the stock begin/end-of-text brackets */
-enum {BREAD_DOC_READ_ONLY=1,BREAD_DOC_BRAILLE=2,BREAD_DOC_CONFIRM_DELETE=8,BREAD_DOC_BRACKETS=16};
+enum {BREAD_DOC_READ_ONLY=1,BREAD_DOC_BRAILLE=2,BREAD_DOC_COMPUTER=4,BREAD_DOC_CONFIRM_DELETE=8,BREAD_DOC_BRACKETS=16};
 int bread_app_doc(BreadApp *,uint32_t screen,unsigned flags);
 /* Replace the whole text (SIZE bytes of UTF-8, no NUL), with the cursor at CURSOR and the display
  * starting at DISPLAY (SIZE_MAX: the cursor's line). Clears the changed state. */

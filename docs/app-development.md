@@ -481,7 +481,7 @@ bread_app_pop(app, 9);
 
 | Call | Purpose |
 | --- | --- |
-| `bread_app_doc` | Pushes a document. Flags: `BREAD_DOC_READ_ONLY`, `BREAD_DOC_BRAILLE` (six-dot cells, untranslated), `BREAD_DOC_CONFIRM_DELETE`, `BREAD_DOC_BRACKETS`. |
+| `bread_app_doc` | Pushes a document. Flags: `BREAD_DOC_READ_ONLY`, `BREAD_DOC_BRAILLE` (six-dot cells, untranslated), `BREAD_DOC_COMPUTER` (computer braille instead of the user's grade), `BREAD_DOC_CONFIRM_DELETE`, `BREAD_DOC_BRACKETS`. |
 | `bread_app_doc_set_text`, `bread_app_doc_text` | Replace or read the whole text, UTF-8. The text buffer is the caller's to `free()`. |
 | `bread_app_doc_state` | Length, cursor, selection, display window, changed, read-only, CRLF. Set `size` first. |
 | `bread_app_doc_set_cursor`, `bread_app_doc_select`, `bread_app_doc_replace` | Move the cursor and display, select, replace the selection. Positions are code points. |
@@ -508,8 +508,8 @@ reading it about 0.1 s, moving the cursor to its middle about 0.17 s.
 "copied", "cut" or "pasted" with a toast. Save at the state change that
 reports `focused == 0` (see [Saving state](#saving-state)).
 
-There is no override for the braille grade yet: the document shows the user's
-grade. NLS eReader 3.0.1 refuses documents.
+A document shows the user's braille grade, or computer braille with
+`BREAD_DOC_COMPUTER`. NLS eReader 3.0.1 refuses documents.
 
 ## Building
 

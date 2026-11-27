@@ -185,9 +185,10 @@ int brt_editor_text(BrtRuntime *, uint32_t container, char *buffer, size_t size)
  *   BRT_DOC_BRAILLE         six-dot braille, as the stock braille editor edits: the text is cells
  *                           U+2800..U+283F and control characters (line breaks, form feeds), shown
  *                           untranslated
+ *   BRT_DOC_COMPUTER        computer braille instead of the user's braille grade
  *   BRT_DOC_CONFIRM_DELETE  the firmware's delete confirmation (the stock "require confirmation")
  *   BRT_DOC_BRACKETS        the stock begin and end of text brackets */
-enum BrtDocFlags { BRT_DOC_READ_ONLY = 1, BRT_DOC_BRAILLE = 2, BRT_DOC_CONFIRM_DELETE = 8, BRT_DOC_BRACKETS = 16 };
+enum BrtDocFlags { BRT_DOC_READ_ONLY = 1, BRT_DOC_BRAILLE = 2, BRT_DOC_COMPUTER = 4, BRT_DOC_CONFIRM_DELETE = 8, BRT_DOC_BRACKETS = 16 };
 int brt_create_doc(BrtRuntime *, uint32_t container, uint32_t parent, unsigned flags);
 /* The brt_doc_* calls act at once (they are not queued), on the opening thread; a document
  * created in the same turn is built first, once no native callback is in flight, and until then

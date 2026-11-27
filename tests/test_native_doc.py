@@ -155,6 +155,14 @@ extern "C" void fake_brackets(void *, bool on) { ++brackets_calls; selection_shi
 static std::vector<std::string> where = {"Mess_Page", " ", "3", ", ", "Mess_Line", " ", "12", ", ", "Mess_Char", " ", "7"};
 extern "C" std::vector<std::string> fake_where(void *) __asm__("_ZN15EditableContent8whereAmIB5cxx11Ev");
 extern "C" std::vector<std::string> fake_where(void *content) { assert(content == editable); return where; }
+/* The braille grade override on the content: -1 none, else the grade; refreshes counted. */
+static int grade_override = -1, refreshes;
+extern "C" void fake_grade(void *, int) __asm__("_ZN11BaseContent23setBrailleGradeOverrideE12BrailleGrade");
+extern "C" void fake_grade(void *content, int grade) { assert(content == editable); grade_override = grade; }
+extern "C" void fake_grade_reset(void *) __asm__("_ZN11BaseContent25resetBrailleGradeOverrideEv");
+extern "C" void fake_grade_reset(void *content) { assert(content == editable); grade_override = -1; }
+extern "C" void fake_refresh(void *) __asm__("_ZN15EditableContent22refreshEditableContentEv");
+extern "C" void fake_refresh(void *content) { assert(content == editable); ++refreshes; }
 static int command_calls[13];
 #define COMMAND(n, name) extern "C" void fake_command##n(void *) __asm__(name); \
     extern "C" void fake_command##n(void *) { ++command_calls[n]; }
@@ -426,7 +434,12 @@ int main() {
            prompt[host.edit_readonly] == 1 && doc->doc_flags == BRT_DOC_READ_ONLY);
     assert(brt_doc_set_flags(&rt, 70, BRT_DOC_READ_ONLY, BRT_DOC_READ_ONLY) == 0 && read_mode_calls == 1);   // unchanged
     assert(brt_doc_replace(&rt, 70, "!", 1) == 0 && text_model == L"!h\u00e9y world" && prompt[host.edit_readonly] == 1);
-    for (unsigned bad : {4u, 32u, 0x80000000u})
+    // Computer braille: the content's grade override, then a refresh; off resets it.
+    assert(brt_doc_set_flags(&rt, 70, BRT_DOC_COMPUTER, BRT_DOC_COMPUTER) == 0 && grade_override == 0 && refreshes == 1 &&
+           (doc->doc_flags & BRT_DOC_COMPUTER));
+    assert(brt_doc_set_flags(&rt, 70, BRT_DOC_COMPUTER, BRT_DOC_COMPUTER) == 0 && refreshes == 1);   // unchanged
+    assert(brt_doc_set_flags(&rt, 70, 0, BRT_DOC_COMPUTER) == 0 && grade_override == -1 && refreshes == 2);
+    for (unsigned bad : {32u, 64u, 0x80000000u})
         assert(brt_doc_set_flags(&rt, 70, bad, bad) == -1 && std::string(brt_error()) == "invalid document flags");
     assert(brt_doc_set_flags(&rt, 70, 0, BRT_DOC_READ_ONLY) == 0 && read_mode_calls == 2 && !prompt[host.edit_readonly]);
     assert(brt_doc_set_flags(&rt, 70, BRT_DOC_CONFIRM_DELETE, BRT_DOC_CONFIRM_DELETE) == 0 && prompt[host.multiline_confirm] == 1);

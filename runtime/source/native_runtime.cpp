@@ -2313,7 +2313,7 @@ struct BrtRuntime {
         doc_callback(node);
         {
             DocMute mute(*this, *node);
-            doc_apply(*node, flags, doc_known);
+            doc_apply(*node, flags, (doc_known & ~BRT_DOC_COMPUTER) | (flags & BRT_DOC_COMPUTER));   // a new content has no override
         }
         doc_settle(*node);
         add_node(node);
@@ -2462,7 +2462,8 @@ struct BrtRuntime {
         doc_set_changed(node.native.get(), true);
     }
     /* The BrtDocFlags this runtime knows. */
-    static constexpr unsigned doc_known = BRT_DOC_READ_ONLY | BRT_DOC_BRAILLE | BRT_DOC_CONFIRM_DELETE | BRT_DOC_BRACKETS;
+    static constexpr unsigned doc_known = BRT_DOC_READ_ONLY | BRT_DOC_BRAILLE | BRT_DOC_COMPUTER | BRT_DOC_CONFIRM_DELETE |
+        BRT_DOC_BRACKETS;
     /* A six-dot document's text: C0 controls (line breaks, form feeds) and cells U+2800..U+283F. */
     static bool six_dot(const std::wstring &text) {
         for (wchar_t c : text) if (static_cast<uint32_t>(c) >= 0x20 && (c < 0x2800 || c > 0x283F)) return false;
@@ -2482,6 +2483,16 @@ struct BrtRuntime {
          * (EditPrompt::setUseBrailleTable(false), as the stock braille editor sets it). */
         if (mask & BRT_DOC_BRAILLE)
             symbol<void(*)(void*,bool)>(libraries[0], "_ZN10EditPrompt18setUseBrailleTableEb")(prompt, !(flags & BRT_DOC_BRAILLE));
+        /* Computer braille instead of the user's grade: BaseContent::setBrailleGradeOverride(0) on the
+         * prompt's EditableContent (BaseContent is its first base), which every later text keeps, or
+         * resetBrailleGradeOverride; then refreshEditableContent lays the shown text out again. */
+        if (mask & BRT_DOC_COMPUTER) {
+            void *content = doc_editable(prompt);
+            if (flags & BRT_DOC_COMPUTER)
+                symbol<void(*)(void*,int)>(RTLD_DEFAULT, "_ZN11BaseContent23setBrailleGradeOverrideE12BrailleGrade")(content, 0);
+            else symbol<void(*)(void*)>(RTLD_DEFAULT, "_ZN11BaseContent25resetBrailleGradeOverrideEv")(content);
+            symbol<void(*)(void*)>(RTLD_DEFAULT, "_ZN15EditableContent22refreshEditableContentEv")(content);
+        }
         if (mask & BRT_DOC_BRACKETS) {
             DocSpan was = doc_span(node);
             DocMute mute(*this, node);
