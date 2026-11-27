@@ -607,7 +607,7 @@ command is left to it.
 | --- | --- |
 | info | The name, path, type, size, date and attributes of the file or folder. |
 | rename | The value dialog with the full name. A name with no extension keeps the file's own. An illegal character is refused ("invalid character") rather than dropped, and a name taken asks "do you want to overwrite?" first; a folder there is refused. |
-| sort | Name, size, date or file type. It changes the file manager's own setting, shared with the stock file manager and editors (`bread_app_set_file_sort`). |
+| sort | Name, size, date or file type. It changes the file manager's own setting (`bread_app_set_file_sort`), shared with the stock editors on Braille Reader 2.6. |
 | where am i | The folder, as the stock editors show paths ("storage/documents/"). |
 | select drive | The storage list, to go to a medium's root. |
 | delete | After "confirm deletion?"; a folder goes with everything in it. |
@@ -638,7 +638,7 @@ These apply the firmware's rules without a picker.
 | --- | --- |
 | `bread_app_file_name` | Whether a file or folder name is acceptable, as the stock editors judge it: `BREAD_NAME_OK`, `BREAD_NAME_EMPTY`, `BREAD_NAME_INVALID_CHARACTER` (one of `: / \ \| ? * < > "`) or `BREAD_NAME_INVALID` (a reserved name such as "con" or "lpt1.txt", only dots, or no name before the extension). |
 | `bread_app_storage` | Storage medium `index`: 0 is internal storage (`/mnt/user/userdata`), then each medium mounted, with its root, its label (a message id such as `Mess_USB`, or the volume label) and `BREAD_PICKED_REMOVABLE` and `BREAD_PICKED_READ_ONLY`. 1, 0 past the last, -1. |
-| `bread_app_file_sort`, `bread_app_set_file_sort` | The file manager's sort order, `BREAD_SORT_NAME`, `_SIZE`, `_DATE` or `_TYPE`, shared with the stock file manager and editors. Setting it changes only that value in their settings file, atomically. |
+| `bread_app_file_sort`, `bread_app_set_file_sort` | The file manager's sort order, `BREAD_SORT_NAME`, `_SIZE`, `_DATE` or `_TYPE`, shared with the stock file manager and editors. Setting it changes only that value in their settings file, atomically. The NLS eReader 3.1 file manager keeps an order of its own and ignores it. |
 | `bread_app_file_alias` | A path as the stock editors show and speak it: "storage/documents/a.txt", "storage/documents/" for a folder, "usb" for a medium's root. |
 
 ## Building

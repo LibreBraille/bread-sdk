@@ -441,7 +441,8 @@ enum {BREAD_NAME_OK=0,BREAD_NAME_EMPTY=1,BREAD_NAME_INVALID_CHARACTER=2,BREAD_NA
 int bread_app_file_name(BreadApp *,const char *name);
 /* The shared file manager sort order, BREAD_SORT_*: what the stock file manager and editors list files
  * by (folders always come first, by name). bread_app_set_file_sort changes it for every application
- * that shares it, as the stock "sort" does: 0, or -1. */
+ * that shares it, as the stock "sort" does: 0, or -1. Braille Reader 2.6's editors share it; the NLS
+ * eReader 3.1 file manager keeps its own order and neither reads nor writes it. */
 enum {BREAD_SORT_NAME=0,BREAD_SORT_SIZE=1,BREAD_SORT_DATE=2,BREAD_SORT_TYPE=3};
 int bread_app_file_sort(BreadApp *);
 int bread_app_set_file_sort(BreadApp *,int order);
