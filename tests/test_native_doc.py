@@ -113,8 +113,10 @@ static int moved_to = -1;                           // where the firmware's next
 /* A key whose handler is slow (the firmware working, or waiting on the bus), for the gate. */
 static std::atomic<bool> key_started{false};
 static void slow_key(void *, const void *) { key_started = true; std::this_thread::sleep_for(std::chrono::milliseconds(700)); }
-/* Six-dot braille and BRF: the prompt's calls. */
-static int use_table = -1, brf_on = -1, brf_cells, brf_lines, formatted, cancelled;
+/* Six-dot braille and BRF: the prompt's calls, a toast (with a classic Label), Perkins emulation. */
+static int use_table = -1, brf_on = -1, brf_cells, brf_lines, formatted, cancelled, toasts, toast_sound;
+static std::string toast_text, label_text;
+static std::vector<int> perkins;
 extern "C" void fake_use_table(void *, bool) __asm__("_ZN10EditPrompt18setUseBrailleTableEb");
 extern "C" void fake_use_table(void *, bool on) { use_table = on; }
 extern "C" void fake_brf(void *, bool) __asm__("_ZN10EditPrompt16setBrfFormattingEb");
@@ -125,9 +127,6 @@ extern "C" void fake_format(void *, bool) __asm__("_ZN10EditPrompt9formatBrfEb")
 extern "C" void fake_format(void *, bool) { ++formatted; }
 extern "C" void fake_cancel_format(void *) __asm__("_ZN10EditPrompt16cancelFormattingEv");
 extern "C" void fake_cancel_format(void *) { ++cancelled; }
-/* The firmware's toast (with a classic Label). */
-static int toasts, toast_sound;
-static std::string toast_text, label_text;
 static void delete_label(void *p) { ::operator delete(p); }
 static void *label_vtable[2] = {nullptr, reinterpret_cast<void*>(delete_label)};
 extern "C" void fake_label(void *, const std::string &) __asm__("_ZN5LabelC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
@@ -135,7 +134,9 @@ extern "C" void fake_label(void *p, const std::string &text) { *static_cast<void
 extern "C" void fake_toast(void *, const Shared *, int, int, int)
     __asm__("_ZN7BaseApp12displayToastERKSt10shared_ptrI5LabelE12FeedbackTypeN13Notifications5QueueENS6_7LoggingE");
 extern "C" void fake_toast(void *, const Shared *, int sound, int, int) { ++toasts; toast_text = label_text; toast_sound = sound; }
-static unsigned char fake_app[0x200];
+static unsigned char fake_app[0x200], fake_proxy;
+extern "C" void fake_perkins(void *, const bool &) __asm__("_ZN8hwcommon21DBusActivityMngrProxy21forcePerkinsEmulationERKb");
+extern "C" void fake_perkins(void *proxy, const bool &on) { assert(proxy == &fake_proxy); perkins.push_back(on); }
 static std::vector<int> changed_calls;
 static int read_mode_calls, brackets_calls;
 extern "C" void fake_replace(void *, std::wstring, bool)
@@ -578,10 +579,13 @@ int main() {
     }
 
     // 13. Six-dot braille: untranslated cells and only cells and controls as text; typed cells are
-    // the firmware's.
+    // the firmware's unless the app filters them; Perkins emulation only as the app asks.
     {
+        void *proxy = &fake_proxy;
+        std::memcpy(fake_app + 0x100, &proxy, sizeof proxy);
+        rt.app = fake_app;
         rt.focused = true; rt.current = native;
-        assert(brt_doc_set_flags(&rt, 70, BRT_DOC_BRAILLE, BRT_DOC_BRAILLE) == 0 && use_table == 0);
+        assert(brt_doc_set_flags(&rt, 70, BRT_DOC_BRAILLE, BRT_DOC_BRAILLE) == 0 && use_table == 0 && perkins.empty());
         assert(brt_doc_set_text(&rt, 70, "a", 1, 0, SIZE_MAX) == -1 &&
                std::string(brt_error()).find("six-dot cells") != std::string::npos);
         const char cells[] = "\xe2\xa0\x93\n\xe2\xa0\xbf\x0c";   // dots 125, line break, 123456, form feed
@@ -590,9 +594,9 @@ int main() {
         assert(brt_doc_replace(&rt, 70, "x", 1) == -1 && brt_doc_replace(&rt, 70, "\xe2\xa0\x81", 3) == 0);
         int keys_before = key_calls;
         uint32_t dot78[5] = {1, 1, 0, 0x128c1, 1};                  // dots 1, 7, 8, with the firmware's 0x10000 bit
-        // No filter: the firmware's (it types the cell).
+        // No filter: the firmware's (it types the cell), with no notice of the runtime's.
         rt.events.clear();
-        assert(BrtRuntime::doc_key(native, dot78) && key_calls == keys_before + 1 && !events_of(rt, BRT_EVENT_KEY));
+        assert(BrtRuntime::doc_key(native, dot78) && key_calls == keys_before + 1 && !toasts && !events_of(rt, BRT_EVENT_KEY));
         // The app's key filter: a typed cell with one of its dots is the app's, as KEY with the cell.
         keys_before = key_calls;
         assert(brt_doc_filter(&rt, 70, 0xc0) == 0 && doc->doc_filter == 0xc0);
@@ -605,6 +609,22 @@ int main() {
         assert(brt_doc_filter(&rt, 70, 0x100) == -1 && std::string(brt_error()) == "invalid document key filter");
         assert(brt_doc_filter(&rt, 70, 0) == 0);
         rt.events.clear();
+        // Focus changes switch nothing by themselves.
+        {
+            std::lock_guard<std::recursive_mutex> lock(rt.ui_mutex);
+            rt.focused = false; rt.note_current(native);
+            rt.focused = true; rt.note_current(native);
+        }
+        assert(perkins.empty() && !rt.perkins_on);
+        // The app's own Perkins switch: told once each way; off again at close.
+        assert(brt_perkins(&rt, 1) == 0 && perkins == (std::vector<int>{1}));
+        assert(brt_perkins(&rt, 1) == 0 && perkins.size() == 1);
+        assert(brt_perkins(&rt, 0) == 0 && perkins == (std::vector<int>{1, 0}));
+        assert(brt_perkins(&rt, 1) == 0);
+        rt.sync_perkins(true);                                       // closing
+        assert(perkins.back() == 0 && !rt.perkins_on);
+        { std::lock_guard<std::recursive_mutex> lock(rt.ui_mutex); rt.perkins_asked = false; }
+        perkins.clear();
         assert(brt_doc_set_flags(&rt, 70, 0, BRT_DOC_BRAILLE) == 0 && use_table == 1);
         assert(brt_doc_set_text(&rt, 70, hello, 11, 0, SIZE_MAX) == 0);
         // BRF page layout and pagination.
@@ -622,7 +642,6 @@ int main() {
         where = {"Mess_Page", " ", "x", ", ", "Mess_Line", " ", "1", ", ", "Mess_Char", " ", "1"};
         assert(brt_doc_position(&rt, 70, &page, nullptr, nullptr) == -1 && std::string(brt_error()) == "unexpected position from the firmware");
         assert(brt_doc_position(&rt, 0, &page, &line, &column) == -1 && std::string(brt_error()) == "not a document");
-        rt.app = fake_app;
         // Bookmarks: the firmware's class, built once with the app; inserted at the word start or
         // a position, refused (before the firmware would show a message) when taken.
         assert(brt_doc_set_text(&rt, 70, hello, 11, 6, SIZE_MAX) == 0);

@@ -325,6 +325,10 @@ int bread_app_input_command(BreadApp *,const BrtInput *,const char *context,char
  * while the app is in the background (see brt_system_dialog): KIND BRT_SYSTEM_MESSAGE or
  * BRT_SYSTEM_QUESTION. A question's answer is BREAD_EVENT_SYSTEM with its ID as row. */
 int bread_app_system(BreadApp *,int kind,const BrtSystemDialog *,uint32_t *id);
+/* The firmware's six-key (Perkins) entry on a QWERTY keyboard: 1 on, 0 off, as the stock braille
+ * editor switches it. It applies to the whole device, so turn it off when the app loses focus
+ * (the state change with focused == 0); the runtime turns it off when the app closes. */
+int bread_app_perkins(BreadApp *,int on);
 int bread_app_system_close(BreadApp *,uint32_t id);
 int bread_app_add_toggle(BreadApp *,uint32_t screen,uint32_t id,const char *label,const char *on,const char *off,int initial);
 int bread_app_set_toggle(BreadApp *,uint32_t screen,uint32_t id,int state);
@@ -446,7 +450,8 @@ const char *bread_app_error(void);
  * FLAGS:
  *   READ_ONLY       the user cannot change the text (the app still can); the read-mode key is held
  *   BRAILLE         six-dot braille editing (the braille editor's mode): text is U+2800..U+283F
- *                   cells and line breaks, shown untranslated
+ *                   cells and line breaks, shown untranslated (refuse typed dots 7 and 8 with
+ *                   bread_app_doc_filter; six-key entry on QWERTY models is bread_app_perkins)
  *   COMPUTER        computer braille instead of the user's braille grade
  *   CONFIRM_DELETE  the firmware's delete confirmation (the stock "require confirmation")
  *   BRACKETS        the stock begin/end-of-text brackets */

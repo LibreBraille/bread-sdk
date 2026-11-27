@@ -184,7 +184,8 @@ int brt_editor_text(BrtRuntime *, uint32_t container, char *buffer, size_t size)
  *                           can, and the keymap's ReadingMode key, which would toggle it, is held
  *   BRT_DOC_BRAILLE         six-dot braille, as the stock braille editor edits: the text is cells
  *                           U+2800..U+283F and control characters (line breaks, form feeds), shown
- *                           untranslated
+ *                           untranslated (the app refuses typed dots 7 and 8 with brt_doc_filter,
+ *                           and turns six-key entry on with brt_perkins, if it wants them)
  *   BRT_DOC_COMPUTER        computer braille instead of the user's braille grade
  *   BRT_DOC_CONFIRM_DELETE  the firmware's delete confirmation (the stock "require confirmation")
  *   BRT_DOC_BRACKETS        the stock begin and end of text brackets */
@@ -342,6 +343,11 @@ int brt_poll_fds(BrtRuntime *, struct pollfd *fds, size_t cap, int *timeout_ms);
  * still queued there are dropped), BRT_TOAST_LOG sets logged. Applied at once (not queued). */
 enum BrtToastFlags { BRT_TOAST_FLUSH = 1, BRT_TOAST_LOG = 2 };
 int brt_toast(BrtRuntime *, const char *text, int feedback, unsigned flags);
+/* Six-key (Perkins) entry on a QWERTY keyboard: ON 1 turns the firmware's Perkins emulation on
+ * (the activity manager's forcePerkinsEmulation, as the stock braille editor uses it), 0 off. It
+ * applies to the whole device until turned off; the runtime turns it off when it closes. The app
+ * should turn it off when it loses focus. */
+int brt_perkins(BrtRuntime *, int on);
 /* ID (a firmware message id, see TEXT AND TRANSLATION) as the firmware shows it in braille
  * (SPEECH 0) or speaks it (SPEECH 1: a few ids have spoken wording, "U S B" for "usb"), in the
  * device's language, into BUFFER (SIZE bytes, NUL-terminated, truncated to fit). Returns the

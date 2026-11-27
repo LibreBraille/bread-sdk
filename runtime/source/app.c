@@ -728,6 +728,9 @@ int bread_app_doc_paginate(BreadApp *self,uint32_t screen,int paginate){
 int bread_app_doc_position(BreadApp *self,uint32_t screen,int *page,int *line,int *column){
  return self?failed(brt_doc_position(self->native,screen,page,line,column)):-1;
 }
+int bread_app_perkins(BreadApp *self,int on){
+ return self?failed(brt_perkins(self->native,on)):-1;
+}
 int bread_app_doc_filter(BreadApp *self,uint32_t screen,unsigned dots){
  return self?failed(brt_doc_filter(self->native,screen,dots)):-1;
 }

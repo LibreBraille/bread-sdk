@@ -456,6 +456,9 @@ struct BrtRuntime {
      * handler may itself wait on the bus that only the opening thread dispatches. Lock order: the
      * gate before ui_mutex; the document's callbacks never take it. */
     std::recursive_mutex doc_gate;
+    /* Six-key (Perkins) entry on a QWERTY keyboard: what the app asked for (brt_perkins) and what
+     * the activity manager was last told (ui_mutex). */
+    bool perkins_asked = false, perkins_on = false;
     /* The firmware's Bookmark (libBaseApp), built on first use: it holds only the BaseApp, through
      * which it shows its own messages; the bookmarks themselves are the class's, one list for the
      * process (opening thread, under the document gate). */
@@ -2502,6 +2505,27 @@ struct BrtRuntime {
         for (wchar_t c : text) if (static_cast<uint32_t>(c) >= 0x20 && (c < 0x2800 || c > 0x283F)) return false;
         return true;
     }
+    /* hwcommon::DBusActivityMngrProxy::forcePerkinsEmulation on the app's ActivityManager proxy
+     * (+0x100, as brt_start uses it), the call the stock editor's IPerkinsEmulationHandler makes:
+     * as the app asked (brt_perkins), and off at close (OFF). The runtime's PlatformBaseApp is not
+     * such a handler, so EditPrompt's own changePerkinsMode does nothing for it. Without the
+     * symbol, nothing. */
+    void sync_perkins(bool off) noexcept {
+        bool want;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            want = !off && perkins_asked;
+            if (want == perkins_on) return;
+            perkins_on = want;
+        }
+        try {
+            void *proxy = nullptr;
+            if (app) std::memcpy(&proxy, static_cast<char*>(app) + 0x100, sizeof proxy);
+            auto force = reinterpret_cast<void(*)(void*,const bool&)>(dlsym(libraries[2],
+                "_ZN8hwcommon21DBusActivityMngrProxy21forcePerkinsEmulationERKb"));
+            if (proxy && force) force(proxy, want);
+        } catch (...) {}
+    }
     /* Set the FLAGS bits that MASK names. READ_ONLY: Document::setReadMode (the document's flag and
      * the prompt's read-only byte). CONFIRM_DELETE: the prompt's delete-confirmation byte.
      * BRACKETS: MultilineEditPrompt::setDisplayBeginEndBrackets, which moves the content's
@@ -3025,6 +3049,7 @@ struct BrtRuntime {
         /* brt_try_close establishes no in-flight callback. Closing prevents
          * queued keys from entering native code. Container D1 reads its BaseApp
          * pointer, so destroy root while app is alive, without the SDK mutex. */
+        sync_perkins(true);
         if (app) symbol<void(*)(void*)>(libraries[0], "_ZN7BaseApp21unsetCurrentContainerEv")(app);
         /* Drop the SDK's own prompt references before the root, so live prompts are destroyed by
          * their Container and retired ones here, both while Container and app are alive. */
@@ -3722,6 +3747,22 @@ extern "C" int brt_toast(BrtRuntime *self, const char *text, int feedback, unsig
             throw std::runtime_error("invalid toast");
         self->check();
         self->toast_now(text, feedback, (flags & BRT_TOAST_FLUSH) ? 1 : 0, (flags & BRT_TOAST_LOG) ? 1 : 0);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+/* hwcommon::DBusActivityMngrProxy::forcePerkinsEmulation(on), on the app's ActivityManager proxy:
+ * the activity manager's forcePerkinsEmulation D-Bus method, which the stock editors call through
+ * their IPerkinsEmulationHandler. Turned off again when the runtime closes. */
+extern "C" int brt_perkins(BrtRuntime *self, int on) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid Perkins request");
+        self->check();
+        void *proxy = nullptr;
+        if (self->app) std::memcpy(&proxy, static_cast<char*>(self->app) + 0x100, sizeof proxy);
+        if (!proxy || !dlsym(self->libraries[2], "_ZN8hwcommon21DBusActivityMngrProxy21forcePerkinsEmulationERKb"))
+            throw std::runtime_error("Perkins emulation unavailable");
+        { std::lock_guard<std::recursive_mutex> lock(self->ui_mutex); self->perkins_asked = on != 0; }
+        self->sync_perkins(false);
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }

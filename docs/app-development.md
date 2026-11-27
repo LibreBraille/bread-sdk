@@ -481,7 +481,7 @@ bread_app_pop(app, 9);
 
 | Call | Purpose |
 | --- | --- |
-| `bread_app_doc` | Pushes a document. Flags: `BREAD_DOC_READ_ONLY`, `BREAD_DOC_BRAILLE` (six-dot cells, untranslated), `BREAD_DOC_COMPUTER` (computer braille instead of the user's grade), `BREAD_DOC_CONFIRM_DELETE`, `BREAD_DOC_BRACKETS`. |
+| `bread_app_doc` | Pushes a document. Flags: `BREAD_DOC_READ_ONLY`, `BREAD_DOC_BRAILLE` (six-dot cells, untranslated; refuse typed dots 7 and 8 with `bread_app_doc_filter`), `BREAD_DOC_COMPUTER` (computer braille instead of the user's grade), `BREAD_DOC_CONFIRM_DELETE`, `BREAD_DOC_BRACKETS`. |
 | `bread_app_doc_set_text`, `bread_app_doc_text` | Replace or read the whole text, UTF-8. The text buffer is the caller's to `free()`. |
 | `bread_app_doc_state` | Length, cursor, selection, display window, changed, read-only, CRLF. Set `size` first. |
 | `bread_app_doc_set_cursor`, `bread_app_doc_select`, `bread_app_doc_replace` | Move the cursor and display, select, replace the selection. Positions are code points. |
@@ -490,6 +490,7 @@ bread_app_pop(app, 9);
 | `bread_app_doc_brf`, `bread_app_doc_paginate` | BRF page layout, and the text paginated as it will be saved. |
 | `bread_app_doc_bookmark`, `bread_app_doc_bookmark_go`, `bread_app_doc_bookmark_remove`, `bread_app_doc_bookmarks`, `bread_app_doc_set_bookmarks` | The firmware's bookmarks, numbered 1 to 98: insert (at the start of the word at the cursor, as the stock editors do), go to, remove, list and replace them. The firmware keeps one list for the application, shared by its documents, and moves the positions as the text changes; it does not keep them for a file, so an application that wants them back sets them again. |
 | `bread_app_doc_filter` | Typed braille cells with any of the given dots arrive as `BREAD_EVENT_KEY` with the cell instead of being typed; the application refuses them with its own message or types them itself. |
+| `bread_app_perkins` | Turns the firmware's six-key (Perkins) entry on a QWERTY keyboard on or off, as the stock braille editor does. It applies to the whole device: turn it off when the application loses focus. The runtime turns it off when the application closes. |
 | `bread_app_doc_position` | The cursor's page, line and column in a braille document with a BRF page layout, as the firmware's "where am I" computes them. |
 
 Events: Exit is always `BREAD_EVENT_BACK` and the document stays on top until

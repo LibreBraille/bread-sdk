@@ -13,7 +13,7 @@ DOCUMENT_CALLS = ('brt_create_doc', 'bread_app_doc', 'brt_doc_set_text', 'brt_do
                   'bread_app_doc_brf', 'bread_app_doc_paginate', 'brt_doc_position', 'bread_app_doc_position', 'brt_doc_bookmark', 'brt_doc_bookmark_go', 'brt_doc_bookmark_remove',
                   'brt_doc_bookmarks', 'brt_doc_set_bookmarks', 'bread_app_doc_bookmark', 'bread_app_doc_bookmark_go',
                   'bread_app_doc_bookmark_remove', 'bread_app_doc_bookmarks', 'bread_app_doc_set_bookmarks', 'brt_doc_filter',
-                  'bread_app_doc_filter')
+                  'bread_app_doc_filter', 'brt_perkins', 'bread_app_perkins')
 
 
 def valid_library():
