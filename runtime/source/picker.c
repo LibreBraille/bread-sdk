@@ -372,8 +372,6 @@ static void form_media(BreadPicker *);
 static void edit_name(BreadPicker *);
 static int build_form(BreadPicker *);
 static void destination(BreadPicker *,const char *);
-/* Where the last OPEN picker of this process was left (SAVE's default destination). */
-static char last_open_folder[PATH_MAX];
 static char *dupe(const char *s){return s?strdup(s):NULL;}
 static int lower_compare(const char *a,const char *b){
  size_t n=strlen(a),m=strlen(b),k=n<m?n:m;
@@ -574,7 +572,6 @@ static int finish(BreadPicker *pk,int answer,const char *path,const char *name,B
  free(pk->chosen);pk->chosen=strdup(answer&&name?name:"");
  const char *left=pk->mode==BREAD_PICK_SAVE?pk->dest:b->at_list?"":b->dir;
  free(pk->left);pk->left=strdup(left);
- if(pk->mode==BREAD_PICK_OPEN)snprintf(last_open_folder,sizeof last_open_folder,"%s",left);
  pk->picked=(BreadPicked){sizeof(BreadPicked),0,(unsigned)bread_picker_sort(pk->p),0,0};
  if(answer&&pk->path){
   struct stat s;
@@ -656,9 +653,6 @@ void bread_picker_release(BreadPicker *pk){
  while(pk->layer_count){
   uint32_t id=pk->layers[pk->layer_count-1].id;
   (void)brt_close_container(pk->native,id);drop_layer(pk,id);
- }
- if(pk->open&&pk->mode==BREAD_PICK_OPEN&&!pk->answered){
-  Browser *b=&pk->browser;snprintf(last_open_folder,sizeof last_open_folder,"%s",b->at_list?"":b->dir);
  }
  if(pk->chooser){if(brt_destroy_container(pk->native,ID_CHOOSER)<0)fprintf(stderr,"bread picker: %s\n",brt_error());pk->chooser=0;}
  pk->open=0;free_browser(&pk->browser);
@@ -1076,11 +1070,11 @@ static void label_destination(BreadPicker *pk){
  if(brt_set_label(pk->native,pk->screen,FORM_FOLDER-1,alias?alias:pk->dest)<0)fprintf(stderr,"bread picker: %s\n",brt_error());
  free(alias);
 }
-/* The destination: FOLDER, else where the last OPEN picker was left, else the documents folder. */
+/* The destination: FOLDER, else the documents folder. */
 static void destination(BreadPicker *pk,const char *folder){
  Browser *b=&pk->browser;
  refresh_media(pk,b);
- snprintf(pk->dest,sizeof pk->dest,"%s",folder&&*folder?folder:*last_open_folder?last_open_folder:pk->p->documents);
+ snprintf(pk->dest,sizeof pk->dest,"%s",folder&&*folder?folder:pk->p->documents);
  size_t n=strlen(pk->dest);while(n>1&&pk->dest[n-1]=='/')pk->dest[--n]=0;
  struct stat s;
  if(medium_of(b->media,b->media_count,pk->dest)<0||file_stat(pk->dest,&s)||!S_ISDIR(s.st_mode))

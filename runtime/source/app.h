@@ -481,8 +481,8 @@ int bread_app_file_alias(BreadApp *,const char *path,char *buffer,size_t size);
  *             file last opened or saved, as the stock editors do. A START that is on no storage
  *             medium, or no longer exists, opens the documents folder instead.
  *   SELECT    the name to put the cursor on in START (NULL: the first row).
- *   FOLDER    SAVE's destination (NULL: the folder the last OPEN picker of this process was left
- *             in, or the documents folder).
+ *   FOLDER    SAVE's destination (NULL: the documents folder). Pass where the application last
+ *             browsed (an OPEN answer's BREAD_PICKED_FOLDER) to follow it, as the stock editors do.
  *   NAME      SAVE's initial name (NULL: empty). Pass the current name without its extension.
  *   EXTENSION SAVE: required, without the dot; appended unless the name already ends with it,
  *             ignoring case.

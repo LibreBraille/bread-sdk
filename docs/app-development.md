@@ -562,7 +562,7 @@ own `BreadPick`, and a larger one whose extra fields are not zero.
 | --- | --- |
 | `start` | The folder to open in, absolute, or NULL for the documents folder. Pass the folder of the file last opened or saved, as the stock editors do. A folder on no storage medium, or one that no longer exists, opens the documents folder instead. |
 | `select` | The name to put the cursor on in `start`. |
-| `folder` | `BREAD_PICK_SAVE`'s destination, or NULL: the folder the last Open picker of the process was left in, else the documents folder. |
+| `folder` | `BREAD_PICK_SAVE`'s destination, or NULL for the documents folder. The stock editors save where their browser was last left: pass an Open answer's `BREAD_PICKED_FOLDER` for that. |
 | `name` | `BREAD_PICK_SAVE`'s initial name, without extension. |
 | `extension` | `BREAD_PICK_SAVE`, required: the extension without the dot. It is appended unless the name already ends with it, ignoring case. |
 | `filter` | `BREAD_PICK_OPEN`: a NULL-terminated list of extensions without the dot, matched ignoring case; NULL admits every file. A name without extension is hidden whenever there is a filter. |

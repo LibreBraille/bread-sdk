@@ -1198,10 +1198,14 @@ static void saving(void) {
     s.extension = "a/b"; assert(bread_app_pick_file(app, 40, &s) == -1);
     no_fakes_left();
     s.extension = "txt";
-    /* The destination defaults to where the last OPEN picker was left. */
+    /* The destination is FOLDER, else the documents folder, wherever an OPEN picker was left. */
     BreadPick o = request(BREAD_PICK_OPEN); o.start = alpha;
     assert(bread_app_pick_file(app, 41, &o) == 0); enter(app, "in_alpha.txt"); poll_app(app);
     s.name = "note";
+    assert(bread_app_pick_file(app, 40, &s) == 0);
+    expect_rows(40, "[Mess_Filename=note]|Mess_Save|Mess_Cancel|Mess_ChangePath|storage/documents/");
+    assert(bread_app_pop(app, 40) == 0); poll_app(app);
+    s.folder = alpha;
     assert(bread_app_pick_file(app, 40, &s) == 0);
     assert(fake(40)->parent == BRT_NO_PARENT && fake(40)->can_back && fake_current == 40 && fake_editing == 1);
     expect_rows(40, "[Mess_Filename=note]|Mess_Save|Mess_Cancel|Mess_ChangePath|storage/documents/alpha/");
