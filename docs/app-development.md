@@ -599,9 +599,9 @@ With `BREAD_PICK_MANAGE`, the context-menu key on the browser opens the stock
 menu: info, rename, sort, where am i, select drive, delete and close (and
 "select encoding" with `BREAD_PICK_ENCODING`). The stock shortcut keys work
 from the list too: on a braille keyboard Space+I, Backspace+R, Space+V,
-Space+dots 1-5-6, Space+D and Backspace+dots 2-3-5-6; on a QWERTY keyboard the
-keys the firmware's `KeyPad` keymap gives those commands. A chord the firmware
-binds to a global command is left to it.
+Space+dots 1-5-6, Space+D and Backspace+dots 2-3-5-6; on a QWERTY keyboard Ctrl+I, F2,
+Ctrl+Shift+V, Ctrl+W, Ctrl+D and Delete. A key the firmware binds to a global
+command is left to it.
 
 | Row | What it does |
 | --- | --- |

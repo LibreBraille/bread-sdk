@@ -683,15 +683,19 @@ static const char *const menu_labels[]={NULL,"Mess_CommandFileInfo","Mess_Comman
  "Mess_CommandSortFileFolder","Mess_CommandWhereAmI","Mess_CommandSelectDrive","Mess_CommandDeleteFileFolder",
  "Mess_SelectEncoding","Mess_Close"};
 static const char *const sort_labels[]={"Mess_Name","Mess_Size","Mess_Date","Mess_FileType","Mess_Close"};
-/* The shortcuts as the stock editors' keymap (KeyPad context) has them: the braille chords
- * (Space+dots is 0xF800|dots, Backspace dot 7), and the command names a QWERTY key resolves to. */
-static const struct {uint32_t code;const char *command;int action;} shortcuts[]={
- {0xF80Au,"Info",M_INFO},{0xF857u,"Rename",M_RENAME},{0xF827u,"Sort",M_SORT},{0xF831u,"WhereAmI",M_WHERE},
- {0xF819u,"SelectDrive",M_DRIVE},{0xF876u,"Delete",M_DELETE}};
+/* The shortcuts as the stock editors' keymap (keymap_keypad.xml, context KeyPad) has them: the
+ * braille chords (Space+dots is 0xF800|dots, Backspace dot 7), and the Mantis Q40's QWERTY keys
+ * as the firmware codes them (the Linux key code, Ctrl 0x8000, Shift 0x4000). The KeyPad keymap is
+ * loaded only in the stock editor, so its codes are fixed here: Ctrl+I, F2, Ctrl+Shift+V, Ctrl+W,
+ * Ctrl+D and Delete. They are taken before the firmware, which would read Ctrl+I and Ctrl+W as
+ * first-letter navigation and leave the others unhandled. */
+static const struct {uint32_t code;int action;} shortcuts[]={
+ {0xF80Au,M_INFO},{0xF857u,M_RENAME},{0xF827u,M_SORT},{0xF831u,M_WHERE},{0xF819u,M_DRIVE},{0xF876u,M_DELETE},
+ {0x8017u,M_INFO},{0x003Cu,M_RENAME},{0xC02Fu,M_SORT},{0x8011u,M_WHERE},{0x8020u,M_DRIVE},{0x006Fu,M_DELETE}};
 enum{SHORTCUTS=sizeof shortcuts/sizeof *shortcuts};
 static int managing(const BreadPicker *pk,const Browser *b){return (pk->flags&BREAD_PICK_MANAGE)&&b->id==pk->screen;}
-/* The browser's keys: each chord the firmware gives no global meaning (so a global key is never
- * taken), and every key it leaves unhandled, for the QWERTY shortcuts. */
+/* The browser's keys: each shortcut the firmware gives no global meaning (so a global key is never
+ * taken). */
 static void take_keys(BreadPicker *pk,Browser *b){
  uint32_t codes[SHORTCUTS];size_t n=0;
  static const char *const globals[]={"PlatformBaseApp","BaseApp","baker"};
@@ -700,7 +704,7 @@ static void take_keys(BreadPicker *pk,Browser *b){
   for(size_t g=0;g<3&&free_key;g++)if(brt_key_command(pk->native,shortcuts[i].code,globals[g],name,sizeof name)==1)free_key=0;
   if(free_key)codes[n++]=shortcuts[i].code;
  }
- if(brt_set_keys(pk->native,b->id,codes,n,BRT_KEYS_UNHANDLED)<0)fprintf(stderr,"bread picker: %s\n",brt_error());
+ if(brt_set_keys(pk->native,b->id,codes,n,0)<0)fprintf(stderr,"bread picker: %s\n",brt_error());
 }
 static int menu_row(const BreadPicker *pk,int action){return action!=M_ENCODING||(pk->flags&BREAD_PICK_ENCODING);}
 static void open_menu(BreadPicker *pk,Browser *b){
@@ -771,10 +775,6 @@ static void relist(BreadPicker *pk,Browser *b,const char *select){
 }
 static int key(BreadPicker *pk,Browser *b,uint32_t code){
  for(size_t i=0;i<SHORTCUTS;i++)if(shortcuts[i].code==code)return act(pk,b,shortcuts[i].action);
- char name[96];
- if(brt_key_command(pk->native,code,"KeyPad",name,sizeof name)==1)
-  for(size_t i=0;i<SHORTCUTS;i++)if(!strcmp(name,shortcuts[i].command))return act(pk,b,shortcuts[i].action);
- if(brt_feedback(pk->native,8)<0)fprintf(stderr,"bread picker: %s\n",brt_error());  /* as the firmware would */
  return 0;
 }
 /* INFO: a list of status rows (name, path, type, size, modified, attributes), then "close". */

@@ -750,13 +750,11 @@ int brt_set_keys(BrtRuntime *r, uint32_t id, const uint32_t *codes, size_t count
     (void)r; assert(count <= 64 && fake(id)); memcpy(fake_keys, codes, count * sizeof *codes);
     fake_key_count = count; fake_key_flags = flags; fake_keys_of = id; return 0;
 }
-/* The keymaps: a QWERTY key 0x1234 is KeyPad's WhereAmI and 0x1235 its Sort; Space+D is bound
- * globally (baker) when FAKE_GLOBAL_DRIVE. */
+/* The keymaps: Space+D and Ctrl+D are bound globally (baker) when FAKE_GLOBAL_DRIVE. */
 static int fake_global_drive;
 int brt_key_command(BrtRuntime *r, uint32_t code, const char *context, char *out, size_t size) {
     (void)r; const char *name = NULL;
-    if (!strcmp(context, "KeyPad")) name = code == 0x1234 ? "WhereAmI" : code == 0x1235 ? "Sort" : NULL;
-    else if (!strcmp(context, "baker") && code == 0xF819 && fake_global_drive) name = "Something";
+    if (!strcmp(context, "baker") && (code == 0xF819 || code == 0x8020) && fake_global_drive) name = "Something";
     if (!name) return 0;
     snprintf(out, size, "%s", name); return 1;
 }
@@ -791,14 +789,14 @@ static void managing_menu(void) {
     char file[600]; snprintf(file, sizeof file, "%s/profile/filemanager_config.xml", root); platform.sort_file = file; unlink(file);
     platform.devices_changed = fake_devices_changed; fake_changed = 0;
     BreadPick r = request(BREAD_PICK_OPEN); r.flags = BREAD_PICK_MANAGE;
-    /* The shortcuts: the six chords (less one the firmware binds globally), and unhandled keys. */
+    /* The shortcuts: the six chords and six QWERTY keys, less those the firmware binds globally. */
     fake_global_drive = 1;
     assert(bread_app_pick_file(app, 40, &r) == 0);
-    assert(fake_keys_of == 40 && fake_key_flags == BRT_KEYS_UNHANDLED && fake_key_count == 5);
-    for (size_t i = 0; i < fake_key_count; i++) assert(fake_keys[i] != 0xF819);
+    assert(fake_keys_of == 40 && fake_key_flags == 0 && fake_key_count == 10);
+    for (size_t i = 0; i < fake_key_count; i++) assert(fake_keys[i] != 0xF819 && fake_keys[i] != 0x8020);
     assert(bread_app_pop(app, 40) == 0);
     fake_global_drive = 0;
-    assert(bread_app_pick_file(app, 40, &r) == 0 && fake_key_count == 6);
+    assert(bread_app_pick_file(app, 40, &r) == 0 && fake_key_count == 12);
     /* The menu: its rows in order, the cursor on info; close and Exit go back to the same row. */
     enter(app, "Beta"); back(app);
     menu(app); expect_rows(MENU, menu_rows);
@@ -833,13 +831,14 @@ static void managing_menu(void) {
     choose(app, DIALOG, "Mess_Close"); assert(bread_app_file_sort(app) == BREAD_SORT_SIZE && fake_current == 40);
     menu(app); choose(app, MENU, "Mess_CommandSortFileFolder"); send(app, BRT_EVENT_CLOSED, DIALOG, 0, 0);
     assert(bread_app_file_sort(app) == BREAD_SORT_SIZE && fake_current == 40);
-    /* The shortcuts: a chord, a QWERTY key KeyPad names, and any other key (the invalid sound). */
+    /* The shortcuts: a chord, the QWERTY keys (Ctrl+W where am i, Ctrl+Shift+V sort), and any other key
+     * (nothing: the firmware has it). */
     send(app, BRT_EVENT_KEY, 40, 0, 0xF827); expect_rows(DIALOG, "[Mess_Name]|Mess_Size|Mess_Date|Mess_FileType|Mess_Close");
     choose(app, DIALOG, "Mess_Name"); expect_rows(40, "[a.txt]|B.txt|c.brf|d.pdf|long.txt|zeta.doc|Mess_GoToParent");
-    send(app, BRT_EVENT_KEY, 40, 0, 0x1234); expect_message("storage/documents/sorts/");
+    send(app, BRT_EVENT_KEY, 40, 0, 0x8011); expect_message("storage/documents/sorts/");
     send(app, BRT_EVENT_CLOSED, MESSAGE, 0, 1);
-    send(app, BRT_EVENT_KEY, 40, 0, 0x1235); assert(fake_current == DIALOG); send(app, BRT_EVENT_CLOSED, DIALOG, 0, 0);
-    invalid = fake_feedback[8]; send(app, BRT_EVENT_KEY, 40, 0, 0x4321); assert(fake_feedback[8] == invalid + 1);
+    send(app, BRT_EVENT_KEY, 40, 0, 0xC02F); assert(fake_current == DIALOG); send(app, BRT_EVENT_CLOSED, DIALOG, 0, 0);
+    invalid = fake_feedback[8]; send(app, BRT_EVENT_KEY, 40, 0, 0x4321); assert(fake_feedback[8] == invalid && fake_current == 40);
     assert(seen_count == 0);
     /* Select drive: the storage list's rows, the cursor on the current medium; a choice lists its
      * root. It follows media coming and going while it shows. */
@@ -924,7 +923,7 @@ static void information(void) {
     send(app, BRT_EVENT_CLOSED, INFO, 0, 0);
     /* Without the firmware's date: mm/dd/yy hh:mm:ss am|pm, local time. */
     platform.date_time = NULL;
-    focus(app, "a.txt"); send(app, BRT_EVENT_KEY, 40, 0, 0xF80A);
+    focus(app, "a.txt"); send(app, BRT_EVENT_KEY, 40, 0, 0x8017);
     const char *date = fake(INFO)->labels[4];
     assert(!strncmp(date, "modified: ", 10) && strlen(date) == 30 && date[12] == '/' && date[15] == '/' &&
            date[21] == ':' && date[24] == ':' && (!strcmp(date + 28, "am") || !strcmp(date + 28, "pm")));
@@ -1011,7 +1010,7 @@ static void renaming(void) {
     /* No extension typed: the file keeps its own; a folder gets none. */
     focus(app, "B.txt"); send(app, BRT_EVENT_KEY, 40, 0, 0xF857); expect_dialog("B.txt");
     type(app, "c", 1); assert(seen_count == 1 && slurp("userdata/documents/ren/c.txt"));
-    focus(app, "sub"); send(app, BRT_EVENT_KEY, 40, 0, 0xF857); expect_dialog("sub");
+    focus(app, "sub"); send(app, BRT_EVENT_KEY, 40, 0, 0x003C); expect_dialog("sub");
     type(app, "sub2", 1);
     assert(seen_count == 1 && bread_app_file_change(app, 40, from, sizeof from, to, sizeof to) == BREAD_FILE_RENAMED);
     snprintf(want_to, sizeof want_to, "%s/sub2", dir); assert(!strcmp(to, want_to));
@@ -1042,7 +1041,7 @@ static void renaming(void) {
     platform.rename = NULL;
     /* On a read-only medium: "write protected", no dialog. */
     fake_devices = usb_xml;
-    send(app, BRT_EVENT_KEY, 40, 0, 0xF819); choose(app, DIALOG, "Mess_USB");
+    send(app, BRT_EVENT_KEY, 40, 0, 0x8020); choose(app, DIALOG, "Mess_USB");
     focus(app, "one.txt"); send(app, BRT_EVENT_KEY, 40, 0, 0xF857); dismiss(app, "Mess_ReadOnly");
     assert(fake_current == 40 && !fake(DIALOG));
     assert(bread_app_pop(app, 40) == 0); no_fakes_left();
@@ -1077,7 +1076,7 @@ static void deleting(void) {
     assert(!slurp("userdata/documents/del/b.txt") && !strcmp(fake_said, "deleted") && fake_current == 40);
     expect_rows(40, "[" FOLDER "full]|a.txt|Mess_GoToParent");
     /* A folder, with everything in it. */
-    focus(app, "full"); send(app, BRT_EVENT_KEY, 40, 0, 0xF876); send(app, BRT_EVENT_ANSWERED, QUESTION, 0, 1);
+    focus(app, "full"); send(app, BRT_EVENT_KEY, 40, 0, 0x006F); send(app, BRT_EVENT_ANSWERED, QUESTION, 0, 1);
     assert(seen_count == 1 && entries_in("userdata/documents/del") == 1);
     expect_rows(40, "[a.txt]|Mess_GoToParent");
     /* Failing: "write protected" for EROFS, else "error". */
