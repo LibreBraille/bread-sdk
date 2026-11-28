@@ -2119,7 +2119,7 @@ struct BrtRuntime {
         auto node = new_node(serial, id, ContainerKind::Editor, parent);
         node->native = make_container(label_text, parent_native(*node));
         if (!editor_table[2]) {
-            /* The whole vtable (its primary part and both secondary vtables), and no word past it. */
+            /* Copy the whole vtable, secondary vtables included, and no word past it. */
             if (profile->multiline_words < 20 || static_cast<size_t>(profile->multiline_words) > editor_table.size())
                 throw std::runtime_error("editor unavailable for this firmware profile");
             auto source = symbol<void**>(libraries[0], "_ZTV19MultilineEditPrompt");

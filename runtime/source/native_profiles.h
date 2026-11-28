@@ -106,7 +106,7 @@ struct Profile { const char *name; size_t app_bytes; const char *hash[4]; const 
      * 176 (D0 0x45818 only: no constructor call site on 3.0.1), AutoDismiss 240 (D0 0x6aa60). */
     size_t loading_bytes, dial_bytes, dismiss_bytes;
     /* PlatformBaseApp's primary vtable (see above). tests/test_runtime_profiles.py reads them by
-     * position, so later fields are appended after them. */
+     * position, so new fields go after them. */
     int primary_slots, focus_get_slot, focus_args_slot;
     /* SpeakableDocument, the stock editors' document view (0 = not characterized, so documents are
      * refused): SpeakableDocument : Document : Container, single inheritance. doc_bytes is its size
@@ -124,7 +124,7 @@ struct Profile { const char *name; size_t app_bytes; const char *hash[4]; const 
      * content_unsaved (the EditableContent copy of the unsaved callback, which is what fires it;
      * informational: +0xc0 / +0xa8). multiline_words: _ZTV19MultilineEditPrompt's symbol size in
      * words (3.1 110, 2.6 107: a 98 / 95-word primary part and two secondary vtables). NLS 3.0.1's
-     * document is not characterized: its doc fields are 0; multiline_words is its own vtable's. */
+     * document is not characterized, so its doc fields are 0; multiline_words is its own vtable's. */
     size_t doc_bytes, doc_prompt, doc_exit, doc_read_mode, doc_unsaved; int doc_words;
     size_t edit_readonly, edit_braille_table, multiline_confirm, content_unsaved; int multiline_words; };
 inline constexpr Profile profiles[] = {

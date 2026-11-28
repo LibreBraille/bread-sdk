@@ -1,9 +1,9 @@
-"""The editor's vtable copy (create_editor_now) without loading firmware libraries.
+"""Tests the editor's vtable copy (create_editor_now) without loading firmware libraries.
 
 The runtime copies MultilineEditPrompt's vtable to hook its key handler. It must copy the whole
-_ZTV symbol, as the profile records its size (multiline_words), and no word past it. Fake
-firmware symbols, exported with -rdynamic, stand in for the constructors: the vtable is followed
-by marker words that a copy past its end would pick up."""
+_ZTV symbol, whose size the profile records (multiline_words), and no word past it. Fake
+firmware symbols, exported with -rdynamic, stand in for the constructors. Marker words follow the
+fake vtable, so a copy that runs past its end picks them up."""
 from pathlib import Path
 import os
 import shutil
@@ -21,7 +21,7 @@ PROGRAM = r'''
 static void delete_object(void *p) { ::operator delete(p); }
 static int key_calls;
 static bool fake_editor_key(void *, const void *) { ++key_calls; return true; }
-/* The vtable: 107 words (2.6) as the profile says, then markers that are not part of it. */
+/* 107 vtable words (2.6, as the profile says), then markers past its end. */
 struct FakeVtable { void *words[107]; void *after[8]; };
 extern "C" FakeVtable fake_multiline __asm__("_ZTV19MultilineEditPrompt");
 FakeVtable fake_multiline;
@@ -57,7 +57,7 @@ int main() {
         assert(rt.editor_table[17] == reinterpret_cast<void*>(BrtRuntime::editor_key));
         assert(reinterpret_cast<void*>(rt.original_editor_key) == reinterpret_cast<void*>(fake_editor_key));
         for (size_t i = 107; i < rt.editor_table.size(); ++i) assert(!rt.editor_table[i]);   // nothing past it
-        /* A profile whose vtable would not fit the copy is refused, not overrun. */
+        /* A profile whose vtable is larger than editor_table is refused. */
         static bread_native::Profile wide = *classic;
         wide.multiline_words = static_cast<int>(rt.editor_table.size()) + 1;
         auto saved = rt.editor_table;   // the first editor still uses it

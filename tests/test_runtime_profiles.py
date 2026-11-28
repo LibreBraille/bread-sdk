@@ -47,7 +47,7 @@ def profiles():
                        r'\s*"\w+",([^}]*)\}')
     result = {}
     for match in entry.finditer(text):
-        # The three primary-vtable fields, which later fields follow.
+        # The primary-vtable fields, found by position since later fields follow them.
         values = match.group(6).split(',')[-len(FIELDS):]
         numbers = [int(value.strip(), 0) for value in values[PRIMARY:PRIMARY + 3]]
         result[match.group(1)] = (match.group(3), *numbers)
@@ -100,7 +100,7 @@ class ProfileTable(unittest.TestCase):
         two_six = table['braille-reader-2.6'][1]
         for field in ('doc_prompt', 'doc_exit', 'doc_read_mode', 'doc_unsaved'):
             self.assertEqual(three[field] - 8, two_six[field], field)
-        # NLS 3.0.1's document is not characterized: refused there.
+        # NLS 3.0.1's document is not characterized, so the runtime refuses documents there.
         nls = table['nls'][1]
         self.assertEqual([nls[field] for field in DOCUMENT if field != 'multiline_words'], [0] * (len(DOCUMENT) - 1))
         self.assertTrue(nls['multiline_words'])
