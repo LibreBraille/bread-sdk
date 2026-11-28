@@ -1,8 +1,8 @@
 """The file helpers and the file picker (picker.c, through app.c) over a fake native runtime.
 
 tests/app-picker-test.c compiles the real app.c, with picker.c built with BREAD_PICKER_TESTING,
-over fake brt_* calls and a fake platform over a real temporary directory tree: the firmware's
-rules fall back on picker.c's own, and a fake translator gives the English texts of the
+over fake brt_* calls and a fake platform over a real temporary directory tree. picker.c's own
+rules stand in for the firmware's, and a fake translator gives the English texts of the
 firmware's message ids. Native calls the cases never reach are left unresolved and abort."""
 from pathlib import Path
 import os

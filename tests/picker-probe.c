@@ -1,7 +1,7 @@
 /* picker-probe: the file picker on the reader, for emulator and device acceptance (not shipped).
  * A widget app whose root rows open each picker; everything it learns goes to standard error, one
  * "probe:" line each. "vectors" prints the firmware's own name rules and helpers next to the
- * runtime's built-in ones (docs: the file picker spec, 7.2). Run it as root with
+ * runtime's built-in ones. Run it as root with
  * /opt/bin/bread-app-run /path/picker-probe 2>/tmp/picker-probe.err; the service name is
  * com.humanware.app.pickerprobe. */
 #define _GNU_SOURCE

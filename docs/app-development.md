@@ -524,7 +524,7 @@ A document shows the user's braille grade, or computer braille with
 screens: their Open browser, their Save As form, their folder chooser and the
 browser's context menu. They are built from the reader's own rows, dialogs,
 choice lists and messages, so they look, sound and navigate like the stock
-editors'. The picker only chooses a path: the application opens, reads and
+editors'. The picker only chooses a path. The application opens, reads and
 writes the file itself.
 
 ```c
@@ -542,8 +542,8 @@ if (event.kind == BREAD_EVENT_ANSWERED && event.screen == 20 && event.value == 1
 ```
 
 The picker is pushed as the screen given, like any other screen. It reports
-nothing but its answer: `BREAD_EVENT_ANSWERED` with value 1 (chosen) or 0
-(cancelled), after which it is already popped. The answer stays readable until
+only its answer, `BREAD_EVENT_ANSWERED` with value 1 (chosen) or 0
+(cancelled), and has already been popped when the answer arrives. The answer stays readable until
 the next `bread_app_poll`, as a value dialog's does. `bread_app_pop` closes it
 without an answer. Only one picker can be open at a time, and it needs room for
 five more screens on the stack. Screen ids 0xFFFFFF00 to 0xFFFFFFFE are its own
@@ -562,7 +562,7 @@ own `BreadPick`, and a larger one whose extra fields are not zero.
 | --- | --- |
 | `start` | The folder to open in, absolute, or NULL for the documents folder. Pass the folder of the file last opened or saved, as the stock editors do. A folder on no storage medium, or one that no longer exists, opens the documents folder instead. |
 | `select` | The name to put the cursor on in `start`. |
-| `folder` | `BREAD_PICK_SAVE`'s destination, or NULL for the documents folder. The stock editors save where their browser was last left: pass an Open answer's `BREAD_PICKED_FOLDER` for that. |
+| `folder` | `BREAD_PICK_SAVE`'s destination, or NULL for the documents folder. The stock editors save where their browser was last left; to do the same, pass an Open answer's `BREAD_PICKED_FOLDER`. |
 | `name` | `BREAD_PICK_SAVE`'s initial name, without extension. |
 | `extension` | `BREAD_PICK_SAVE`, required: the extension without the dot. It is appended unless the name already ends with it, ignoring case. |
 | `filter` | `BREAD_PICK_OPEN`: a NULL-terminated list of extensions without the dot, matched ignoring case; NULL admits every file. A name without extension is hidden whenever there is a filter. |
@@ -622,12 +622,12 @@ can follow a renamed open document or mark a deleted one as having no file.
 
 ### Storage media
 
-The picker follows USB sticks and SD cards coming and going: the storage list
-and "select drive" are rebuilt, and a browser inside a medium that goes returns
-to the storage list, closing anything over it. A Save destination on it becomes
+When a USB stick or SD card comes or goes, the picker rebuilds the storage list
+and "select drive", and a browser inside a medium that goes returns to the
+storage list, closing anything over it. A Save destination on it becomes
 the documents folder, with "missing folder". A folder deleted under the browser
-is found when it is next listed: the browser goes up to the nearest folder that
-still exists, with "missing folder". When the application comes back into
+is found when it is next listed, and the browser goes up to the nearest folder
+that still exists, with "missing folder". When the application comes back into
 focus the browser lists its folder again.
 
 ### File helpers
