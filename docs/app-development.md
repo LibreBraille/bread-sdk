@@ -493,19 +493,19 @@ bread_app_pop(app, 9);
 | `bread_app_perkins` | Turns the firmware's six-key (Perkins) entry on a QWERTY keyboard on or off, as the stock braille editor does. It applies to the whole device: turn it off when the application loses focus. The runtime turns it off when the application closes. |
 | `bread_app_doc_position` | The cursor's page, line and column in a braille document with a BRF page layout, as the firmware's "where am I" computes them. |
 
-Events: Exit is always `BREAD_EVENT_BACK` and the document stays on top until
-the application pops it, so it can ask to save first. The context-menu key is
-`BREAD_EVENT_MENU` (row 0, the cursor as value). `BREAD_EVENT_CHANGED` reports
-each change of the unsaved state; `BREAD_EVENT_CURSOR` the cursor after a key
-moved it, coalesced.
+In a document, Exit is always `BREAD_EVENT_BACK` and the document stays on top
+until the application pops it, so it can ask to save first. The context-menu
+key is `BREAD_EVENT_MENU` (row 0, the cursor as value). `BREAD_EVENT_CHANGED`
+reports each change of the unsaved state. `BREAD_EVENT_CURSOR` reports the
+cursor after a key moved it, coalesced.
 
 Every `bread_app_doc_*` call is synchronous. The firmware's document takes no
-locks, so a call waits up to 250 ms for a key being handled and otherwise
-fails with "document busy"; it does the same for a document pushed in the same
-turn until the next poll has built it. Retry after the next `bread_app_poll`.
-Keys pressed during a call wait for it.
+locks, so a call waits up to 250 ms for a key being handled to finish, and
+fails with "document busy" if it does not. A call on a document pushed in the
+same turn also fails with "document busy" until the next poll has built it.
+Retry after the next `bread_app_poll`. Keys pressed during a call wait for it.
 
-Measured on the NLS eReader 3.1 emulator: setting 1 MB takes about 1.1 s,
+On the NLS eReader 3.1 emulator, setting 1 MB takes about 1.1 s,
 reading it about 0.1 s, moving the cursor to its middle about 0.17 s.
 `BREAD_DOC_COPY`, `BREAD_DOC_CUT` and `BREAD_DOC_PASTE` return at once and say
 "copied", "cut" or "pasted" with a toast. Save at the state change that

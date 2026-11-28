@@ -477,8 +477,8 @@ int brt_system_close(BrtRuntime *, uint32_t uid);
  * nothing in the firmware handles (no command of the container's, not Exit, none of the
  * firmware's global commands) goes to the app too, instead of the firmware's invalid-key sound.
  * Each arrives as BRT_EVENT_KEY. Not while a text field is being edited (its keys are typing).
- * It applies to lists, forms, dialogs, documents (both kinds) and wait screens, and not to surfaces
- * (brt_poll_input), editors or value dialogs.
+ * It applies to lists, forms, dialogs, documents (brt_create_document and brt_create_doc) and wait
+ * screens, and not to surfaces (brt_poll_input), editors or value dialogs.
  * brt_key_command looks up what CODE means in the firmware's keymap CONTEXT ("Container",
  * "BasicAction", "EditPrompt", "BaseBookshelf", "PlatformBaseApp", "BaseApp", "baker"...): 1 with
  * the command's name in OUT, 0 none, -1 error. */

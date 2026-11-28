@@ -4172,8 +4172,8 @@ extern "C" int brt_doc_command(BrtRuntime *self, uint32_t id, int command) {
         if (command == BRT_DOC_COPY || command == BRT_DOC_CUT || command == BRT_DOC_PASTE) {
             /* MultilineEditPrompt::performCopy / performCut / performPaste (what the Document's
              * calls reach) run EditPrompt's and then say so with BaseApp::showMessage, which waits
-             * on the calling thread until the message closes, about 5 s. Here EditPrompt's runs
-             * and the same message is a toast, so the app thread and the keys do not wait. */
+             * on the calling thread until the message closes, about 5 s. This runs EditPrompt's
+             * and shows the same message as a toast, so neither the app thread nor the keys wait. */
             static const char *const edits[][2] = {{"_ZN10EditPrompt11performCopyEv", "Mess_Copied"},
                 {"_ZN10EditPrompt10performCutEv", "Mess_Cut"}, {"_ZN10EditPrompt12performPasteEv", "Mess_Pasted"}};
             auto edit = edits[command - BRT_DOC_COPY];

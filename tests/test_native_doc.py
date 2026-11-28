@@ -669,7 +669,8 @@ int main() {
         assert(brt_doc_set_bookmarks(&rt, 70, twice, 2) == -1 && std::string(brt_error()) == "bookmarks repeat a number or a position");
         assert(brt_doc_set_bookmarks(&rt, 70, far, 1) == -1 && brt_doc_set_bookmarks(&rt, 70, zero, 1) == -1);
         assert(marks.size() == 2);                                         // a refused list changes nothing
-        // The app replacing text removes the bookmarks in it first, silently, not the document.
+        // When the app replaces text, the runtime removes the bookmarks in it first, silently, so the
+        // document does not.
         const BrtBookmark three[] = {{1, 2}, {2, 5}, {3, 8}};
         assert(brt_doc_set_bookmarks(&rt, 70, three, 3) == 0 && brt_doc_select(&rt, 70, 4, 8) == 0);
         assert(brt_doc_replace(&rt, 70, "\xe2\xa0\x81", 3) == 0 && marks.size() == 2 &&
@@ -723,8 +724,8 @@ class NativeDoc(unittest.TestCase):
             self.assertIn('native document tests passed', result.stdout)
 
     def test_document_under_thread_sanitizer(self):
-        # The same cases with ThreadSanitizer: the gate against a key thread, with no data race and
-        # no lock-order inversion between the gate and ui_mutex.
+        # The same cases under ThreadSanitizer, which checks the gate against a key thread for data
+        # races and for lock-order inversions between the gate and ui_mutex.
         flags = sanitizers.thread_flags()
         if not flags:
             self.skipTest('ThreadSanitizer unavailable')
