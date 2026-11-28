@@ -652,6 +652,8 @@ The rest of this section describes the package for building it another way.
   a form's widgets, `BREAD_EVENT_MENU` on a form, and a text field set while
   it is edited. Add `bread-menuext (>= 0.3-2)` to open with no name or service
   name.
+- Use `bread-app-runtime (>= 0.4-1)` for `bread_app_doc` and the other
+  `bread_app_doc_*` calls, `BREAD_EVENT_CHANGED` and `BREAD_EVENT_CURSOR`.
 - An application that must also run on an older runtime can look the calls up
   with `dlsym` and probe a flag with `bread_app_surface` or
   `bread_app_push_surface`, which refuse an unknown flag with -1.
