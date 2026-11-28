@@ -173,6 +173,102 @@ int brt_create_editor(BrtRuntime *, uint32_t container, uint32_t parent, const c
 /* The editor's text as of when it was last left (INITIAL before that), into BUFFER (SIZE bytes,
  * NUL-terminated, truncated to fit); returns its full length, like snprintf. */
 int brt_editor_text(BrtRuntime *, uint32_t container, char *buffer, size_t size);
+/* DOCUMENTS (bread-app-runtime 0.4-1). The firmware's document view (SpeakableDocument), as the
+ * stock text and braille editors show it: full screen, the user edits its text with the
+ * firmware's own keys (moves, selection, typing, find and replace, copy, cut and paste, routing,
+ * panning). It needs a PARENT, and is never closed by the firmware: Exit (also from inside the
+ * editor) is BRT_EVENT_EXIT, the context-menu key BRT_EVENT_MENU (row 0, the cursor as value), and
+ * the app closes or destroys it. brt_set_keys applies to it. FLAGS are BrtDocFlags. Refused on a
+ * firmware profile whose document is not characterized (NLS eReader 3.0.1).
+ *   BRT_DOC_READ_ONLY       the user cannot change the text (Document::setReadMode); the app still
+ *                           can, and the keymap's ReadingMode key, which would toggle it, is held
+ *   BRT_DOC_BRAILLE         six-dot braille, as the stock braille editor edits: the text is cells
+ *                           U+2800..U+283F and control characters (line breaks, form feeds), shown
+ *                           untranslated (the app refuses typed dots 7 and 8 with brt_doc_filter,
+ *                           and turns six-key entry on with brt_perkins, if it wants them)
+ *   BRT_DOC_COMPUTER        computer braille instead of the user's braille grade
+ *   BRT_DOC_CONFIRM_DELETE  the firmware's delete confirmation (the stock "require confirmation")
+ *   BRT_DOC_BRACKETS        the stock begin and end of text brackets */
+enum BrtDocFlags { BRT_DOC_READ_ONLY = 1, BRT_DOC_BRAILLE = 2, BRT_DOC_COMPUTER = 4, BRT_DOC_CONFIRM_DELETE = 8, BRT_DOC_BRACKETS = 16 };
+int brt_create_doc(BrtRuntime *, uint32_t container, uint32_t parent, unsigned flags);
+/* The brt_doc_* calls act at once (they are not queued), on the opening thread; a document
+ * created in the same turn is built first, once no native callback is in flight, and until then
+ * they fail with "document busy": retry after the next poll. The firmware's document takes no
+ * locks, so each call also waits for a key being handled to finish, for at most 250 ms, and fails
+ * with "document busy" after that; keys pressed during a call wait for it. Positions are code
+ * points.
+ * brt_doc_set_text replaces the whole text with SIZE bytes of UTF-8 (no NUL; refused unless valid),
+ * with the cursor at CURSOR and the display from DISPLAY (SIZE_MAX: the cursor's line), both
+ * clamped to the text; it clears the changed state. About 0.9 s per MB on the reader. */
+int brt_doc_set_text(BrtRuntime *, uint32_t container, const char *text, size_t size, size_t cursor, size_t display);
+/* The whole text as a new NUL-terminated UTF-8 buffer (free() it), its byte length in *SIZE (may be
+ * NULL); NULL on error. About 0.1 s per MB (emulator). */
+char *brt_doc_text(BrtRuntime *, uint32_t container, size_t *size);
+/* A document's state. SIZE is set by the caller to the size of the struct it has (fields are only
+ * ever appended; the call fills those that fit). LENGTH is the text's code points; the selection
+ * is empty (both its ends the cursor) when there is none; the display shows DISPLAY_START up to
+ * DISPLAY_END; CHANGED is the firmware's unsaved-document flag; READ_ONLY whether the user can
+ * change the text; CRLF whether the text last set had Windows line endings (the firmware keeps
+ * \n). */
+typedef struct { size_t size;
+    size_t length, cursor, selection_start, selection_end, display_start, display_end;
+    int changed, read_only, crlf; } BrtDocState;
+int brt_doc_state(BrtRuntime *, uint32_t container, BrtDocState *);
+/* Put the cursor at CURSOR (clamped to the text; the selection goes) and the display at DISPLAY;
+ * SIZE_MAX keeps either. */
+int brt_doc_set_cursor(BrtRuntime *, uint32_t container, size_t cursor, size_t display);
+/* Select START up to END (START <= END <= the length); START == END: no selection, the cursor
+ * there. The cursor goes to END. */
+int brt_doc_select(BrtRuntime *, uint32_t container, size_t start, size_t end);
+/* Replace the selection (or insert at the cursor) with SIZE bytes of UTF-8, also in a read-only
+ * document; the cursor is left at its start, and the changed state set. */
+int brt_doc_replace(BrtRuntime *, uint32_t container, const char *text, size_t size);
+/* Set or clear the changed state (after a save): BRT_EVENT_CHANGED reports it when it changes. */
+int brt_doc_set_changed(BrtRuntime *, uint32_t container, int changed);
+/* Set the BrtDocFlags in MASK to those in FLAGS. */
+int brt_doc_set_flags(BrtRuntime *, uint32_t container, unsigned flags, unsigned mask);
+/* A firmware editing command, as the stock editors' menus run them (Document::performFind and
+ * the others): FIND and REPLACE open the firmware's dialog over the document, so it must be
+ * showing; MARK starts or ends a selection at the cursor. */
+enum BrtDocCommand { BRT_DOC_FIND = 1, BRT_DOC_FIND_NEXT, BRT_DOC_FIND_PREVIOUS, BRT_DOC_REPLACE, BRT_DOC_COPY,
+    BRT_DOC_CUT, BRT_DOC_PASTE, BRT_DOC_SELECT_ALL, BRT_DOC_MARK, BRT_DOC_CANCEL_SELECTION, BRT_DOC_INSERT_DATE,
+    BRT_DOC_INSERT_TIME };
+int brt_doc_command(BrtRuntime *, uint32_t container, int command);
+/* BRF page layout (EditPrompt::setBrfFormatting / setBrfFormatLimits): CELLS 10..42 per line and
+ * LINES 4..30 per page, or 0, 0 for none. brt_doc_paginate 1 shows the text paginated as it will be
+ * saved (EditPrompt::formatBrf: line breaks and form feeds added; read it then for a BRF save), 0
+ * removes the pagination again (cancelFormatting). */
+int brt_doc_brf(BrtRuntime *, uint32_t container, int cells, int lines);
+int brt_doc_paginate(BrtRuntime *, uint32_t container, int paginate);
+/* Where the cursor is on the BRF page, as the firmware's own "where am I" computes it
+ * (EditableContent::whereAmI): *PAGE, *LINE on that page and *COLUMN on that line, each from 1 (any
+ * may be NULL). Only in a six-dot document with a BRF page layout; otherwise -1 with "no BRF page
+ * layout". */
+int brt_doc_position(BrtRuntime *, uint32_t container, int *page, int *line, int *column);
+/* Bookmarks, the firmware's own (its Bookmark class, as the stock editors use it): numbered 1..98,
+ * each at a position (code points). The firmware keeps one list for the app's process, which its
+ * documents share; the document moves the positions as its text changes, and removes a bookmark
+ * whose text is removed (saying so with its own message). The firmware does not keep them for a
+ * file: an app that wants them back reads them (brt_doc_bookmarks) and sets them again
+ * (brt_doc_set_bookmarks).
+ * brt_doc_bookmark inserts one numbered NUMBER (0: the lowest free) at POSITION (SIZE_MAX: the
+ * start of the word at the cursor, as the stock editors place it) and returns its number;
+ * refused if the number or the position already has one. brt_doc_bookmark_go puts the cursor at
+ * one; brt_doc_bookmark_remove removes one. brt_doc_bookmarks writes up to CAPACITY of them, in
+ * the firmware's order, and returns how many there are. brt_doc_set_bookmarks replaces them all
+ * with COUNT given (numbers and positions unique, positions within the text). */
+typedef struct { int number; size_t position; } BrtBookmark;
+/* The document's key filter: a typed braille cell (U+2800 plus its dots) with any of DOTS (bit n-1
+ * for dot n; 0 none) is not typed but reported as BRT_EVENT_KEY with the cell as value, for the app
+ * to decide on: refuse it with its own message, or insert it (brt_doc_replace). The cell is only
+ * reported on the key thread; the app's decision is on its own. brt_set_keys still takes other
+ * keys by code. */
+int brt_doc_filter(BrtRuntime *, uint32_t container, unsigned dots);
+int brt_doc_bookmark(BrtRuntime *, uint32_t container, int number, size_t position);
+int brt_doc_bookmark_go(BrtRuntime *, uint32_t container, int number);
+int brt_doc_bookmark_remove(BrtRuntime *, uint32_t container, int number);
+int brt_doc_bookmarks(BrtRuntime *, uint32_t container, BrtBookmark *, size_t capacity);
+int brt_doc_set_bookmarks(BrtRuntime *, uint32_t container, const BrtBookmark *, size_t count);
 /* The firmware's FormDialog: the widgets the app adds to it (brt_add_text, brt_add_toggle,
  * brt_add_choice, brt_add_status with its id, in order; not action rows), then a CONFIRM row and a
  * CANCEL row. Shown with a text field first, it opens editing it. Committing a field reports it
@@ -195,7 +291,8 @@ int brt_destroy_container(BrtRuntime *, uint32_t container);
  *   ACTIVATED  container, row: an action row, a toggle flip, a text-field commit, a choice change
  *   CLOSED     container, value BRT_CLOSED_BY_USER / BRT_CLOSED_BY_TIMEOUT: it closed to its parent
  *              by Exit, a dismissed message, or a message's timeout
- *   EXIT       container: Exit in a container without a parent (the firmware leaves it unhandled)
+ *   EXIT       container: Exit in a container without a parent (the firmware leaves it unhandled),
+ *              or in a document (brt_create_doc)
  *   ANSWERED   container, row, value: an askChoice dialog's chosen row id and its index, or a
  *              question's, value dialog's or form's answer (1 confirm, 0 cancel or Exit; row 0);
  *              it has closed to its parent
@@ -210,14 +307,18 @@ int brt_destroy_container(BrtRuntime *, uint32_t container);
  *              it has no rows; on a form's confirm or cancel row, row 0 and -1); not while a text
  *              field is being edited. The firmware has no general
  *              context menu of its own (its apps each build theirs): answer it with a menu, such
- *              as brt_create_ask_choice
+ *              as brt_create_ask_choice. In a document: row 0, with the cursor as value
  *   KEY        container, row, value: a key the container takes (brt_set_keys), with the focused
  *              row's id (0 when none, or not a list), and the key's code as value
  *   SYSTEM     BRT_NO_PARENT, row, value: a system question's answer (brt_system_dialog), its id
  *              as row, value 1, 0 or -1 (refused)
+ *   CHANGED    container, value: a document's unsaved state, 1 changed or 0 clean, on each change
+ *              (typing, paste, brt_doc_set_changed; not brt_doc_set_text, which clears it)
+ *   CURSOR     container, value: a document's cursor (code points, saturated at INT32_MAX) after a
+ *              key moved it; one queued per document, the latest
  * brt_poll returns only ACTIVATED rows and discards the other kinds; use one or the other. */
 enum BrtEventKind { BRT_EVENT_ACTIVATED = 1, BRT_EVENT_CLOSED, BRT_EVENT_EXIT, BRT_EVENT_ANSWERED,
-    BRT_EVENT_FOCUSED, BRT_EVENT_MENU, BRT_EVENT_KEY, BRT_EVENT_SYSTEM };
+    BRT_EVENT_FOCUSED, BRT_EVENT_MENU, BRT_EVENT_KEY, BRT_EVENT_SYSTEM, BRT_EVENT_CHANGED, BRT_EVENT_CURSOR };
 enum BrtCloseReason { BRT_CLOSED_BY_USER = 0, BRT_CLOSED_BY_TIMEOUT = 1 };
 typedef struct { enum BrtEventKind kind; uint32_t container; uint32_t row; int32_t value; } BrtEvent;
 int brt_poll_event(BrtRuntime *, int milliseconds, BrtEvent *);
@@ -242,6 +343,11 @@ int brt_poll_fds(BrtRuntime *, struct pollfd *fds, size_t cap, int *timeout_ms);
  * still queued there are dropped), BRT_TOAST_LOG sets logged. Applied at once (not queued). */
 enum BrtToastFlags { BRT_TOAST_FLUSH = 1, BRT_TOAST_LOG = 2 };
 int brt_toast(BrtRuntime *, const char *text, int feedback, unsigned flags);
+/* Six-key (Perkins) entry on a QWERTY keyboard: ON 1 turns the firmware's Perkins emulation on
+ * (the activity manager's forcePerkinsEmulation, as the stock braille editor uses it), 0 off. It
+ * applies to the whole device until turned off; the runtime turns it off when it closes. The app
+ * should turn it off when it loses focus. */
+int brt_perkins(BrtRuntime *, int on);
 /* ID (a firmware message id, see TEXT AND TRANSLATION) as the firmware shows it in braille
  * (SPEECH 0) or speaks it (SPEECH 1: a few ids have spoken wording, "U S B" for "usb"), in the
  * device's language, into BUFFER (SIZE bytes, NUL-terminated, truncated to fit). Returns the
@@ -371,8 +477,8 @@ int brt_system_close(BrtRuntime *, uint32_t uid);
  * nothing in the firmware handles (no command of the container's, not Exit, none of the
  * firmware's global commands) goes to the app too, instead of the firmware's invalid-key sound.
  * Each arrives as BRT_EVENT_KEY. Not while a text field is being edited (its keys are typing).
- * It applies to lists, forms, dialogs, documents and wait screens, and not to surfaces
- * (brt_poll_input), editors or value dialogs.
+ * It applies to lists, forms, dialogs, documents (brt_create_document and brt_create_doc) and wait
+ * screens, and not to surfaces (brt_poll_input), editors or value dialogs.
  * brt_key_command looks up what CODE means in the firmware's keymap CONTEXT ("Container",
  * "BasicAction", "EditPrompt", "BaseBookshelf", "PlatformBaseApp", "BaseApp", "baker"...): 1 with
  * the command's name in OUT, 0 none, -1 error. */

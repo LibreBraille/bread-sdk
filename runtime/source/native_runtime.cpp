@@ -25,6 +25,8 @@
 #include <vector>
 #include <pthread.h>
 #include <fcntl.h>
+#include <libintl.h>
+#include <list>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -281,6 +283,9 @@ struct BrtRuntime {
     std::array<void*,30> status_table{};    // >= profile->status_words (26 / 27)
     std::array<void*,30> diff_table{};      // >= profile->diff_words (3.1: 27)
     std::array<void*,56> document_table{};  // >= profile->document_words (53)
+    std::array<void*,50> doc_table{};       // >= profile->doc_words (48): SpeakableDocument's, focus and key hooked
+    bool (*original_doc_key)(void*,const void*) = nullptr;
+    void (*original_doc_focus)(void*) = nullptr;
     void (*status_focus)(void*) = nullptr;
     void (*diff_focus)(void*) = nullptr;
     bool (*original_document_key)(void*,const void*) = nullptr;
@@ -318,16 +323,18 @@ struct BrtRuntime {
      *   Editor    the firmware's MultilineEditPrompt full-screen: free multi-line text editing
      *   Form      the firmware's FormDialog: the app's rows and widgets, then confirm and cancel rows
      *   Surface   an empty Container whose keys and display the app takes while it is current
+     *   Doc       the firmware's SpeakableDocument (the stock editors' document view): the app's text,
+     *             edited by the user with the firmware's own keys; Exit is always the app's (EXIT)
      * Closing returns to the parent, as Container::close() does. The firmware does that itself on
      * Exit for a Container with a parent; the runtime does it when a dialog is answered or
      * dismissed. Closing does not destroy; the app does (brt_destroy_container). List, Surface,
      * Message, AskChoice and Editor are plain Containers sharing root_table, so keys, focus and
      * text-field commits reach the same hooks (the editor's MultilineEditPrompt has editor_table).
-     * Document and Wait have copies of their firmware vtables with the runtime's key hook (and,
-     * for Document, focus and paragraph hooks); Form has FormDialog's with root_table's hooks.
-     * Question and Value keep the firmware's vtables. serial names one instance (applications
-     * may reuse ids). */
-    enum class ContainerKind { List, Message, AskChoice, Question, Document, Wait, Value, Form, Editor, Surface };
+     * Document, Wait and Doc have copies of their firmware vtables with the runtime's key hook
+     * (and, for Document and Doc, focus hooks, for Document paragraph hooks too); Form has
+     * FormDialog's with root_table's hooks. Question and Value keep the firmware's vtables. serial
+     * names one instance (applications may reuse ids). */
+    enum class ContainerKind { List, Message, AskChoice, Question, Document, Wait, Value, Form, Editor, Surface, Doc };
     struct Container {
         uint64_t serial = 0; uint32_t id = 0; ContainerKind kind = ContainerKind::List;
         std::shared_ptr<Container> parent;
@@ -352,6 +359,18 @@ struct BrtRuntime {
                                         // root in surface mode while it is current)
         std::vector<uint32_t> keys;     // brt_set_keys: key codes taken before the firmware
         unsigned key_flags = 0;         // brt_set_keys: BrtKeyFlags
+        /* A Doc: its MultilineEditPrompt (the SpeakableDocument owns it), its BrtDocFlags, and the
+         * key during which its Exit was last reported (key_serial), so a key that reaches both the
+         * runtime's Exit check and the firmware's exit function is reported once. */
+        void *doc_prompt = nullptr;
+        size_t doc_offset = 0;          // a Doc: the content index of its text's first character (doc_calibrate)
+        unsigned doc_flags = 0;
+        unsigned doc_filter = 0;        // brt_doc_filter: typed cells with any of these dots go to the app
+        uint64_t exit_key = UINT64_MAX;
+        /* The cursor last reported (or set by the app), and whether the unsaved callback is muted
+         * (while the app replaces the whole text, which clears the changed state unreported). */
+        size_t last_cursor = 0;
+        bool doc_mute = false;
     };
     /* shared_ptr(new ...) not make_shared: the fused make_shared control block pulls in
      * std::_Sp_make_shared_tag::_S_eq@GLIBCXX_3.4.26, a symbol the device's libstdc++ 6.0.24 lacks
@@ -430,6 +449,22 @@ struct BrtRuntime {
     uint64_t surface_epoch = 0;
     std::mutex activated_mutex;
     std::recursive_mutex ui_mutex;
+    /* The document gate. The firmware's document content takes no locks, so the key thread holds
+     * this for the whole of each key (key(), the outermost frame of every key, routing and panning
+     * included), and the opening thread for each brt_doc_* call, which waits for it at most
+     * DOC_WAIT and then fails with "document busy". It is never waited for without a bound: a key
+     * handler may itself wait on the bus that only the opening thread dispatches. Lock order: the
+     * gate before ui_mutex; the document's callbacks never take it. */
+    std::recursive_mutex doc_gate;
+    /* Six-key (Perkins) entry on a QWERTY keyboard: what the app asked for (brt_perkins) and what
+     * the activity manager was last told (ui_mutex). */
+    bool perkins_asked = false, perkins_on = false;
+    /* The firmware's Bookmark (libBaseApp), built on first use: it holds only the BaseApp, through
+     * which it shows its own messages; the bookmarks themselves are the class's, one list for the
+     * process (opening thread, under the document gate). */
+    alignas(8) unsigned char bookmark_object[16]{};
+    bool bookmark_made = false;
+    static constexpr std::chrono::milliseconds DOC_WAIT{250};
     pthread_t creator_thread = pthread_self();
     bool running = false, async = false, closing = false, focused = false, root_current = false;
     bool surface_current = false;   // the current container is a surface (the root in surface mode, or a Surface)
@@ -701,7 +736,8 @@ struct BrtRuntime {
             if (self->closing) return;
             ++self->native_depth; ++self->generation;
         }
-        try { self->original_key(observer, event); }
+        /* In flight (native_depth) while it waits for the gate, so a close is deferred meanwhile. */
+        try { std::lock_guard<std::recursive_mutex> gate(self->doc_gate); self->original_key(observer, event); }
         catch (...) { self->finish_native(); throw; }
         self->finish_native();
     }
@@ -834,6 +870,121 @@ struct BrtRuntime {
         }
         catch (...) { finish_native(); throw; }
         finish_native(); return handled;
+    }
+    /* A Doc's key handler (SpeakableDocument::onKey, vtable word 33), on the key thread. Keys the
+     * app takes (brt_set_keys) go to it first. Exit and the context-menu key are the app's (see
+     * doc_command); everything else is the firmware's: moves, selection, typing, find and replace,
+     * routing and panning. Keys the firmware leaves go to the app with BRT_KEYS_UNHANDLED. Should
+     * the firmware close the document to its parent anyway (Container::close), it is put back and
+     * that is reported as Exit: the app alone closes a document. */
+    static bool doc_key(void *container, const void *event) {
+        auto self = instance; if (!self) return false;
+        std::shared_ptr<Container> node;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            if (self->closing) return false;
+            ++self->native_depth; ++self->generation; ++self->key_serial;
+            node = self->node_of_native(container);
+        }
+        bool handled = false;
+        try {
+            handled = node && (self->app_key(node, event, false) || self->doc_command(node, event));
+            if (!handled) {
+                handled = self->original_doc_key(container, event);
+                if (node) { self->doc_reopen(node, container); self->doc_moved(*node); }
+                if (!handled && node) handled = self->app_key(node, event, true);
+            }
+        }
+        catch (...) { self->finish_native(); throw; }
+        self->finish_native(); return handled;
+    }
+    /* Exit and the context-menu key in a Doc, before the firmware sees them. While the user edits,
+     * a key that the editing keymap (EditPrompt or MultilineEditPrompt) binds is the editor's,
+     * since an editing key can share its combination with Container's Exit (Dot 7 is BackSpace
+     * there); the editor's own Exit then reaches the exit function (doc_exited) through
+     * MultilineEditPrompt::performExit and Document::onDiscard. Otherwise Container's Exit would
+     * close the document (Container::close), so it is reported as EXIT here and goes no further.
+     * The context-menu key (as menu_key resolves it) is MENU, row 0, with the cursor as value. */
+    bool doc_command(const std::shared_ptr<Container> &node, const void *event) noexcept {
+        try {
+            if (!event) return false;
+            std::array<uint32_t,5> raw{}; std::memcpy(raw.data(), event, 20);
+            if ((raw[0] != 1 && raw[0] != 2) || (raw[1] != 1 && raw[1] != 255)) return false;
+            void *prompt; unsigned flags, filter;
+            {
+                std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+                if (closing || !(prompt = node->doc_prompt)) return false;
+                flags = node->doc_flags; filter = node->doc_filter;
+            }
+            if (raw[0] == 1) {
+                /* The app's key filter (brt_doc_filter): a typed cell with any of its dots is the
+                 * app's, as KEY with the cell, and is not typed. Only reported here: the app
+                 * decides on its own thread (it may insert the cell itself). */
+                uint32_t typed = raw[3] & ~0x10000u;
+                if (typed >= 0x2800 && typed <= 0x28ff && (typed & filter & 0xff)) {
+                    report({BRT_EVENT_KEY, node->id, 0, static_cast<int32_t>(typed)});
+                    return true;
+                }
+                return false;
+            }
+            bool editing = static_cast<unsigned char*>(prompt)[profile->edit_mode];
+            for (const char *context : {"MultilineEditPrompt", "EditPrompt"}) {
+                char name[96]{};
+                int bound = resolve(event, context, name, sizeof name);
+                /* The keymap's ReadingMode (Document::toggleReadMode) would let the user edit a
+                 * read-only document: held. */
+                if (bound > 0 && (flags & BRT_DOC_READ_ONLY) && !std::strcmp(name, "ReadingMode")) return true;
+                if (editing && bound != 0) return false;   // bound, or unknown: the editor's
+            }
+            if (is_exit(event)) { doc_exited(node); return true; }
+            char name[96]{};
+            if (resolve(event, "BaseBookshelf", name, sizeof name) < 0 ||
+                (std::strcmp(name, "ContextualMenu") && std::strcmp(name, "ContextMenu"))) return false;
+            int32_t cursor = doc_cursor(node->native.get());
+            report({BRT_EVENT_MENU, node->id, 0, cursor});
+            return true;
+        } catch (...) { return false; }
+    }
+    /* Document::getCursorPos, a code point index, saturated for an event's value. */
+    int32_t doc_cursor(void *doc) {
+        int at = symbol<int(*)(void*)>(libraries[0], "_ZN8Document12getCursorPosEv")(doc);
+        return at < 0 ? 0 : at;
+    }
+    /* Exit in a Doc, from doc_command or from the firmware's exit function (Document::onDiscard
+     * calls it instead of closing): reported as EXIT once per key. Key thread; never throws. */
+    void doc_exited(const std::shared_ptr<Container> &node) noexcept {
+        try {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (closing || node->exit_key == key_serial) return;
+            node->exit_key = key_serial;
+            report({BRT_EVENT_EXIT, node->id, 0, 0});
+        } catch (...) {}
+    }
+    /* After the firmware's key handler: if it closed the document to its parent, show the
+     * document again and report the Exit. */
+    void doc_reopen(const std::shared_ptr<Container> &node, void *container) noexcept {
+        try {
+            void *now = current_container ? current_container(app) : nullptr;
+            {
+                std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+                if (closing || !node->parent || now != node->parent->native.get() || now == container) return;
+            }
+            doc_exited(node);
+            set_current(*node);
+        } catch (...) {}
+    }
+    /* A Doc's Container::onFocus (word 30): shown, uncovered or refocused, it puts its editor back
+     * into edit mode (enable_editor), as the stock editors keep it. */
+    static void doc_focus(void *container) {
+        auto self = instance; if (!self) return;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            ++self->native_depth; ++self->generation; ++self->focus_epoch;
+            self->drop_inputs(); ++self->surface_epoch;
+        }
+        try { self->original_doc_focus(container); self->enable_editor(container); }
+        catch (...) { self->finish_native(); throw; }
+        self->finish_native();
     }
     /* The editor's MultilineEditPrompt::handleKeyCombination (vtable word 17), which receives the
      * key as a KeyCombinationEvent (what getCommand resolves). The editor is a full-screen text
@@ -979,8 +1130,8 @@ struct BrtRuntime {
         catch (abi::__forced_unwind &) { throw; }
         catch (...) { std::fputs("native host: onFocusGet failed\n", stderr); return true; }
     }
-    /* An editor container, when it gets focus, puts its MultilineEditPrompt into edit mode (the
-     * firmware's own editor does this on open), so it is ready to type into; it stays editing
+    /* An editor container or a Doc, when it gets focus, puts its MultilineEditPrompt into edit mode
+     * (the firmware's own editors do this on open), so it is ready to type into; it stays editing
      * until closed. Idempotent: skipped when already editing. */
     void enable_editor(void *container) {
         void *prompt = nullptr;
@@ -988,9 +1139,9 @@ struct BrtRuntime {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             if (closing) return;
             auto node = node_of_native(container);
-            if (!node || node->kind != ContainerKind::Editor || !node->editor) return;
-            if (static_cast<unsigned char*>(node->editor)[profile->edit_mode]) return;   // already editing
-            prompt = node->editor;
+            if (!node) return;
+            prompt = node->kind == ContainerKind::Editor ? node->editor : node->kind == ContainerKind::Doc ? node->doc_prompt : nullptr;
+            if (!prompt || static_cast<unsigned char*>(prompt)[profile->edit_mode]) return;   // already editing
         }
         symbol<void(*)(void*)>(libraries[0], "_ZN10EditPrompt14enableEditModeEv")(prompt);
     }
@@ -1078,24 +1229,25 @@ struct BrtRuntime {
         for (const auto &node : nodes) if (node->native.get() == current) return true;
         return false;
     }
-    /* Queue EVENT for brt_poll_event. A cursor move replaces the one still queued for the same
-     * container. Past 256 queued, the oldest superseded cursor move, else the oldest key, else this
-     * event if it is a key, is dropped (and counted and logged); anything else is kept, up to a
-     * hard 4096. */
+    /* Queue EVENT for brt_poll_event. A cursor move (a row's FOCUSED, a document's CURSOR) replaces
+     * the one of its kind still queued for the same container. Past 256 queued, the oldest
+     * superseded cursor move, else the oldest key, else this event if it is a key, is dropped (and
+     * counted and logged); anything else is kept, up to a hard 4096. */
+    static bool moves(const BrtEvent &event) { return event.kind == BRT_EVENT_FOCUSED || event.kind == BRT_EVENT_CURSOR; }
     void report(const BrtEvent &event) {
         /* Reported inside a firmware callback, the app is woken when the callback finishes
          * (finish_native): until then the firmware refuses its speech and sounds. */
         bool in_callback;
         { std::lock_guard<std::recursive_mutex> lock(ui_mutex); in_callback = native_depth || focus_transition; }
         std::lock_guard<std::mutex> lock(activated_mutex);
-        if (event.kind == BRT_EVENT_FOCUSED && !events.empty() && events.back().kind == BRT_EVENT_FOCUSED &&
+        if (moves(event) && !events.empty() && events.back().kind == event.kind &&
             events.back().container == event.container) { events.back() = event; return; }
         if (events.size() >= 256) {
             auto stale = [&](std::vector<BrtEvent>::iterator at) {
-                if (at->kind != BRT_EVENT_FOCUSED) return false;
-                if (event.kind == BRT_EVENT_FOCUSED && event.container == at->container) return true;
+                if (!moves(*at)) return false;
+                if (event.kind == at->kind && event.container == at->container) return true;
                 return std::any_of(at + 1, events.end(), [&](const BrtEvent &later) {
-                    return later.kind == BRT_EVENT_FOCUSED && later.container == at->container; });
+                    return later.kind == at->kind && later.container == at->container; });
             };
             auto old = events.end();
             for (auto at = events.begin(); at != events.end() && old == events.end(); ++at) if (stale(at)) old = at;
@@ -2145,6 +2297,269 @@ struct BrtRuntime {
         add_prompt(*node, node->editor_ref, []{});   // the sole row; nothing else recorded
         add_node(node);
     }
+    /* SpeakableDocument(label, parent), the stock editors' document view, as their file managers
+     * build it: Document(label, "", 0, 0, parent) builds the Container with the parent's BaseApp and
+     * a MultilineEditPrompt, its only row, and puts it in edit mode. The label is empty: a label and
+     * the edit bracket are part of the content's coordinates, as Keypad has them. Its vtable copy
+     * hooks onFocus and onKey. Exit is always the app's: its exit std::function, which
+     * Document::onDiscard calls instead of closing, reports it. The SpeakableDocument owns the
+     * prompt; its deleting destructor (word 6) frees both. */
+    void create_doc_now(uint64_t serial, uint32_t id, uint32_t parent, unsigned flags) {
+        if (!profile->doc_bytes) throw std::runtime_error("document unavailable for this firmware profile");
+        auto node = new_node(serial, id, ContainerKind::Doc, parent);
+        if (!doc_table[2]) {
+            if (profile->doc_words < 34 || static_cast<size_t>(profile->doc_words) > doc_table.size())
+                throw std::runtime_error("document unavailable for this firmware profile");
+            auto source = symbol<void**>(libraries[0], "_ZTV17SpeakableDocument");
+            std::copy(source, source + profile->doc_words, doc_table.begin());
+            original_doc_key = reinterpret_cast<bool(*)(void*,const void*)>(doc_table[33]);
+            doc_table[33] = reinterpret_cast<void*>(doc_key);
+            original_doc_focus = reinterpret_cast<void(*)(void*)>(doc_table[30]);
+            doc_table[30] = reinterpret_cast<void*>(doc_focus);
+        }
+        void *p = ::operator new(profile->doc_bytes);
+        try {
+            symbol<void*(*)(void*,const std::string&,void*)>(libraries[0],
+                "_ZN17SpeakableDocumentC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEP9Container")
+                (p, std::string(), parent_native(*node));
+        }
+        catch (...) { ::operator delete(p); throw; }
+        *static_cast<void***>(p) = doc_table.data() + 2;
+        node->native = Shared(p, [](void *v){ dispose(v, 4); });
+        auto base = static_cast<char*>(p);
+        node->doc_prompt = *reinterpret_cast<void**>(base + profile->doc_prompt);
+        if (!node->doc_prompt) throw std::runtime_error("document has no editor");
+        std::weak_ptr<Container> owner = node;
+        *reinterpret_cast<std::function<void()>*>(base + profile->doc_exit) =
+            [this, owner] { if (auto doc = owner.lock()) doc_exited(doc); };
+        doc_callback(node);
+        {
+            DocMute mute(*this, *node);
+            doc_apply(*node, flags, (doc_known & ~BRT_DOC_COMPUTER) | (flags & BRT_DOC_COMPUTER));   // a new content has no override
+        }
+        doc_settle(*node);
+        add_node(node);
+    }
+    /* Strict UTF-8 (no overlong forms, surrogates, code points past U+10FFFF or NUL) as wide text,
+     * one wchar_t per code point, as the firmware's content holds it. False if TEXT is not that. */
+    static bool wide(const char *text, size_t size, std::wstring &out) {
+        out.clear(); out.reserve(size);
+        auto bytes = reinterpret_cast<const unsigned char*>(text);
+        for (size_t i = 0; i < size;) {
+            unsigned c = bytes[i], n = c < 0x80 ? 0 : (c & 0xe0) == 0xc0 ? 1 : (c & 0xf0) == 0xe0 ? 2 : (c & 0xf8) == 0xf0 ? 3 : 4;
+            if (n == 4 || !c || size - i <= n) return false;
+            uint32_t value = n ? c & (0x3f >> n) : c;
+            for (unsigned k = 1; k <= n; ++k) {
+                if ((bytes[i + k] & 0xc0) != 0x80) return false;
+                value = value << 6 | (bytes[i + k] & 0x3f);
+            }
+            static const uint32_t least[] = {0, 0x80, 0x800, 0x10000};
+            if (value < least[n] || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF)) return false;
+            out += static_cast<wchar_t>(value); i += n + 1;
+        }
+        return true;
+    }
+    /* Document::getDocumentContent: the whole text, one wchar_t per code point (about 8 ms per MB). */
+    std::wstring doc_content(void *doc) {
+        return symbol<std::wstring(*)(void*)>(libraries[0], "_ZN8Document18getDocumentContentB5cxx11Ev")(doc);
+    }
+    /* Document::setDocumentContent(utf8): EditPrompt::setValue, the cursor at 0 and the changed flag
+     * cleared (about 0.9 s per MB). Then the cursor at CURSOR and the display at DISPLAY, or at the
+     * cursor's line for SIZE_MAX, both clamped to LENGTH, the text's code points. */
+    void doc_set_text(void *doc, const std::string &text, size_t length, size_t cursor, size_t display) {
+        symbol<bool(*)(void*,const std::string&)>(libraries[0],
+            "_ZN8Document18setDocumentContentERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")(doc, text);
+        if (!cursor && display == SIZE_MAX) return;     // where setDocumentContent leaves them
+        doc_position(doc, std::min(cursor, length), display == SIZE_MAX ? SIZE_MAX : std::min(display, length));
+    }
+    /* Document::setDisplayPos(display, cursor), code point indices; SIZE_MAX (UINT_MAX to the
+     * firmware) leaves either as it is. The firmware clamps the cursor to the text, makes it an
+     * empty selection, and moves the display window to DISPLAY or around the cursor. */
+    void doc_position(void *doc, size_t cursor, size_t display) {
+        auto at = [](size_t v) { return v == SIZE_MAX ? UINT_MAX : static_cast<unsigned>(std::min<size_t>(v, UINT_MAX - 1)); };
+        symbol<void(*)(void*,unsigned,unsigned)>(libraries[0], "_ZN8Document13setDisplayPosEjj")(doc, at(display), at(cursor));
+    }
+    /* EditPrompt::getContent: the prompt's EditableContent (libBrailleDisplay), which holds the
+     * selection. */
+    void *doc_editable(void *prompt) {
+        return symbol<void*(*)(void*)>(libraries[0], "_ZN10EditPrompt10getContentEv")(prompt);
+    }
+    /* EditPrompt::setSelection(start, end), code point indices; the cursor goes to END. */
+    void doc_select(void *prompt, size_t start, size_t end) {
+        auto at = [](size_t v) { return static_cast<unsigned>(std::min<size_t>(v, UINT_MAX - 1)); };
+        symbol<void(*)(void*,unsigned,unsigned)>(libraries[0], "_ZN10EditPrompt12setSelectionEjj")(prompt, at(start), at(end));
+    }
+    /* The cursor and the selection, in code points. EditableContent::getSelStart / getSelEnd count
+     * content indices, which the label and the edit bracket shift by the node's doc_offset; with no
+     * selection both are the cursor. */
+    struct DocSpan { size_t start, end, cursor; };
+    DocSpan doc_span(const Container &node) {
+        size_t cursor = static_cast<size_t>(doc_cursor(node.native.get()));
+        void *content = doc_editable(node.doc_prompt);
+        if (!symbol<bool(*)(void*)>(RTLD_DEFAULT, "_ZN15EditableContent12hasSelectionEv")(content)) return {cursor, cursor, cursor};
+        auto value = [&](unsigned at) { return at > node.doc_offset ? at - node.doc_offset : 0; };
+        size_t start = value(symbol<unsigned(*)(void*)>(RTLD_DEFAULT, "_ZN15EditableContent11getSelStartEv")(content));
+        size_t end = value(symbol<unsigned(*)(void*)>(RTLD_DEFAULT, "_ZN15EditableContent9getSelEndEv")(content));
+        if (start > end) std::swap(start, end);
+        return {start, end, cursor};
+    }
+    /* Document::setUnsavedDocumentCallback: the firmware's unsaved-document flag, which its
+     * EditableContent sets on each edit and calls back only when the flag changes, on the thread
+     * that changed it (the key thread for typing, the opening thread for the app's calls), is
+     * reported as CHANGED. It only reports: it never calls the app or waits, and takes no gate. */
+    void doc_callback(const std::shared_ptr<Container> &node) {
+        std::weak_ptr<Container> owner = node;
+        symbol<void(*)(void*,const std::function<void(bool)>&)>(libraries[0], "_ZN8Document26setUnsavedDocumentCallbackERKSt8functionIFvbEE")
+            (node->native.get(), std::function<void(bool)>([this, owner](bool changed) { doc_changed(owner, changed); }));
+    }
+    void doc_changed(const std::weak_ptr<Container> &owner, bool changed) noexcept {
+        try {
+            auto node = owner.lock();
+            if (!node) return;
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (closing || node->doc_mute) return;
+            report({BRT_EVENT_CHANGED, node->id, 0, changed ? 1 : 0});
+        } catch (...) {}
+    }
+    /* The unsaved callback muted for a scope. */
+    struct DocMute {
+        BrtRuntime &self; Container &node;
+        DocMute(BrtRuntime &s, Container &n) : self(s), node(n) { std::lock_guard<std::recursive_mutex> lock(self.ui_mutex); node.doc_mute = true; }
+        ~DocMute() { std::lock_guard<std::recursive_mutex> lock(self.ui_mutex); node.doc_mute = false; }
+    };
+    /* After a key (on the key thread, once the firmware has handled it): the cursor, if it moved, is
+     * reported as CURSOR (saturated at INT32_MAX), one queued per document. */
+    void doc_moved(Container &node) noexcept {
+        try {
+            int32_t at = doc_cursor(node.native.get());
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (closing || static_cast<size_t>(at) == node.last_cursor) return;
+            node.last_cursor = static_cast<size_t>(at);
+            report({BRT_EVENT_CURSOR, node.id, 0, at});
+        } catch (...) {}
+    }
+    /* After an app call that moved the cursor: noted, not reported (the app knows). */
+    void doc_settle(Container &node) {
+        int32_t at = doc_cursor(node.native.get());
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        node.last_cursor = static_cast<size_t>(at);
+    }
+    /* Measure doc_offset: select the first character of a text and read where the content puts
+     * it (1 with the empty label: the edit bracket). An empty document is given "ab" for it and
+     * emptied again; otherwise the cursor and the selection WAS (read before whatever moved the
+     * offset) and the display are put back. */
+    void doc_calibrate(Container &node, const DocSpan &was) {
+        void *doc = node.native.get();
+        auto start = [&] { return symbol<unsigned(*)(void*)>(RTLD_DEFAULT, "_ZN15EditableContent11getSelStartEv")(doc_editable(node.doc_prompt)); };
+        if (doc_content(doc).empty()) {
+            doc_set_text(doc, "ab", 2, 0, SIZE_MAX);
+            doc_select(node.doc_prompt, 0, 1);
+            node.doc_offset = start();
+            doc_set_text(doc, std::string(), 0, 0, SIZE_MAX);
+            return;
+        }
+        size_t display = symbol<unsigned(*)(void*)>(libraries[0], "_ZN8Document18getDisplayStartPosEv")(doc);
+        doc_select(node.doc_prompt, 0, 1);
+        node.doc_offset = start();
+        if (was.start != was.end) { doc_select(node.doc_prompt, was.start, was.end); doc_position(doc, SIZE_MAX, display); return; }
+        symbol<void(*)(void*)>(libraries[0], "_ZN8Document15cancelSelectionEv")(doc);
+        doc_position(doc, was.cursor, display);
+    }
+    /* Document::setIsChanged: the firmware's unsaved-document flag (its callback fires on a change). */
+    void doc_set_changed(void *doc, bool changed) {
+        symbol<void(*)(void*,bool)>(libraries[0], "_ZN8Document12setIsChangedEb")(doc, changed);
+    }
+    /* EditPrompt::replaceSelectionWithText(text, false): TEXT replaces the selection, or goes in at
+     * the cursor, and the cursor is left at its start. The firmware refuses it in read-only mode,
+     * which binds the user and not the app, so the byte is cleared for the call. It sets changed. */
+    void doc_replace(Container &node, const std::wstring &text) {
+        auto prompt = static_cast<unsigned char*>(node.doc_prompt);
+        /* The firmware's bookmarks in the replaced text go first, silently (Bookmark::removeBookmark).
+         * Left to the document, MultilineEditPrompt::onRemove would remove them itself and say so
+         * with BaseApp::showMessage, which waits about 5 s on this thread; on 2.6 the edit then
+         * throws (std::string::replace, from the message's text) though the text was replaced. */
+        DocSpan span = doc_span(node);
+        if (span.start != span.end) {
+            struct Entry { int number, position; };
+            auto list = reinterpret_cast<std::list<Entry>(*)()>(dlsym(libraries[0], "_ZN8Bookmark12getBookmarksB5cxx11Ev"));
+            auto remove = reinterpret_cast<bool(*)(int)>(dlsym(libraries[0], "_ZN8Bookmark14removeBookmarkEi"));
+            if (list && remove)
+                for (const auto &entry : list())
+                    if (entry.position >= 0 && static_cast<size_t>(entry.position) >= span.start &&
+                        static_cast<size_t>(entry.position) < span.end) remove(entry.number);
+        }
+        unsigned char held = prompt[profile->edit_readonly];
+        prompt[profile->edit_readonly] = 0;
+        try {
+            symbol<void(*)(void*,std::wstring,bool)>(libraries[0],
+                "_ZN10EditPrompt24replaceSelectionWithTextENSt7__cxx1112basic_stringIwSt11char_traitsIwESaIwEEEb")(prompt, text, false);
+        } catch (...) { prompt[profile->edit_readonly] = held; throw; }
+        prompt[profile->edit_readonly] = held;
+        doc_set_changed(node.native.get(), true);
+    }
+    /* The BrtDocFlags this runtime knows. */
+    static constexpr unsigned doc_known = BRT_DOC_READ_ONLY | BRT_DOC_BRAILLE | BRT_DOC_COMPUTER | BRT_DOC_CONFIRM_DELETE |
+        BRT_DOC_BRACKETS;
+    /* A six-dot document's text: C0 controls (line breaks, form feeds) and cells U+2800..U+283F. */
+    static bool six_dot(const std::wstring &text) {
+        for (wchar_t c : text) if (static_cast<uint32_t>(c) >= 0x20 && (c < 0x2800 || c > 0x283F)) return false;
+        return true;
+    }
+    /* hwcommon::DBusActivityMngrProxy::forcePerkinsEmulation on the app's ActivityManager proxy
+     * (+0x100, as brt_start uses it), the call the stock editor's IPerkinsEmulationHandler makes:
+     * as the app asked (brt_perkins), and off at close (OFF). The runtime's PlatformBaseApp is not
+     * such a handler, so EditPrompt's own changePerkinsMode does nothing for it. Without the
+     * symbol, nothing. */
+    void sync_perkins(bool off) noexcept {
+        bool want;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            want = !off && perkins_asked;
+            if (want == perkins_on) return;
+            perkins_on = want;
+        }
+        try {
+            void *proxy = nullptr;
+            if (app) std::memcpy(&proxy, static_cast<char*>(app) + 0x100, sizeof proxy);
+            auto force = reinterpret_cast<void(*)(void*,const bool&)>(dlsym(libraries[2],
+                "_ZN8hwcommon21DBusActivityMngrProxy21forcePerkinsEmulationERKb"));
+            if (proxy && force) force(proxy, want);
+        } catch (...) {}
+    }
+    /* Set the FLAGS bits that MASK names. READ_ONLY: Document::setReadMode (the document's flag and
+     * the prompt's read-only byte). CONFIRM_DELETE: the prompt's delete-confirmation byte.
+     * BRACKETS: MultilineEditPrompt::setDisplayBeginEndBrackets, which moves the content's
+     * coordinates, so the selection offset is measured again. */
+    void doc_apply(Container &node, unsigned flags, unsigned mask) {
+        void *doc = node.native.get();
+        auto prompt = static_cast<unsigned char*>(node.doc_prompt);
+        if (mask & BRT_DOC_READ_ONLY)
+            symbol<void(*)(void*,bool)>(libraries[0], "_ZN8Document11setReadModeEb")(doc, flags & BRT_DOC_READ_ONLY);
+        if (mask & BRT_DOC_CONFIRM_DELETE) prompt[profile->multiline_confirm] = (flags & BRT_DOC_CONFIRM_DELETE) ? 1 : 0;
+        /* Six-dot braille: the content shows code points as raw cells, untranslated
+         * (EditPrompt::setUseBrailleTable(false), as the stock braille editor sets it). */
+        if (mask & BRT_DOC_BRAILLE)
+            symbol<void(*)(void*,bool)>(libraries[0], "_ZN10EditPrompt18setUseBrailleTableEb")(prompt, !(flags & BRT_DOC_BRAILLE));
+        /* Computer braille instead of the user's grade: BaseContent::setBrailleGradeOverride(0) on the
+         * prompt's EditableContent (BaseContent is its first base), which every later text keeps, or
+         * resetBrailleGradeOverride; then refreshEditableContent lays the shown text out again. */
+        if (mask & BRT_DOC_COMPUTER) {
+            void *content = doc_editable(prompt);
+            if (flags & BRT_DOC_COMPUTER)
+                symbol<void(*)(void*,int)>(RTLD_DEFAULT, "_ZN11BaseContent23setBrailleGradeOverrideE12BrailleGrade")(content, 0);
+            else symbol<void(*)(void*)>(RTLD_DEFAULT, "_ZN11BaseContent25resetBrailleGradeOverrideEv")(content);
+            symbol<void(*)(void*)>(RTLD_DEFAULT, "_ZN15EditableContent22refreshEditableContentEv")(content);
+        }
+        if (mask & BRT_DOC_BRACKETS) {
+            DocSpan was = doc_span(node);
+            DocMute mute(*this, node);
+            symbol<void(*)(void*,bool)>(libraries[0], "_ZN19MultilineEditPrompt26setDisplayBeginEndBracketsEb")
+                (prompt, flags & BRT_DOC_BRACKETS);
+            doc_calibrate(node, was);
+        }
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        node.doc_flags = (node.doc_flags & ~mask) | (flags & mask);
+    }
     /* EnterValueContainer(parent, app, label, initial, confirm, cancel, forced braille, the
      * EditPromptBuilder's options...). A Container whose rows are the field (built by
      * EditPromptBuilder, so the device's own text input), a confirm row and a cancel row. Confirming
@@ -2634,6 +3049,7 @@ struct BrtRuntime {
         /* brt_try_close establishes no in-flight callback. Closing prevents
          * queued keys from entering native code. Container D1 reads its BaseApp
          * pointer, so destroy root while app is alive, without the SDK mutex. */
+        sync_perkins(true);
         if (app) symbol<void(*)(void*)>(libraries[0], "_ZN7BaseApp21unsetCurrentContainerEv")(app);
         /* Drop the SDK's own prompt references before the root, so live prompts are destroyed by
          * their Container and retired ones here, both while Container and app are alive. */
@@ -3334,6 +3750,22 @@ extern "C" int brt_toast(BrtRuntime *self, const char *text, int feedback, unsig
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
+/* hwcommon::DBusActivityMngrProxy::forcePerkinsEmulation(on), on the app's ActivityManager proxy:
+ * the activity manager's forcePerkinsEmulation D-Bus method, which the stock editors call through
+ * their IPerkinsEmulationHandler. Turned off again when the runtime closes. */
+extern "C" int brt_perkins(BrtRuntime *self, int on) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid Perkins request");
+        self->check();
+        void *proxy = nullptr;
+        if (self->app) std::memcpy(&proxy, static_cast<char*>(self->app) + 0x100, sizeof proxy);
+        if (!proxy || !dlsym(self->libraries[2], "_ZN8hwcommon21DBusActivityMngrProxy21forcePerkinsEmulationERKb"))
+            throw std::runtime_error("Perkins emulation unavailable");
+        { std::lock_guard<std::recursive_mutex> lock(self->ui_mutex); self->perkins_asked = on != 0; }
+        self->sync_perkins(false);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
 extern "C" int brt_system_dialog(BrtRuntime *self, int kind, const BrtSystemDialog *d, uint32_t *uid) {
     try {
         error.clear();
@@ -3406,6 +3838,353 @@ extern "C" int brt_editor_text(BrtRuntime *self, uint32_t id, char *buffer, size
             return static_cast<int>(node->answer.size());
         }
         throw std::runtime_error("unknown container id");
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_create_doc(BrtRuntime *self, uint32_t id, uint32_t parent, unsigned flags) {
+    try {
+        error.clear(); if (!self || (flags & ~BrtRuntime::doc_known)) throw std::runtime_error("invalid document flags");
+        self->check();
+        if (!self->profile->doc_bytes) throw std::runtime_error("document unavailable for this firmware profile");
+        return create_container(self, id, ContainerKind::Doc, parent, [self, id, parent, flags](uint64_t serial) {
+            self->create_doc_now(serial, id, parent, flags);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+/* A document call (brt_doc_*): the applied Doc ID, kept alive for the call, and the document gate,
+ * held for it. Queued updates are applied first, so a document created in the same turn is there
+ * once no native callback is in flight; until then, and while a key is being handled for longer
+ * than BrtRuntime::DOC_WAIT, the call fails with "document busy", to retry after the next poll. The
+ * gate is tried, not waited for, so a key handler that waits on the bus cannot deadlock it. */
+struct DocCall {
+    std::unique_lock<std::recursive_mutex> gate;
+    std::shared_ptr<Container> node;
+    void *doc = nullptr, *prompt = nullptr;
+};
+static DocCall doc_call(BrtRuntime *self, uint32_t id) {
+    self->flush(false);
+    DocCall call{std::unique_lock<std::recursive_mutex>(self->doc_gate, std::defer_lock), nullptr};
+    for (auto until = BrtRuntime::Clock::now() + BrtRuntime::DOC_WAIT; !call.gate.try_lock();) {
+        if (BrtRuntime::Clock::now() >= until) throw std::runtime_error("document busy");
+        usleep(1000);
+    }
+    std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+    if (self->closing) throw std::runtime_error("runtime is closing");
+    auto projected = self->find_projected_container(id);
+    if (!projected) throw std::runtime_error("unknown container id");
+    if (projected->kind != ContainerKind::Doc) throw std::runtime_error("not a document");
+    for (const auto &node : self->nodes)
+        if (node->serial == projected->serial) {
+            call.node = node; call.doc = node->native.get(); call.prompt = node->doc_prompt;
+            return call;
+        }
+    throw std::runtime_error("document busy");
+}
+/* A six-dot document takes only cells and line breaks. */
+static void doc_check(BrtRuntime *self, const Container &node, const std::wstring &text) {
+    unsigned flags;
+    { std::lock_guard<std::recursive_mutex> lock(self->ui_mutex); flags = node.doc_flags; }
+    if ((flags & BRT_DOC_BRAILLE) && !BrtRuntime::six_dot(text))
+        throw std::runtime_error("a braille document takes only six-dot cells (U+2800..U+283F) and control characters");
+}
+extern "C" int brt_doc_set_text(BrtRuntime *self, uint32_t id, const char *text, size_t size, size_t cursor, size_t display) {
+    try {
+        error.clear(); if (!self || (!text && size)) throw std::runtime_error("invalid document text");
+        if (size > INT32_MAX) throw std::runtime_error("document text too long");
+        std::wstring checked;
+        if (!BrtRuntime::wide(text, size, checked)) throw std::runtime_error("document text is not valid UTF-8");
+        self->check();
+        auto call = doc_call(self, id);
+        doc_check(self, *call.node, checked);
+        {
+            BrtRuntime::DocMute mute(*self, *call.node);
+            self->doc_set_text(call.doc, std::string(text, size), checked.size(), cursor, display);
+        }
+        self->doc_settle(*call.node);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" char *brt_doc_text(BrtRuntime *self, uint32_t id, size_t *size) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid document request");
+        self->check();
+        auto call = doc_call(self, id);
+        std::string text = BrtRuntime::utf8(self->doc_content(call.doc));
+        auto out = static_cast<char*>(std::malloc(text.size() + 1));
+        if (!out) throw std::runtime_error("out of memory");
+        std::memcpy(out, text.data(), text.size()); out[text.size()] = 0;
+        if (size) *size = text.size();
+        return out;
+    } catch (const std::exception &e) { error = e.what(); return nullptr; }
+}
+extern "C" int brt_doc_state(BrtRuntime *self, uint32_t id, BrtDocState *state) {
+    try {
+        error.clear(); if (!self || !state || state->size < sizeof(size_t)) throw std::runtime_error("invalid document state request");
+        self->check();
+        auto call = doc_call(self, id);
+        BrtDocState now{};
+        now.size = state->size;
+        now.length = self->doc_content(call.doc).size();
+        auto span = self->doc_span(*call.node);
+        now.cursor = span.cursor; now.selection_start = span.start; now.selection_end = span.end;
+        auto lib = self->libraries[0];
+        now.display_start = symbol<unsigned(*)(void*)>(lib, "_ZN8Document18getDisplayStartPosEv")(call.doc);
+        now.display_end = symbol<unsigned(*)(void*)>(lib, "_ZN8Document16getDisplayEndPosEv")(call.doc);
+        now.changed = symbol<bool(*)(void*)>(lib, "_ZN8Document17isChangedDocumentEv")(call.doc) ? 1 : 0;
+        now.read_only = static_cast<unsigned char*>(call.prompt)[self->profile->edit_readonly] ? 1 : 0;
+        now.crlf = symbol<bool(*)(void*)>(lib, "_ZN8Document21hadWindowsLineEndingsEv")(call.doc) ? 1 : 0;
+        std::memcpy(state, &now, std::min(state->size, sizeof now));
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_set_cursor(BrtRuntime *self, uint32_t id, size_t cursor, size_t display) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid document cursor");
+        self->check();
+        auto call = doc_call(self, id);
+        if (cursor != SIZE_MAX || display != SIZE_MAX) self->doc_position(call.doc, cursor, display);
+        self->doc_settle(*call.node);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_select(BrtRuntime *self, uint32_t id, size_t start, size_t end) {
+    try {
+        error.clear(); if (!self || start > end) throw std::runtime_error("invalid document selection");
+        self->check();
+        auto call = doc_call(self, id);
+        if (end > self->doc_content(call.doc).size()) throw std::runtime_error("selection out of range");
+        if (start == end) {
+            symbol<void(*)(void*)>(self->libraries[0], "_ZN8Document15cancelSelectionEv")(call.doc);
+            self->doc_position(call.doc, start, SIZE_MAX);
+        } else self->doc_select(call.prompt, start, end);
+        self->doc_settle(*call.node);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_replace(BrtRuntime *self, uint32_t id, const char *text, size_t size) {
+    try {
+        error.clear(); if (!self || (!text && size)) throw std::runtime_error("invalid document text");
+        if (size > INT32_MAX) throw std::runtime_error("document text too long");
+        std::wstring checked;
+        if (!BrtRuntime::wide(text, size, checked)) throw std::runtime_error("document text is not valid UTF-8");
+        self->check();
+        auto call = doc_call(self, id);
+        doc_check(self, *call.node, checked);
+        self->doc_replace(*call.node, checked);
+        self->doc_settle(*call.node);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_set_changed(BrtRuntime *self, uint32_t id, int changed) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid document request");
+        self->check();
+        auto call = doc_call(self, id);
+        self->doc_set_changed(call.doc, changed != 0);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_set_flags(BrtRuntime *self, uint32_t id, unsigned flags, unsigned mask) {
+    try {
+        error.clear(); if (!self || ((flags | mask) & ~BrtRuntime::doc_known)) throw std::runtime_error("invalid document flags");
+        self->check();
+        auto call = doc_call(self, id);
+        unsigned now;
+        { std::lock_guard<std::recursive_mutex> lock(self->ui_mutex); now = call.node->doc_flags; }
+        if (unsigned changing = mask & (flags ^ now)) self->doc_apply(*call.node, flags, changing);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_brf(BrtRuntime *self, uint32_t id, int cells, int lines) {
+    try {
+        error.clear();
+        bool off = !cells && !lines;
+        if (!self || (!off && (cells < 10 || cells > 42 || lines < 4 || lines > 30))) throw std::runtime_error("invalid BRF page layout");
+        self->check();
+        auto call = doc_call(self, id);
+        auto lib = self->libraries[0];
+        symbol<void(*)(void*,bool)>(lib, "_ZN10EditPrompt16setBrfFormattingEb")(call.prompt, !off);
+        if (!off) symbol<void(*)(void*,int,int)>(lib, "_ZN10EditPrompt18setBrfFormatLimitsEii")(call.prompt, cells, lines);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_paginate(BrtRuntime *self, uint32_t id, int paginate) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid document request");
+        self->check();
+        auto call = doc_call(self, id);
+        {
+            BrtRuntime::DocMute mute(*self, *call.node);
+            if (paginate) symbol<void(*)(void*,bool)>(self->libraries[0], "_ZN10EditPrompt9formatBrfEb")(call.prompt, true);
+            else symbol<void(*)(void*)>(self->libraries[0], "_ZN10EditPrompt16cancelFormattingEv")(call.prompt);
+        }
+        self->doc_settle(*call.node);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+/* EditableContent::whereAmI: the words the firmware speaks for "where am I", eleven of them in a
+ * six-dot document with a BRF page layout (a page label, " ", the page, ", ", a line label, " ",
+ * the line, ", ", a column label, " ", the column), one message otherwise. */
+extern "C" int brt_doc_position(BrtRuntime *self, uint32_t id, int *page, int *line, int *column) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid document request");
+        self->check();
+        auto call = doc_call(self, id);
+        auto words = symbol<std::vector<std::string>(*)(void*)>(RTLD_DEFAULT, "_ZN15EditableContent8whereAmIB5cxx11Ev")
+            (self->doc_editable(call.prompt));
+        if (words.size() != 11) throw std::runtime_error("no BRF page layout");
+        int at[3];
+        for (int i = 0; i < 3; ++i) {
+            const std::string &word = words[2 + 4 * i];
+            long long value = 0;
+            for (char c : word) {
+                if (c < '0' || c > '9' || value > INT32_MAX) { value = -1; break; }
+                value = value * 10 + (c - '0');
+            }
+            if (word.empty() || value < 1 || value > INT32_MAX) throw std::runtime_error("unexpected position from the firmware");
+            at[i] = static_cast<int>(value);
+        }
+        if (page) *page = at[0];
+        if (line) *line = at[1];
+        if (column) *column = at[2];
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_filter(BrtRuntime *self, uint32_t id, unsigned dots) {
+    try {
+        error.clear(); if (!self || dots > 0xff) throw std::runtime_error("invalid document key filter");
+        self->check();
+        auto call = doc_call(self, id);
+        std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+        call.node->doc_filter = dots;
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+/* BOOKMARKS: the firmware's Bookmark class (libBaseApp), as the stock editors use it. Its list of
+ * {number, position} is the class's own, one for the process; the document's MultilineEditPrompt
+ * moves the positions as text is inserted and removed (onInsert / onRemove), and removes a bookmark
+ * whose text is removed. The calls that show a message on an error (insertBookmark, goToBookmark,
+ * deleteBookmark) are only made once the error is ruled out, with the class's own checks. */
+struct BookmarkEntry { int number, position; };
+static void *bookmark(BrtRuntime *self) {
+    if (!self->bookmark_made) {
+        symbol<void(*)(void*,void*)>(self->libraries[0], "_ZN8BookmarkC1EP7BaseApp")(self->bookmark_object, self->app);
+        self->bookmark_made = true;
+    }
+    return self->bookmark_object;
+}
+static bool bookmark_free(BrtRuntime *self, int number) {
+    return symbol<bool(*)(void*,const int&)>(self->libraries[0], "_ZNK8Bookmark25isBookmarkNumberAvailableERKi")(bookmark(self), number);
+}
+static std::list<BookmarkEntry> bookmark_list(BrtRuntime *self) {
+    return symbol<std::list<BookmarkEntry>(*)()>(self->libraries[0], "_ZN8Bookmark12getBookmarksB5cxx11Ev")();
+}
+/* Numbers 1..98, as the class takes them (99 is its own "last position"). */
+static constexpr int BOOKMARK_LAST = 98;
+extern "C" int brt_doc_bookmark(BrtRuntime *self, uint32_t id, int number, size_t position) {
+    try {
+        error.clear(); if (!self || number < 0 || number > BOOKMARK_LAST) throw std::runtime_error("invalid bookmark number");
+        self->check();
+        auto call = doc_call(self, id);
+        auto lib = self->libraries[0];
+        if (position == SIZE_MAX) position = symbol<unsigned(*)(void*)>(lib, "_ZN8Document23getWordStartForBookmarkEv")(call.doc);
+        else if (position > self->doc_content(call.doc).size()) throw std::runtime_error("bookmark position out of range");
+        if (position > INT32_MAX) throw std::runtime_error("bookmark position out of range");
+        if (!number) number = symbol<int(*)()>(lib, "_ZN8Bookmark30getNextAvailableBookmarkNumberEv")();
+        if (number < 1 || number > BOOKMARK_LAST) throw std::runtime_error("no bookmark number free");
+        if (!bookmark_free(self, number)) throw std::runtime_error("bookmark number in use");
+        int at = static_cast<int>(position);
+        if (!symbol<bool(*)(void*,const int&)>(lib, "_ZNK8Bookmark22isBookmarkPosAvailableERKi")(bookmark(self), at))
+            throw std::runtime_error("a bookmark is already at that position");
+        BookmarkEntry made = symbol<BookmarkEntry(*)(void*,int,int)>(lib, "_ZN8Bookmark14insertBookmarkEii")(bookmark(self), number, at);
+        if (made.number != number) throw std::runtime_error("bookmark not inserted");
+        return number;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_bookmark_go(BrtRuntime *self, uint32_t id, int number) {
+    try {
+        error.clear(); if (!self || number < 1 || number > BOOKMARK_LAST) throw std::runtime_error("invalid bookmark number");
+        self->check();
+        auto call = doc_call(self, id);
+        int at = symbol<int(*)(void*,int)>(self->libraries[0], "_ZN8Bookmark20getBookmarkCursorPosEi")(bookmark(self), number);
+        if (at < 0) throw std::runtime_error("no such bookmark");
+        self->doc_position(call.doc, static_cast<size_t>(at), SIZE_MAX);
+        self->doc_settle(*call.node);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_bookmark_remove(BrtRuntime *self, uint32_t id, int number) {
+    try {
+        error.clear(); if (!self || number < 1 || number > BOOKMARK_LAST) throw std::runtime_error("invalid bookmark number");
+        self->check();
+        auto call = doc_call(self, id);
+        if (!symbol<bool(*)(int)>(self->libraries[0], "_ZN8Bookmark14removeBookmarkEi")(number)) throw std::runtime_error("no such bookmark");
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_bookmarks(BrtRuntime *self, uint32_t id, BrtBookmark *out, size_t capacity) {
+    try {
+        error.clear(); if (!self || (!out && capacity)) throw std::runtime_error("invalid bookmark request");
+        self->check();
+        auto call = doc_call(self, id);
+        size_t n = 0;
+        for (const auto &entry : bookmark_list(self)) {
+            if (n < capacity) out[n] = {entry.number, static_cast<size_t>(entry.position < 0 ? 0 : entry.position)};
+            ++n;
+        }
+        return static_cast<int>(n);
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_doc_set_bookmarks(BrtRuntime *self, uint32_t id, const BrtBookmark *list, size_t count) {
+    try {
+        error.clear(); if (!self || (!list && count) || count > BOOKMARK_LAST) throw std::runtime_error("invalid bookmark list");
+        self->check();
+        auto call = doc_call(self, id);
+        size_t length = self->doc_content(call.doc).size();
+        for (size_t i = 0; i < count; ++i) {
+            if (list[i].number < 1 || list[i].number > BOOKMARK_LAST) throw std::runtime_error("invalid bookmark number");
+            if (list[i].position > length || list[i].position > INT32_MAX) throw std::runtime_error("bookmark position out of range");
+            for (size_t k = 0; k < i; ++k)
+                if (list[k].number == list[i].number || list[k].position == list[i].position)
+                    throw std::runtime_error("bookmarks repeat a number or a position");
+        }
+        auto lib = self->libraries[0];
+        symbol<void(*)()>(lib, "_ZN8Bookmark18removeAllBookmarksEv")();
+        auto add = symbol<void(*)(void*,BookmarkEntry,bool)>(lib, "_ZN8Bookmark11addBookmarkE13BookmarkEntryb");
+        for (size_t i = 0; i < count; ++i) add(bookmark(self), {list[i].number, static_cast<int>(list[i].position)}, true);
+        return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+/* The Document calls the stock editors' menus make, by BrtDocCommand. */
+static const char *const doc_commands[] = {nullptr, "_ZN8Document11performFindEv", "_ZN8Document15performFindNextEv",
+    "_ZN8Document19performFindPreviousEv", "_ZN8Document14performReplaceEv", "_ZN8Document11performCopyEv",
+    "_ZN8Document10performCutEv", "_ZN8Document12performPasteEv", "_ZN8Document16performSelectAllEv",
+    "_ZN8Document15handleSelectionEv", "_ZN8Document15cancelSelectionEv", "_ZN8Document17performInsertDateEv",
+    "_ZN8Document17performInsertTimeEv"};
+extern "C" int brt_doc_command(BrtRuntime *self, uint32_t id, int command) {
+    try {
+        error.clear();
+        if (!self || command < BRT_DOC_FIND || command > BRT_DOC_INSERT_TIME) throw std::runtime_error("invalid document command");
+        self->check();
+        auto call = doc_call(self, id);
+        /* Find and replace open the firmware's dialog over the document. */
+        if ((command == BRT_DOC_FIND || command == BRT_DOC_REPLACE) && !self->visible(*call.node))
+            throw std::runtime_error("document is not showing");
+        if (command == BRT_DOC_COPY || command == BRT_DOC_CUT || command == BRT_DOC_PASTE) {
+            /* MultilineEditPrompt::performCopy / performCut / performPaste (what the Document's
+             * calls reach) run EditPrompt's and then say so with BaseApp::showMessage, which waits
+             * on the calling thread until the message closes, about 5 s. This runs EditPrompt's
+             * and shows the same message as a toast, so neither the app thread nor the keys wait. */
+            static const char *const edits[][2] = {{"_ZN10EditPrompt11performCopyEv", "Mess_Copied"},
+                {"_ZN10EditPrompt10performCutEv", "Mess_Cut"}, {"_ZN10EditPrompt12performPasteEv", "Mess_Pasted"}};
+            auto edit = edits[command - BRT_DOC_COPY];
+            if (symbol<bool(*)(void*)>(self->libraries[0], edit[0])(call.prompt))
+                try { self->toast_now(edit[1], 0, 1, 0); } catch (...) {}
+        } else symbol<void(*)(void*)>(self->libraries[0], doc_commands[command])(call.doc);
+        self->doc_settle(*call.node);
+        void *now = self->current_container ? self->current_container(self->app) : nullptr;
+        std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+        self->note_current(now);
+        return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_create_value(BrtRuntime *self, uint32_t id, uint32_t parent, const char *label, const char *initial,

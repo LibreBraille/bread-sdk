@@ -463,6 +463,57 @@ reader's language. `app.h` names the general-purpose ones as `BREAD_TEXT_*`,
 such as `BREAD_TEXT_OK`, `BREAD_TEXT_CANCEL`, `BREAD_TEXT_PLEASE_WAIT` and
 `BREAD_TEXT_COMPLETED`. `bread_app_translate` returns their text.
 
+### Document editor
+
+`bread_app_doc` (bread-app-runtime 0.4-1) pushes the firmware's own document
+view, the one the stock text and braille editors use, over the top screen. The
+user edits with the firmware's keys: moves, selection, typing, find and
+replace, copy, cut and paste, routing keys and panning. The application loads
+and saves files itself.
+
+```c
+bread_app_wait(app, 9, BREAD_TEXT_LOADING, 0);          /* 1 MB takes about 1 s */
+bread_app_doc(app, 10, 0);
+/* after the next bread_app_poll: */
+if (bread_app_doc_set_text(app, 10, text, size, cursor, SIZE_MAX) < 0) { /* "document busy": retry after a poll */ }
+bread_app_pop(app, 9);
+```
+
+| Call | Purpose |
+| --- | --- |
+| `bread_app_doc` | Pushes a document. Flags: `BREAD_DOC_READ_ONLY`, `BREAD_DOC_BRAILLE` (six-dot cells, untranslated; refuse typed dots 7 and 8 with `bread_app_doc_filter`), `BREAD_DOC_COMPUTER` (computer braille instead of the user's grade), `BREAD_DOC_CONFIRM_DELETE`, `BREAD_DOC_BRACKETS`. |
+| `bread_app_doc_set_text`, `bread_app_doc_text` | Replace or read the whole text, UTF-8. The text buffer is the caller's to `free()`. |
+| `bread_app_doc_state` | Length, cursor, selection, display window, changed, read-only, CRLF. Set `size` first. |
+| `bread_app_doc_set_cursor`, `bread_app_doc_select`, `bread_app_doc_replace` | Move the cursor and display, select, replace the selection. Positions are code points. |
+| `bread_app_doc_set_changed`, `bread_app_doc_set_flags` | Clear the changed state after a save; change flags. |
+| `bread_app_doc_command` | A firmware command, as the stock menus run it: find, find next and previous, replace, copy, cut, paste, select all, mark, cancel selection, insert date or time. |
+| `bread_app_doc_brf`, `bread_app_doc_paginate` | BRF page layout, and the text paginated as it will be saved. |
+| `bread_app_doc_bookmark`, `bread_app_doc_bookmark_go`, `bread_app_doc_bookmark_remove`, `bread_app_doc_bookmarks`, `bread_app_doc_set_bookmarks` | The firmware's bookmarks, numbered 1 to 98: insert (at the start of the word at the cursor, as the stock editors do), go to, remove, list and replace them. The firmware keeps one list for the application, shared by its documents, and moves the positions as the text changes; it does not keep them for a file, so an application that wants them back sets them again. |
+| `bread_app_doc_filter` | Typed braille cells with any of the given dots arrive as `BREAD_EVENT_KEY` with the cell instead of being typed; the application refuses them with its own message or types them itself. |
+| `bread_app_perkins` | Turns the firmware's six-key (Perkins) entry on a QWERTY keyboard on or off, as the stock braille editor does. It applies to the whole device: turn it off when the application loses focus. The runtime turns it off when the application closes. |
+| `bread_app_doc_position` | The cursor's page, line and column in a braille document with a BRF page layout, as the firmware's "where am I" computes them. |
+
+In a document, Exit is always `BREAD_EVENT_BACK` and the document stays on top
+until the application pops it, so it can ask to save first. The context-menu
+key is `BREAD_EVENT_MENU` (row 0, the cursor as value). `BREAD_EVENT_CHANGED`
+reports each change of the unsaved state. `BREAD_EVENT_CURSOR` reports the
+cursor after a key moved it, coalesced.
+
+Every `bread_app_doc_*` call is synchronous. The firmware's document takes no
+locks, so a call waits up to 250 ms for a key being handled to finish, and
+fails with "document busy" if it does not. A call on a document pushed in the
+same turn also fails with "document busy" until the next poll has built it.
+Retry after the next `bread_app_poll`. Keys pressed during a call wait for it.
+
+On the NLS eReader 3.1 emulator, setting 1 MB takes about 1.1 s,
+reading it about 0.1 s, moving the cursor to its middle about 0.17 s.
+`BREAD_DOC_COPY`, `BREAD_DOC_CUT` and `BREAD_DOC_PASTE` return at once and say
+"copied", "cut" or "pasted" with a toast. Save at the state change that
+reports `focused == 0` (see [Saving state](#saving-state)).
+
+A document shows the user's braille grade, or computer braille with
+`BREAD_DOC_COMPUTER`. NLS eReader 3.0.1 refuses documents.
+
 ## Building
 
 Applications are cross-compiled for ARM hard float and must use only glibc
@@ -601,6 +652,8 @@ The rest of this section describes the package for building it another way.
   a form's widgets, `BREAD_EVENT_MENU` on a form, and a text field set while
   it is edited. Add `bread-menuext (>= 0.3-2)` to open with no name or service
   name.
+- Use `bread-app-runtime (>= 0.4-1)` for `bread_app_doc` and the other
+  `bread_app_doc_*` calls, `BREAD_EVENT_CHANGED` and `BREAD_EVENT_CURSOR`.
 - An application that must also run on an older runtime can look the calls up
   with `dlsym` and probe a flag with `bread_app_surface` or
   `bread_app_push_surface`, which refuse an unknown flag with -1.

@@ -286,12 +286,16 @@ uint32_t bread_app_top(BreadApp *);
  *   KEY        screen, row, value: a key the screen takes (bread_app_keys), with the focused
  *              row's id, and the key code as value
  *   SYSTEM     -, row, value: a system question's answer (bread_app_system): its id as row,
- *              value 1 (the first answer), 0 (the second) or -1 (refused) */
+ *              value 1 (the first answer), 0 (the second) or -1 (refused)
+ *   CHANGED    screen, value: a document's unsaved state, 1 changed / 0 clean, on each transition
+ *              (typing, paste, bread_app_doc_set_changed); bread-app-runtime 0.4-1
+ *   CURSOR     screen, value: a document's cursor (code points, saturating at INT32_MAX) after a
+ *              key moved it; coalesced, the latest kept; 0.4-1 */
 enum BreadEventKind{BREAD_EVENT_ACTIVATED=1,BREAD_EVENT_BACK,BREAD_EVENT_CLOSED,BREAD_EVENT_ANSWERED,BREAD_EVENT_FOCUSED,
- BREAD_EVENT_MENU,BREAD_EVENT_KEY,BREAD_EVENT_SYSTEM};
+ BREAD_EVENT_MENU,BREAD_EVENT_KEY,BREAD_EVENT_SYSTEM,BREAD_EVENT_CHANGED=9,BREAD_EVENT_CURSOR=10};
 typedef struct {enum BreadEventKind kind;uint32_t screen,row;int32_t value;} BreadEvent;
-/* 1 an event, 0 none. Read them all after each poll. A cursor move replaces the one still queued
- * for the same screen. Past 64 queued, superseded cursor moves and then keys are dropped (and
+/* 1 an event, 0 none. Read them all after each poll. A cursor move (FOCUSED, or a document's CURSOR)
+ * replaces the one of its kind still queued for the same screen. Past 64 queued, superseded cursor moves and then keys are dropped (and
  * logged); other events, and each screen's latest cursor position, are always kept. */
 int bread_app_event(BreadApp *,BreadEvent *);
 /* ROWS AND WIDGETS of a list screen (the widget root, or one from bread_app_push); see the
@@ -321,6 +325,10 @@ int bread_app_input_command(BreadApp *,const BrtInput *,const char *context,char
  * while the app is in the background (see brt_system_dialog): KIND BRT_SYSTEM_MESSAGE or
  * BRT_SYSTEM_QUESTION. A question's answer is BREAD_EVENT_SYSTEM with its ID as row. */
 int bread_app_system(BreadApp *,int kind,const BrtSystemDialog *,uint32_t *id);
+/* The firmware's six-key (Perkins) entry on a QWERTY keyboard: 1 on, 0 off, as the stock braille
+ * editor switches it. It applies to the whole device, so turn it off when the app loses focus
+ * (the state change with focused == 0); the runtime turns it off when the app closes. */
+int bread_app_perkins(BreadApp *,int on);
 int bread_app_system_close(BreadApp *,uint32_t id);
 int bread_app_add_toggle(BreadApp *,uint32_t screen,uint32_t id,const char *label,const char *on,const char *off,int initial);
 int bread_app_set_toggle(BreadApp *,uint32_t screen,uint32_t id,int state);
@@ -427,6 +435,79 @@ int bread_app_translate(BreadApp *,const char *id,int speech,char *buffer,size_t
  * from the main loop. Do not call SDK functions from a signal handler. */
 int bread_app_close(BreadApp *);
 const char *bread_app_error(void);
+/* DOCUMENT (bread-app-runtime 0.4-1). The firmware's document view (the stock text and braille
+ * editors' own), full screen. The firmware's own keys work inside it: moves, selection, find and
+ * replace, copy/cut/paste, routing, panning. Exit is always BREAD_EVENT_BACK, and the screen stays:
+ * the app decides (ask to save, then bread_app_pop). The context-menu key is BREAD_EVENT_MENU, row 0
+ * with the cursor as value; bread_app_keys applies. Older runtimes lack these calls, so an app that
+ * uses them needs 0.4-1. On a firmware whose document is not characterized (NLS eReader 3.0.1)
+ * bread_app_doc fails with "document unavailable for this firmware profile".
+ * It edits UTF-8 text of any size the device holds (1 MB loads in about 1 s); the app loads and
+ * saves files itself. Positions are code points, as bread_app_braille's. Every bread_app_doc_* call
+ * is synchronous and may fail with "document busy" (also for a document pushed in the same turn,
+ * until it is built); retry after the next bread_app_poll. Text calls take about 1 s per MB: push
+ * bread_app_wait first for large files.
+ * FLAGS:
+ *   READ_ONLY       the user cannot change the text (the app still can); the read-mode key is held
+ *   BRAILLE         six-dot braille editing (the braille editor's mode): text is U+2800..U+283F
+ *                   cells and line breaks, shown untranslated (refuse typed dots 7 and 8 with
+ *                   bread_app_doc_filter; six-key entry on QWERTY models is bread_app_perkins)
+ *   COMPUTER        computer braille instead of the user's braille grade
+ *   CONFIRM_DELETE  the firmware's delete confirmation (the stock "require confirmation")
+ *   BRACKETS        the stock begin/end-of-text brackets */
+enum {BREAD_DOC_READ_ONLY=1,BREAD_DOC_BRAILLE=2,BREAD_DOC_COMPUTER=4,BREAD_DOC_CONFIRM_DELETE=8,BREAD_DOC_BRACKETS=16};
+int bread_app_doc(BreadApp *,uint32_t screen,unsigned flags);
+/* Replace the whole text (SIZE bytes of UTF-8, no NUL), with the cursor at CURSOR and the display
+ * starting at DISPLAY (SIZE_MAX: the cursor's line). Clears the changed state. */
+int bread_app_doc_set_text(BreadApp *,uint32_t screen,const char *text,size_t size,size_t cursor,size_t display);
+/* The whole text as a new NUL-terminated UTF-8 buffer (free() it), its byte length in *SIZE; NULL on
+ * error. About 0.1 s per MB on the NLS eReader 3.1 emulator. */
+char *bread_app_doc_text(BreadApp *,uint32_t screen,size_t *size);
+typedef struct {size_t size;            /* sizeof(BreadDocState), set by the caller (append-only) */
+ size_t length, cursor, selection_start, selection_end, display_start, display_end;
+ int changed, read_only, crlf;          /* crlf: the text set had Windows line endings */
+} BreadDocState;
+int bread_app_doc_state(BreadApp *,uint32_t screen,BreadDocState *);
+int bread_app_doc_set_cursor(BreadApp *,uint32_t screen,size_t cursor,size_t display); /* SIZE_MAX keeps */
+int bread_app_doc_select(BreadApp *,uint32_t screen,size_t start,size_t end);  /* start==end: none */
+/* Replace the selection (or insert at the cursor) with SIZE bytes of UTF-8; sets changed. */
+int bread_app_doc_replace(BreadApp *,uint32_t screen,const char *text,size_t size);
+int bread_app_doc_set_changed(BreadApp *,uint32_t screen,int changed);          /* after a save */
+int bread_app_doc_set_flags(BreadApp *,uint32_t screen,unsigned flags,unsigned mask);
+/* A firmware editing command, as the stock menus run them. FIND and REPLACE open the firmware's
+ * dialog over the document, which must be showing. */
+enum {BREAD_DOC_FIND=1,BREAD_DOC_FIND_NEXT,BREAD_DOC_FIND_PREVIOUS,BREAD_DOC_REPLACE,
+ BREAD_DOC_COPY,BREAD_DOC_CUT,BREAD_DOC_PASTE,BREAD_DOC_SELECT_ALL,BREAD_DOC_MARK,
+ BREAD_DOC_CANCEL_SELECTION,BREAD_DOC_INSERT_DATE,BREAD_DOC_INSERT_TIME};
+int bread_app_doc_command(BreadApp *,uint32_t screen,int command);
+/* BRF page layout: CELLS 10..42 per line, LINES 4..30 per page; 0, 0 turns it off. PAGINATE 1
+ * shows the text paginated as it will be saved (the stock preview, and what to read for a BRF
+ * save), 0 removes the pagination. */
+int bread_app_doc_brf(BreadApp *,uint32_t screen,int cells,int lines);
+int bread_app_doc_paginate(BreadApp *,uint32_t screen,int paginate);
+/* Where the cursor is on the BRF page, as the firmware's "where am I" computes it: page, line on
+ * the page and column on the line, from 1 (any pointer may be NULL). Only in a BRAILLE document
+ * with a page layout (bread_app_doc_brf); otherwise -1, "no BRF page layout". */
+int bread_app_doc_position(BreadApp *,uint32_t screen,int *page,int *line,int *column);
+/* Bookmarks, the firmware's own: numbered 1..98, each at a position. The firmware keeps one list
+ * for the app, which all its documents share; the document moves the positions as its text
+ * changes, and removes a bookmark whose text is removed (with its own message). It does not keep
+ * them for a file: to restore them, read them (bread_app_doc_bookmarks) and set them again
+ * (bread_app_doc_set_bookmarks), for example when the file is opened again.
+ * bread_app_doc_bookmark inserts NUMBER (0: the lowest free) at POSITION (SIZE_MAX: the start of
+ * the word at the cursor, as the stock editors do) and returns its number; a number or position
+ * already used is refused. bread_app_doc_bookmarks writes up to CAPACITY and returns the count. */
+typedef struct {int number; size_t position;} BreadBookmark;
+/* The document's key filter: a typed braille cell (U+2800 plus its dots) with any of DOTS (bit n-1
+ * for dot n: 0xC0 is dots 7 and 8; 0 none) is not typed but arrives as BREAD_EVENT_KEY with the
+ * cell as value. The app decides: refuse it with its own message, or type it itself
+ * (bread_app_doc_replace). */
+int bread_app_doc_filter(BreadApp *,uint32_t screen,unsigned dots);
+int bread_app_doc_bookmark(BreadApp *,uint32_t screen,int number,size_t position);
+int bread_app_doc_bookmark_go(BreadApp *,uint32_t screen,int number);
+int bread_app_doc_bookmark_remove(BreadApp *,uint32_t screen,int number);
+int bread_app_doc_bookmarks(BreadApp *,uint32_t screen,BreadBookmark *list,size_t capacity);
+int bread_app_doc_set_bookmarks(BreadApp *,uint32_t screen,const BreadBookmark *list,size_t count);
 #ifdef __cplusplus
 }
 #endif

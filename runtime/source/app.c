@@ -193,14 +193,16 @@ static void forget_answered(BreadApp *self){
 }
 /* The K-th queued event, oldest first. */
 static BreadEvent *queued(BreadApp *self,size_t k){return &self->events[k];}
-/* Whether queued event K is a cursor move that a later one for the same screen supersedes (OUT,
- * the event being queued, included). */
+/* A cursor move: a row focused, or a document's cursor. */
+static int move(enum BreadEventKind kind){return kind==BREAD_EVENT_FOCUSED||kind==BREAD_EVENT_CURSOR;}
+/* Whether queued event K is a cursor move that a later one of its kind for the same screen
+ * supersedes (OUT, the event being queued, included). */
 static int stale_focus(BreadApp *self,size_t k,const BreadEvent *out){
  const BreadEvent *e=queued(self,k);
- if(e->kind!=BREAD_EVENT_FOCUSED)return 0;
- if(out->kind==BREAD_EVENT_FOCUSED&&out->screen==e->screen)return 1;
+ if(!move(e->kind))return 0;
+ if(out->kind==e->kind&&out->screen==e->screen)return 1;
  for(size_t j=k+1;j<self->event_count;j++)
-  if(queued(self,j)->kind==BREAD_EVENT_FOCUSED&&queued(self,j)->screen==e->screen)return 1;
+  if(queued(self,j)->kind==e->kind&&queued(self,j)->screen==e->screen)return 1;
  return 0;
 }
 static void take(BreadApp *self,const BrtEvent *e){
@@ -213,16 +215,18 @@ static void take(BreadApp *self,const BrtEvent *e){
   case BRT_EVENT_FOCUSED:out.kind=BREAD_EVENT_FOCUSED;break;
   case BRT_EVENT_MENU:out.kind=BREAD_EVENT_MENU;break;
   case BRT_EVENT_KEY:out.kind=BREAD_EVENT_KEY;break;
+  case BRT_EVENT_CHANGED:out.kind=BREAD_EVENT_CHANGED;break;
+  case BRT_EVENT_CURSOR:out.kind=BREAD_EVENT_CURSOR;break;
   case BRT_EVENT_CLOSED:case BRT_EVENT_ANSWERED:
    out.kind=e->kind==BRT_EVENT_CLOSED?BREAD_EVENT_CLOSED:BREAD_EVENT_ANSWERED;
    if(i>0&&unstack(self,(size_t)i,1)<0)fprintf(stderr,"bread app: %s\n",last_error);
    break;
   default:return;
  }
- /* The cursor moving again on the same screen replaces the move still queued. */
- if(out.kind==BREAD_EVENT_FOCUSED&&self->event_count){
+ /* The cursor moving again on the same screen replaces the move of its kind still queued. */
+ if(move(out.kind)&&self->event_count){
   BreadEvent *last=queued(self,self->event_count-1);
-  if(last->kind==BREAD_EVENT_FOCUSED&&last->screen==out.screen){*last=out;return;}
+  if(last->kind==out.kind&&last->screen==out.screen){*last=out;return;}
  }
  if(self->event_count>=64){
   /* 64 queued: drop the oldest superseded cursor move, else the oldest key, else this event if it
@@ -677,4 +681,72 @@ int bread_app_close(BreadApp *self){
   int closed=brt_try_close(self->native);if(closed)return closed;
  }
  bread_view_free(self->view);bread_translation_close(self->translation);free(self->events);free(self);return 0;
+}
+/* A document reports Exit as BACK and is never closed by the firmware, like a screen pushed with
+ * BREAD_SCREEN_MANUAL_BACK, but it has a parent, which the native document needs. */
+int bread_app_doc(BreadApp *self,uint32_t screen,unsigned flags){
+ if(!room(self))return -1;
+ return over(self,screen,0,brt_create_doc(self->native,screen,top(self),flags));
+}
+int bread_app_doc_set_text(BreadApp *self,uint32_t screen,const char *text,size_t size,size_t cursor,size_t display){
+ return self?failed(brt_doc_set_text(self->native,screen,text,size,cursor,display)):-1;
+}
+char *bread_app_doc_text(BreadApp *self,uint32_t screen,size_t *size){
+ if(!self){error("invalid app");return NULL;}
+ char *text=brt_doc_text(self->native,screen,size);if(!text)error(brt_error());return text;
+}
+/* BreadDocState is BrtDocState, field for field (both append-only). */
+_Static_assert(sizeof(BreadDocState)==sizeof(BrtDocState)&&offsetof(BreadDocState,crlf)==offsetof(BrtDocState,crlf)&&
+ offsetof(BreadDocState,display_end)==offsetof(BrtDocState,display_end),"BreadDocState layout");
+int bread_app_doc_state(BreadApp *self,uint32_t screen,BreadDocState *state){
+ return self?failed(brt_doc_state(self->native,screen,(BrtDocState *)state)):-1;
+}
+int bread_app_doc_set_cursor(BreadApp *self,uint32_t screen,size_t cursor,size_t display){
+ return self?failed(brt_doc_set_cursor(self->native,screen,cursor,display)):-1;
+}
+int bread_app_doc_select(BreadApp *self,uint32_t screen,size_t start,size_t end){
+ return self?failed(brt_doc_select(self->native,screen,start,end)):-1;
+}
+int bread_app_doc_replace(BreadApp *self,uint32_t screen,const char *text,size_t size){
+ return self?failed(brt_doc_replace(self->native,screen,text,size)):-1;
+}
+int bread_app_doc_set_changed(BreadApp *self,uint32_t screen,int changed){
+ return self?failed(brt_doc_set_changed(self->native,screen,changed)):-1;
+}
+int bread_app_doc_set_flags(BreadApp *self,uint32_t screen,unsigned flags,unsigned mask){
+ return self?failed(brt_doc_set_flags(self->native,screen,flags,mask)):-1;
+}
+int bread_app_doc_command(BreadApp *self,uint32_t screen,int command){
+ return self?failed(brt_doc_command(self->native,screen,command)):-1;
+}
+int bread_app_doc_brf(BreadApp *self,uint32_t screen,int cells,int lines){
+ return self?failed(brt_doc_brf(self->native,screen,cells,lines)):-1;
+}
+int bread_app_doc_paginate(BreadApp *self,uint32_t screen,int paginate){
+ return self?failed(brt_doc_paginate(self->native,screen,paginate)):-1;
+}
+int bread_app_doc_position(BreadApp *self,uint32_t screen,int *page,int *line,int *column){
+ return self?failed(brt_doc_position(self->native,screen,page,line,column)):-1;
+}
+int bread_app_perkins(BreadApp *self,int on){
+ return self?failed(brt_perkins(self->native,on)):-1;
+}
+int bread_app_doc_filter(BreadApp *self,uint32_t screen,unsigned dots){
+ return self?failed(brt_doc_filter(self->native,screen,dots)):-1;
+}
+_Static_assert(sizeof(BreadBookmark)==sizeof(BrtBookmark)&&offsetof(BreadBookmark,position)==offsetof(BrtBookmark,position),"BreadBookmark layout");
+int bread_app_doc_bookmark(BreadApp *self,uint32_t screen,int number,size_t position){
+ return self?failed(brt_doc_bookmark(self->native,screen,number,position)):-1;
+}
+int bread_app_doc_bookmark_go(BreadApp *self,uint32_t screen,int number){
+ return self?failed(brt_doc_bookmark_go(self->native,screen,number)):-1;
+}
+int bread_app_doc_bookmark_remove(BreadApp *self,uint32_t screen,int number){
+ return self?failed(brt_doc_bookmark_remove(self->native,screen,number)):-1;
+}
+int bread_app_doc_bookmarks(BreadApp *self,uint32_t screen,BreadBookmark *list,size_t capacity){
+ return self?failed(brt_doc_bookmarks(self->native,screen,(BrtBookmark *)list,capacity)):-1;
+}
+int bread_app_doc_set_bookmarks(BreadApp *self,uint32_t screen,const BreadBookmark *list,size_t count){
+ return self?failed(brt_doc_set_bookmarks(self->native,screen,(const BrtBookmark *)list,count)):-1;
 }

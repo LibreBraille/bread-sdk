@@ -1,7 +1,19 @@
 """Deployment metadata and version providers are part of the shared ABI contract."""
+import shutil
 import struct
+import subprocess
 import unittest
 from test_shared_runtime import ROOT, load
+
+DOCUMENT_CALLS = ('brt_create_doc', 'bread_app_doc', 'brt_doc_set_text', 'brt_doc_text', 'bread_app_doc_set_text',
+                  'bread_app_doc_text', 'brt_doc_state', 'brt_doc_set_cursor', 'brt_doc_select', 'bread_app_doc_state',
+                  'bread_app_doc_set_cursor', 'bread_app_doc_select', 'brt_doc_replace', 'brt_doc_set_changed',
+                  'brt_doc_set_flags', 'brt_doc_command', 'bread_app_doc_replace', 'bread_app_doc_set_changed',
+                  'bread_app_doc_set_flags', 'bread_app_doc_command', 'brt_doc_brf', 'brt_doc_paginate',
+                  'bread_app_doc_brf', 'bread_app_doc_paginate', 'brt_doc_position', 'bread_app_doc_position', 'brt_doc_bookmark', 'brt_doc_bookmark_go', 'brt_doc_bookmark_remove',
+                  'brt_doc_bookmarks', 'brt_doc_set_bookmarks', 'bread_app_doc_bookmark', 'bread_app_doc_bookmark_go',
+                  'bread_app_doc_bookmark_remove', 'bread_app_doc_bookmarks', 'bread_app_doc_set_bookmarks', 'brt_doc_filter',
+                  'bread_app_doc_filter', 'brt_perkins', 'bread_app_perkins')
 
 
 def valid_library():
@@ -66,6 +78,24 @@ class RuntimeAbi(unittest.TestCase):
         self.assertEqual(record['runpath'], '/opt/lib/bread-app-runtime')
         self.assertIsNone(record['rpath'])
         self.assertIn('GLIBCXX_3.4.21', record['version_needs']['libstdc++.so.6'])
+
+    def test_document_calls_are_exported(self):
+        # bread-app-runtime 0.4-1's document calls: an app that uses them fails to link with an
+        # older runtime, which lacks them. ABI 2 is append-only, so the version stays 2.
+        binary = ROOT / 'dist/libbread-app.so'
+        nm = shutil.which('arm-linux-gnueabihf-nm')
+        if not binary.is_file() or not nm:
+            self.skipTest('build native outputs first, with the ARM toolchain')
+        exported = {line.split()[-1] for line in subprocess.run([nm, '-D', '--defined-only', str(binary)],
+                    capture_output=True, text=True, check=True).stdout.splitlines()}
+        for name in DOCUMENT_CALLS:
+            with self.subTest(name=name):
+                self.assertIn(name, exported)
+        for name in ('bread_brf_to_cells', 'bread_cells_to_brf'):     # BRF conversion is the editor's
+            with self.subTest(removed=name):
+                self.assertNotIn(name, exported)
+        header = (ROOT / 'runtime/source/app.h').read_text()
+        self.assertIn('#define BREAD_APP_ABI_VERSION 2', header)
 
 
 
