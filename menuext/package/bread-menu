@@ -3,7 +3,8 @@
 #
 # An apps.d entry in /opt/etc/bread-menu/apps.d that carries menu= and service=
 # gets everything else generated, tracked and removed here:
-#   /usr/bin/bread-<dash>                       "exec <exec>" launcher
+#   /usr/bin/bread-<dash>                       launcher: exports BREAD_ACTIVITY, BREAD_SERVICE
+#                                               and BREAD_APP_NAME, then "exec <exec>"
 #   /mnt/profile/appsConfigs/<service>.xml      activity configuration
 #   /etc/dbus-1/system.d/<dash>.conf            D-Bus policy for com.humanware.app.<service>
 #   one row in both appmenu.xml files, before com.humanware.clock in the reader's product
@@ -574,7 +575,7 @@ if [ "$command" = sync ]; then
     set -f
 fi
 
-# --- Registry: kind|file|valid|why|id|app_id|exec|menu|service
+# --- Registry: kind|file|valid|why|id|app_id|exec|menu|service|name
 registry=$work/registry
 : >"$registry"
 clash=0
@@ -585,7 +586,7 @@ load_dir() {
     if [ -L "$ld_dir" ] || [ ! -d "$ld_dir" ] || ! secure_path "$ld_dir"; then
         say "registry $ld_dir is not private; ignored"
         report "registry $ld_kind ignored not-private"
-        printf '%s|*|dir|not private||||||\n' "$ld_kind" >>"$registry"
+        printf '%s|*|dir|not private|||||||\n' "$ld_kind" >>"$registry"
         return 0
     fi
     : >"$work/names"
@@ -598,7 +599,7 @@ load_dir() {
     set -f
     sort "$work/names" >"$work/names.sorted"
     while IFS= read -r ld_name; do
-        case "$ld_name" in *'|'*) printf '%s|x|no|bad file name||||||\n' "$ld_kind" >>"$registry"; continue ;; esac
+        case "$ld_name" in *'|'*) printf '%s|x|no|bad file name|||||||\n' "$ld_kind" >>"$registry"; continue ;; esac
         if parse_conf "$ld_dir/$ld_name"; then
             ld_valid=yes
             # load_registry keeps the first of two entries sharing an id or app_id.
@@ -606,12 +607,12 @@ load_dir() {
                 '$1 == k && $3 == "yes" && (($5 != "" && $5 == id) || $6 == app) { f = 1 } END { exit !f }' "$registry"; then
                 ld_valid=dup
             fi
-            printf '%s|%s|%s||%s|%s|%s|%s|%s\n' "$ld_kind" "$ld_name" "$ld_valid" "$c_id" "$c_app_id" "$c_exec" "$c_menu" "$c_service" >>"$registry"
+            printf '%s|%s|%s||%s|%s|%s|%s|%s|%s\n' "$ld_kind" "$ld_name" "$ld_valid" "$c_id" "$c_app_id" "$c_exec" "$c_menu" "$c_service" "$c_name" >>"$registry"
         else
             # Its app_id, if it names one, still holds its activity number.
             ld_app=
             [ -L "$ld_dir/$ld_name" ] || ld_app=$(sed -n 's/^app_id=\([A-Za-z0-9_.]*\)$/\1/p' "$ld_dir/$ld_name" 2>/dev/null | head -n 1)
-            printf '%s|%s|no|%s||%s||||\n' "$ld_kind" "$ld_name" "$(printf %s "$c_why" | tr -d '|\n')" "$ld_app" >>"$registry"
+            printf '%s|%s|no|%s||%s|||||\n' "$ld_kind" "$ld_name" "$(printf %s "$c_why" | tr -d '|\n')" "$ld_app" >>"$registry"
         fi
     done <"$work/names.sorted"
 }
@@ -628,7 +629,7 @@ FILENAME == table {
     }
     next
 }
-{ n++; for (i = 1; i <= 9; i++) r[n, i] = $i }
+{ n++; for (i = 1; i <= 10; i++) r[n, i] = $i }
 END {
     for (i = 1; i <= n; i++) {
         if (r[i, 1] == "etc" && r[i, 3] == "yes" && r[i, 5] == "") { r[i, 3] = "no"; r[i, 4] = "system registry entries need id=" }
@@ -654,7 +655,7 @@ END {
         # Managed /opt entries are reported with the other invalid ones.
         if (r[i, 3] == "no" && r[i, 4] ~ /^(id [0-9]+ is allocated|no free activity number|system registry)/ && !(r[i, 1] == "opt" && r[i, 9] != ""))
             print "conf " r[i, 2] " invalid " r[i, 4] > refused
-        s = r[i, 1]; for (j = 2; j <= 9; j++) s = s "|" r[i, j]; print s
+        s = r[i, 1]; for (j = 2; j <= 10; j++) s = s "|" r[i, j]; print s
     }
 }'
 : >"$work/ids"
@@ -693,10 +694,10 @@ done
 set -f
 is_tracked() { grep -qx "$1" "$work/tracked"; }
 
-# desired: service|file|id|app_id|exec|menu   (sync only)
+# desired: service|file|id|app_id|exec|menu|name   (sync only)
 : >"$work/desired"
 if [ "$command" = sync ]; then
-    while IFS='|' read -r r_kind r_file r_valid r_why r_id r_app_id r_exec r_menu r_service; do
+    while IFS='|' read -r r_kind r_file r_valid r_why r_id r_app_id r_exec r_menu r_service r_name; do
         if [ "$r_valid" = no ] || [ "$r_valid" = dir ]; then
             # Only an entry that looks managed is ours to report.
             if [ "$r_valid" = no ] && [ "$r_kind" = opt ] && grep -Eq '^(menu|service)=' "$optreg/$r_file" 2>/dev/null; then
@@ -708,7 +709,7 @@ if [ "$command" = sync ]; then
         if [ "$r_kind" = etc ]; then report "conf $r_file skipped managed entries must be in /opt/etc/bread-menu/apps.d"; skipped=1; continue; fi
         if [ "$r_valid" = dup ]; then report "conf $r_file skipped duplicate id or app_id"; skipped=1; continue; fi
         if [ "$clash" = 1 ]; then continue; fi
-        printf '%s|%s|%s|%s|%s|%s\n' "$r_service" "$r_file" "$r_id" "$r_app_id" "$r_exec" "$r_menu" >>"$work/candidates"
+        printf '%s|%s|%s|%s|%s|%s|%s\n' "$r_service" "$r_file" "$r_id" "$r_app_id" "$r_exec" "$r_menu" "$r_name" >>"$work/candidates"
     done <"$registry"
     # One conf per service: the one already tracked for it, else the first.
     if [ -f "$work/candidates" ]; then
@@ -861,8 +862,11 @@ fi
 # --- Generation.
 
 gen_files() {
-    # gen_files DIR SERVICE DASH APP_ID EXEC [ACTIVITY]; integrate.sh's launcher had no ACTIVITY.
-    if [ -n "${6:-}" ]; then printf '#!/bin/sh\nexport BREAD_ACTIVITY=%s\nexec %s\n' "$6" "$5"
+    # gen_files DIR SERVICE DASH APP_ID EXEC [ACTIVITY NAME]; integrate.sh's launcher had no
+    # ACTIVITY. The launcher tells the app its activity, D-Bus name and name (bread-app's
+    # Options::from_env reads them). NAME has no quote (bread-menu's label characters).
+    if [ -n "${6:-}" ]; then
+        printf "#!/bin/sh\nexport BREAD_ACTIVITY=%s\nexport BREAD_SERVICE=com.humanware.app.%s\nexport BREAD_APP_NAME='%s'\nexec %s\n" "$6" "$2" "$7" "$5"
     else printf '#!/bin/sh\nexec %s\n' "$5"; fi >"$1/1"
     printf '<version>%s</version>\n<app id="%s"><type>app</type><exec>bread-%s</exec></app>\n' "$env_menu" "$4" "$3" >"$1/2"
     cat >"$1/3" <<EOF
@@ -1013,7 +1017,7 @@ plan_app() {
     [ -n "$r_menu" ] || a_rows=0
     g=$work/gen/$S
     mkdir -p "$g" || fail 'cannot prepare generation'
-    gen_files "$g" "$S" "$dash" "$r_app_id" "$r_exec" "$r_id"
+    gen_files "$g" "$S" "$dash" "$r_app_id" "$r_exec" "$r_id" "$r_name"
     [ "$a_rows" = 0 ] || R=$(row_for "$r_app_id" "$S" "$r_menu")
     if is_tracked "$S"; then
         a_tracked=1; T=$state/apps/$S
@@ -1134,7 +1138,7 @@ plan_app() {
 }
 
 if [ "$command" = sync ]; then
-    while IFS='|' read -r r_service r_file r_id r_app_id r_exec r_menu; do
+    while IFS='|' read -r r_service r_file r_id r_app_id r_exec r_menu r_name; do
         if [ "$env_ok" = 1 ]; then plan_app; continue; fi
         if is_tracked "$r_service"; then
             cp -R "$state/apps/$r_service" "$work/next/apps/$r_service" || fail 'cannot copy state'

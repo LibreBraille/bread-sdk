@@ -663,7 +663,15 @@ std::vector<Entry> load_registry(const char *dir, bool system) {
     return out;
 }
 
-std::string launch_command(const Entry &e) { return "BREAD_ACTIVITY=" + std::to_string(e.id) + " " + e.exec; }
+/* What bread-menu's launcher (/usr/bin/bread-<dash>) exports too, for the launches that go through
+ * Baker's activity table instead: its number, and its D-Bus name and name, so that an app that
+ * opens activity 0 with no name or service is whatever its registry file says. check_entry has
+ * limited service and name to characters that need no quoting here but the name's spaces. */
+std::string launch_command(const Entry &e) {
+    std::string command = "BREAD_ACTIVITY=" + std::to_string(e.id);
+    if (!e.service.empty()) command += " BREAD_SERVICE=com.humanware.app." + e.service;
+    return command + " BREAD_APP_NAME='" + e.name + "' " + e.exec;
+}
 
 Result inject(const std::vector<Entry> &entries, const char *process, const std::string &exe_sha) {
     Result result{};

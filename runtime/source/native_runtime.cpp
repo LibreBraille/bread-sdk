@@ -25,6 +25,10 @@
 #include <vector>
 #include <pthread.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+#include <cerrno>
 
 #if defined(__arm__) && defined(__GLIBC__)
 extern "C" { __attribute__((visibility("hidden"))) char __libc_single_threaded = 0; }
@@ -121,6 +125,7 @@ struct SystemBus {
     Bool (*is_signal)(void*, const char*, const char*) = nullptr;
     void (*connection_close)(void*) = nullptr;
     void (*connection_unref)(void*) = nullptr;
+    Bool (*get_unix_fd)(void*, int*) = nullptr;     // optional: only for waiting on it
     void *connection = nullptr;
     static constexpr const char *interface = "hwcommon.notification";
     /* A call sent: its id (the runtime's), and the centre's once its reply is in. */
@@ -150,6 +155,7 @@ struct SystemBus {
         load(read_write, "dbus_connection_read_write"); load(dispatch, "dbus_connection_dispatch");
         load(is_signal, "dbus_message_is_signal"); load(connection_close, "dbus_connection_close");
         load(connection_unref, "dbus_connection_unref");
+        get_unix_fd = reinterpret_cast<decltype(get_unix_fd)>(dlsym(lib, "dbus_connection_get_unix_fd"));
         if (!good) return false;
         connection = bus_get_private(1 /* DBUS_BUS_SYSTEM */, nullptr);
         if (!connection) return false;
@@ -221,6 +227,11 @@ struct SystemBus {
             return true;
         }
         return false;
+    }
+    /* Its socket, to wait on for replies and answers; -1 when it is not open. */
+    int fd() {
+        int fd = -1;
+        return connection && get_unix_fd && get_unix_fd(connection, &fd) ? fd : -1;
     }
     /* Read what arrived: replies to calls (their ids, or failures) and answer signals. */
     void poll() {
@@ -440,8 +451,19 @@ struct BrtRuntime {
     uint64_t argument_serial = 0, argument_epoch = 0, resume_serial = 0;
     bool argument_pending = false;
     int display_fd = -1;
+    /* Written whenever the app has something to take or the runtime has work that waited on a
+     * firmware callback: an event or input queued, a callback finished. A poll waits on it, and
+     * on the buses, until something happens. */
+    int wake_fd = -1;
+    /* sdbus::IConnection::PollData, as Connection::getEventLoopPollData returns it (by hidden
+     * pointer; the same layout on both firmwares' libsdbus-c++ 1.2.0): the bus descriptor, its
+     * poll events, and when sd-bus next needs a pass (absolute CLOCK_MONOTONIC microseconds,
+     * UINT64_MAX for none). */
+    struct PollData { int fd; short events; uint64_t timeout_usec; };
+    void (*poll_data)(PollData*, const void*) = nullptr;
     uint64_t generation = 0;
     const uint32_t *translation_revision = nullptr;
+    uint32_t pumped_revision = 0;    // the revision the last pump saw (see pump)
     bool (*dispatch)(void*) = nullptr;
     void (*leave)(void*) = nullptr;
     void *(*current_container)(void*) = nullptr;
@@ -483,6 +505,79 @@ struct BrtRuntime {
         if (focus_call) --focus_transition;
         note_current(now);
         deliver_argument();
+        if (!native_depth && !focus_transition) wake();   // the outermost callback: settled
+    }
+    void wake() noexcept {
+        if (wake_fd < 0) return;
+        uint64_t one = 1;
+        ssize_t written = ::write(wake_fd, &one, sizeof one);
+        (void)written;     // EAGAIN: it is already set
+    }
+    void take_wake() noexcept {
+        uint64_t count;
+        if (wake_fd >= 0) while (::read(wake_fd, &count, sizeof count) > 0) {}
+    }
+    /* What a poll waits on: the wake-up descriptor, the app's bus, the system bus (once a system
+     * dialog opened it), and the time the runtime next has work due without being woken: a
+     * message's timeout, retired objects to free, sd-bus's own timeout. -1: none. App-thread. */
+    size_t wait_set(pollfd *fds, size_t cap, int *timeout_ms) {
+        size_t n = 0;
+        auto add = [&](int fd, short events) { if (fd >= 0 && n < cap) fds[n++] = {fd, events, 0}; };
+        add(wake_fd, POLLIN);
+        auto now = Clock::now();
+        Clock::time_point due = Clock::time_point::max();
+        if (poll_data && connection) {
+            PollData data{-1, 0, UINT64_MAX};
+            try { poll_data(&data, connection.get()); } catch (...) { data = {-1, 0, 0}; }   // a failing bus: look again soon
+            add(data.fd, data.events);
+            if (data.timeout_usec != UINT64_MAX) {
+                auto at = Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(data.timeout_usec)));
+                due = std::min(due, at);
+            }
+        }
+        add(system_bus.fd(), POLLIN);
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            /* Work held for a firmware callback or a focus change is woken by finish_native. */
+            if (!native_depth && !focus_transition) {
+                if (!pending.empty() || show) due = now;
+                for (const auto &node : nodes)
+                    if (node->kind == ContainerKind::Message && node->deadline != Clock::time_point{}) due = std::min(due, node->deadline);
+                /* Freed only while one of the app's own screens is current (a change of focus
+                 * wakes), and a second late, so those retired together are freed in one turn. */
+                if (!retired.empty() && (!running || current_is_ours()))
+                    due = std::min(due, retired.front().second + std::chrono::seconds(11));
+            }
+        }
+        if (due == Clock::time_point::max()) *timeout_ms = -1;
+        else if (due <= now) *timeout_ms = 0;
+        else {
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(due - now + std::chrono::microseconds(999)).count();
+            *timeout_ms = static_cast<int>(std::min<long long>(ms, INT32_MAX));
+        }
+        return n;
+    }
+    /* Wait up to MILLISECONDS (-1: until something happens) for the app's turn. App-thread. */
+    void wait(int milliseconds) {
+        if (!milliseconds) return;
+        pollfd fds[3]; int due;
+        size_t n = wait_set(fds, 3, &due);
+        int timeout = milliseconds < 0 ? due : due < 0 ? milliseconds : std::min(due, milliseconds);
+        if (::poll(fds, n, timeout) < 0 && errno != EINTR) throw std::runtime_error("poll failed");
+    }
+    /* One pass: the app's bus, queued updates, timeouts, system dialog answers. App-thread. */
+    void pump() {
+        for (unsigned i = 0; i < 64 && dispatch(connection.get()); ++i) {}
+        drain();
+        pump_system();
+        /* A translation change the firmware handled meanwhile is a state change the app may have
+         * opted into (bread_app_translation_revision): end the wait so it hears of it. */
+        if (translation_revision) {
+            uint32_t revision = __atomic_load_n(translation_revision, __ATOMIC_RELAXED);
+            if (revision != pumped_revision) { pumped_revision = revision; wake(); }
+        }
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        if (input_overflow) throw std::runtime_error("native input queue overflow; restart application");
     }
     /* The app's own screen is current: the root, or any container it made. Caller holds ui_mutex. */
     bool app_current() { return root_current || current_is_ours(); }
@@ -588,6 +683,9 @@ struct BrtRuntime {
          * BRT_RECOVER_OVERFLOW instead empties the queue, counts it and starts
          * a new surface epoch, which the SDK reports as a state change. */
         if (input_overflow) { ++inputs_lost; return true; }
+        /* The key, a recovered overflow (a state change) or a fatal one (the next poll fails) is
+         * the app's to see now; inside a firmware callback, finish_native wakes it instead. */
+        if (!native_depth && !focus_transition) wake();
         if (inputs.size() == 128) {
             drop_inputs(); ++inputs_lost;
             if (flags & BRT_RECOVER_OVERFLOW) { ++overflows; ++surface_epoch; ++generation; }
@@ -985,6 +1083,10 @@ struct BrtRuntime {
      * event if it is a key, is dropped (and counted and logged); anything else is kept, up to a
      * hard 4096. */
     void report(const BrtEvent &event) {
+        /* Reported inside a firmware callback, the app is woken when the callback finishes
+         * (finish_native): until then the firmware refuses its speech and sounds. */
+        bool in_callback;
+        { std::lock_guard<std::recursive_mutex> lock(ui_mutex); in_callback = native_depth || focus_transition; }
         std::lock_guard<std::mutex> lock(activated_mutex);
         if (event.kind == BRT_EVENT_FOCUSED && !events.empty() && events.back().kind == BRT_EVENT_FOCUSED &&
             events.back().container == event.container) { events.back() = event; return; }
@@ -1007,6 +1109,7 @@ struct BrtRuntime {
             else if (drop) return;
         }
         events.push_back(event);
+        if (!in_callback) wake();
     }
     /* An action row (any container). On a list it is reported; choosing a row of an askChoice
      * dialog answers and closes it; Enter on a message dismisses it like any other key. */
@@ -1096,9 +1199,13 @@ struct BrtRuntime {
     void validate(void *container, void *prompt, const std::wstring *value,
                   void (*original)(void*,void*,const std::wstring*)) noexcept {
         auto self = this;
+        bool counted = false;
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             bool done = self->closing;
+            /* Updates the app makes on hearing the commit wait until the stock body has left
+             * edit mode (and a form moved on), as for a key. */
+            if (!done) { ++native_depth; ++generation; counted = true; }
             for (const auto &node : self->nodes) {
                 if (done) break;
                 for (auto &text : node->texts) if (text.prompt == prompt) {
@@ -1109,6 +1216,7 @@ struct BrtRuntime {
             }
         }
         try { original(container, prompt, value); } catch (...) {}
+        if (counted) finish_native();
     }
     /* Exit while editing cancels: after the stock body leaves edit mode, put back the last
      * committed value, so the display and brt_text_value agree. Not reported. */
@@ -1203,7 +1311,7 @@ struct BrtRuntime {
      * with a menu of its own; not while a text field is being edited. */
     bool menu_key(const std::shared_ptr<Container> &node, const void *event) noexcept {
         try {
-            if (node->kind != ContainerKind::List || !event) return false;
+            if ((node->kind != ContainerKind::List && node->kind != ContainerKind::Form) || !event) return false;
             std::array<uint32_t,5> raw{}; std::memcpy(raw.data(), event, 20);
             if (raw[0] != 2 || (raw[1] != 1 && raw[1] != 255)) return false;
             char name[96]{};
@@ -1406,6 +1514,11 @@ struct BrtRuntime {
     void add_prompt(Container &node, const Shared &prompt, const std::function<void()> &record,
                     bool show_first = true, size_t index = SIZE_MAX) {
         bool first = show_first && row_count(node) == 0;
+        /* A widget added to a form goes before its confirm and cancel rows, so a cursor on one of
+         * them stays there. (Before its first widget, index 0 is where the form opens.) */
+        Spot spot;
+        if (node.kind == ContainerKind::Form && row_count(node) > 0) spot = cursor_spot(node);
+        spot.focus = nullptr;
         if (node.kind == ContainerKind::Form)    /* before its confirm and cancel rows */
             symbol<Shared(*)(void*,Shared)>(libraries[0], "_ZN10FormDialog9addPromptESt10shared_ptrI6PromptE")
                 (node.native.get(), prompt);
@@ -1421,6 +1534,7 @@ struct BrtRuntime {
             else node.order.insert(node.order.begin() + static_cast<long>(index), prompt.get());
             record();
         }
+        keep_focus(node, spot);
         if (first && visible(node))
             symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(node.native.get(), true);
     }
@@ -1604,14 +1718,29 @@ struct BrtRuntime {
             "_ZN10EditPrompt8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb")(prompt, value, true);
     }
     void set_text_now(Container &node, uint32_t id, const std::string &value) {
-        void *p = nullptr; Shared keep;
+        void *p = nullptr; Shared keep; bool editing;
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             for (const auto &text : node.texts) if (text.id == id) { p = text.prompt; keep = text.ref; break; }
             if (!p) throw std::runtime_error("unknown text field id");
-            if (static_cast<unsigned char*>(p)[profile->edit_mode]) throw std::runtime_error("text field is being edited");
+            /* Being edited: the edit buffer is the key thread's, so it is replaced only while it
+             * still holds the committed value (the field just landed on, as a form does when it
+             * becomes current; the firmware's changed flag stays set from earlier edits).
+             * Otherwise the value is held as the committed one: Exit puts it back (root_discard),
+             * and Enter commits what was typed, reported as usual. */
+            editing = static_cast<unsigned char*>(p)[profile->edit_mode];
+            if (editing) {
+                auto &text = *std::find_if(node.texts.begin(), node.texts.end(), [&](const Text &t) { return t.prompt == p; });
+                auto shown = symbol<std::string(*)(void*)>(libraries[0], "_ZN10EditPrompt8getValueB5cxx11Ev")(p);
+                if (shown != text.value) { text.value = value; return; }
+            }
         }
         text_set_value(p, value);
+        if (editing) {   /* selected whole, as the field is when editing opens */
+            size_t length = 0;
+            for (unsigned char c : value) length += (c & 0xC0) != 0x80;
+            symbol<void(*)(void*,unsigned,unsigned)>(libraries[0], "_ZN10EditPrompt12setSelectionEjj")(p, 0, static_cast<unsigned>(length));
+        }
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             for (auto &text : node.texts) if (text.prompt == p) { text.value = value; break; }
@@ -1744,23 +1873,48 @@ struct BrtRuntime {
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
         return index >= 0 && static_cast<size_t>(index) < node.order.size() ? node.order[index] : nullptr;
     }
+    /* Where the firmware's cursor is: on one of the node's rows (FOCUS), or on a form's confirm
+     * or cancel row (TAIL 0 or 1), which follow its widgets and are not in node.order. */
+    struct Spot { void *focus = nullptr; int tail = -1; };
+    Spot cursor_spot(Container &node) {
+        Spot spot;
+        if (!running) return spot;
+        int index = symbol<int(*)(const void*)>(libraries[0], "_ZNK9Container15getCurrentIndexEv")(node.native.get());
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        if (index >= 0 && static_cast<size_t>(index) < node.order.size()) spot.focus = node.order[index];
+        else if (node.kind == ContainerKind::Form && index >= 0) spot.tail = index - static_cast<int>(node.order.size());
+        return spot;
+    }
     /* addPrompt(prompt, index) and removePrompt leave the cursor's index where it was, so a row
-     * inserted or removed above it would silently change the current row under a display still
-     * showing the old one. Put the cursor back on FOCUS (setIndex does not redraw: the same row
-     * stays shown); if FOCUS was removed, show the row that took its place. */
-    void keep_focus(Container &node, void *focus) {
-        if (!running || !focus) return;
+     * inserted or removed above it would silently change the current row. Put the cursor back on
+     * the row it was on (setIndex does not redraw), drawn again silently; if that row was removed,
+     * show the row that took its place. A form's confirm or cancel row moves with the widgets'
+     * count, and still shows itself. */
+    void keep_focus(Container &node, const Spot &spot) {
+        if (!running || (!spot.focus && spot.tail < 0)) return;
         auto set_index = symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi");
         int now = symbol<int(*)(const void*)>(libraries[0], "_ZNK9Container15getCurrentIndexEv")(node.native.get());
         int position = -1, size;
+        void *focus = spot.focus;
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             auto at = std::find(node.order.begin(), node.order.end(), focus);
-            if (at != node.order.end()) position = static_cast<int>(at - node.order.begin());
+            if (focus && at != node.order.end()) position = static_cast<int>(at - node.order.begin());
             size = static_cast<int>(node.order.size());
         }
-        if (position >= 0) {
-            if (position != now) set_index(node.native.get(), position);
+        if (!focus) {
+            if (now != size + spot.tail) {
+                set_index(node.native.get(), size + spot.tail);
+                if (visible(node))
+                    symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(node.native.get(), false);
+            }
+        } else if (position >= 0) {
+            if (position != now) {
+                set_index(node.native.get(), position);
+                /* addPrompt at or above the cursor can draw the row that took the index meanwhile;
+                 * draw FOCUS again, without speaking it. */
+                if (visible(node)) symbol<void(*)(void*,bool)>(libraries[0], "_ZN6Prompt14refreshDisplayEb")(focus, false);
+            }
         } else if (size) {
             int index = std::max(0, std::min(now, size - 1));
             if (index != now) set_index(node.native.get(), index);
@@ -1769,9 +1923,9 @@ struct BrtRuntime {
         }
     }
     void insert_row_now(Container &node, size_t index, uint32_t id, const std::string &text) {
-        void *focus = focused_prompt(node);
+        Spot spot = cursor_spot(node);
         append_action(node, id, text, true, index);
-        keep_focus(node, focus);
+        keep_focus(node, spot);
     }
     /* Container::removePrompt takes the Container's mutex. The prompt is kept for the grace
      * period. */
@@ -1786,7 +1940,7 @@ struct BrtRuntime {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             for (auto &pr : node.progresses) if (pr.prompt == p) { stop_progress(p); break; }
         }
-        void *focus = focused_prompt(node);
+        Spot spot = cursor_spot(node);
         symbol<void(*)(void*,void*)>(libraries[0], "_ZN9Container12removePromptEP6Prompt")(node.native.get(), p);
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
@@ -1801,10 +1955,36 @@ struct BrtRuntime {
             node.order.erase(std::remove(node.order.begin(), node.order.end(), p), node.order.end());
             if (last_focus == p) last_focus = nullptr;
         }
-        keep_focus(node, focus);
+        keep_focus(node, spot);
     }
+    /* removePrompt, then Container::addPrompt(prompt, TO) with the same prompt: on a form too,
+     * where TO stays before its confirm and cancel rows. The cursor stays on its row. */
+    void move_row_now(Container &node, size_t from, size_t to) {
+        void *p; Shared keep;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (from >= node.order.size() || to >= node.order.size()) throw std::runtime_error("invalid row");
+            p = node.order[from];
+            auto find = [&](const auto &rows) { for (const auto &row : rows) if (row.prompt == p) keep = row.ref; };
+            find(node.actions); find(node.toggles); find(node.texts); find(node.choices); find(node.statuses);
+            find(node.progresses);
+            if (!keep) throw std::runtime_error("invalid row");
+        }
+        if (from == to) return;
+        Spot spot = cursor_spot(node);
+        symbol<void(*)(void*,void*)>(libraries[0], "_ZN9Container12removePromptEP6Prompt")(node.native.get(), p);
+        symbol<Shared(*)(void*,Shared,int)>(libraries[0], "_ZN9Container9addPromptESt10shared_ptrI6PromptEi")
+            (node.native.get(), keep, static_cast<int>(to));
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            node.order.erase(node.order.begin() + static_cast<long>(from));
+            node.order.insert(node.order.begin() + static_cast<long>(to), p);
+        }
+        keep_focus(node, spot);
+    }
+    /* A form's confirm and cancel rows follow its widgets. */
     void set_cursor_now(Container &node, size_t index) {
-        if (index >= row_count(node)) throw std::runtime_error("invalid cursor row");
+        if (index >= row_count(node) + (node.kind == ContainerKind::Form ? 2 : 0)) throw std::runtime_error("invalid cursor row");
         symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi")(node.native.get(), static_cast<int>(index));
         if (visible(node))
             symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(node.native.get(), true);
@@ -2469,6 +2649,7 @@ struct BrtRuntime {
         app = nullptr;
         connection.reset();
         if (display_fd >= 0) close(display_fd);
+        if (wake_fd >= 0) close(wake_fd);
         if (instance == this) instance = nullptr;
         /* Keep DSOs loaded: toolkit singleton callbacks can outlive the app. */
     }
@@ -2506,6 +2687,10 @@ extern "C" BrtRuntime *brt_open(const char *directory, const char *name, int act
         auto factory = symbol<Connection(*)()>(self->libraries[3], "_ZN5sdbus25createSystemBusConnectionEv");
         self->connection = factory();
         self->dispatch = symbol<bool(*)(void*)>(self->libraries[3], "_ZN5sdbus8internal10Connection21processPendingRequestEv");
+        self->poll_data = symbol<void(*)(BrtRuntime::PollData*, const void*)>(self->libraries[3],
+            "_ZNK5sdbus8internal10Connection20getEventLoopPollDataEv");
+        self->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (self->wake_fd < 0) throw std::runtime_error("eventfd failed");
         self->leave = symbol<void(*)(void*)>(self->libraries[3], "_ZN5sdbus8internal10Connection14leaveEventLoopEv");
         symbol<void(*)(void*)>(self->libraries[3], "_ZN5sdbus8internal10Connection19enterEventLoopAsyncEv")(self->connection.get());
         self->async = true;
@@ -2545,6 +2730,7 @@ extern "C" BrtRuntime *brt_open(const char *directory, const char *name, int act
         self->action_table[12] = reinterpret_cast<void*>(BrtRuntime::prompt_focus);
         self->current_container = symbol<void*(*)(void*)>(self->libraries[0], "_ZN7BaseApp19getCurrentContainerEv");
         self->translation_revision = symbol<const uint32_t*>(self->libraries[0], "_ZN9Container17lazyInvalidateInxE");
+        self->pumped_revision = __atomic_load_n(self->translation_revision, __ATOMIC_RELAXED);
         self->combination_ctor = symbol<void(*)(void*,const void*)>(RTLD_DEFAULT,"_ZN19KeyCombinationEventC1ERKN4Keys5EventE");
         self->combination_destroy = symbol<void(*)(void*)>(RTLD_DEFAULT,"_ZN19KeyCombinationEventD1Ev");
         BrtRuntime::instance = self.get();
@@ -2734,7 +2920,8 @@ extern "C" int brt_set_cursor(BrtRuntime *self, uint32_t container, size_t index
         error.clear(); if (!self) throw std::runtime_error("invalid cursor row");
         self->check();
         uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
-            if (index >= node.items.size()) throw std::runtime_error("invalid cursor row");
+            if (index >= node.items.size() + (node.kind == ContainerKind::Form ? 2 : 0))
+                throw std::runtime_error("invalid cursor row");
         });
         return self->enqueue_on(serial, [self, index](const std::shared_ptr<Container> &node) {
             self->set_cursor_now(*node, index);
@@ -2760,12 +2947,26 @@ extern "C" int brt_remove_row(BrtRuntime *self, uint32_t container, size_t index
         error.clear(); if (!self) throw std::runtime_error("invalid row");
         self->check();
         uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
-            if (node.kind == ContainerKind::Form) throw std::runtime_error("a form holds widgets only, added in order");
             if (index >= node.items.size()) throw std::runtime_error("invalid row");
             node.items.erase(node.items.begin() + static_cast<long>(index));
         });
         return self->enqueue_on(serial, [self, index](const std::shared_ptr<Container> &node) {
             self->remove_row_now(*node, index);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_move_row(BrtRuntime *self, uint32_t container, size_t from, size_t to) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid row");
+        self->check();
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
+            if (from >= node.items.size() || to >= node.items.size()) throw std::runtime_error("invalid row");
+            auto item = node.items[from];
+            node.items.erase(node.items.begin() + static_cast<long>(from));
+            node.items.insert(node.items.begin() + static_cast<long>(to), item);
+        });
+        return self->enqueue_on(serial, [self, from, to](const std::shared_ptr<Container> &node) {
+            self->move_row_now(*node, from, to);
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
@@ -3349,43 +3550,38 @@ extern "C" int brt_start(BrtRuntime *self) {
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
+/* Each poll takes the wake-up first, so anything queued after its pass wakes the wait. It makes a
+ * pass, and if that finds nothing, waits (MILLISECONDS, or -1 until something happens) and makes
+ * one more. */
 extern "C" int brt_poll(BrtRuntime *self, int milliseconds, uint32_t *row) {
     try {
-        error.clear(); if (!self || !self->running || !row || milliseconds < 0 || milliseconds > 1000)
+        error.clear(); if (!self || !self->running || !row || milliseconds < -1)
             throw std::runtime_error("invalid poll");
         self->check();
-        for (unsigned i = 0; i < 64 && self->dispatch(self->connection.get()); ++i) {}
-        self->drain();
-        self->pump_system();
-        {
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            if (self->input_overflow) throw std::runtime_error("native input queue overflow; restart application");
-        }
-        {
+        self->take_wake();
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass) self->wait(milliseconds);
+            self->pump();
             std::lock_guard<std::mutex> lock(self->activated_mutex);
             auto &events = self->events;
             while (!events.empty()) {
                 BrtEvent event = events.front(); events.erase(events.begin());
                 if (event.kind == BRT_EVENT_ACTIVATED) { *row = event.row; return 1; }
             }
+            if (!milliseconds) break;
         }
-        if (milliseconds) usleep(static_cast<useconds_t>(milliseconds) * 1000);
         return 0;
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_poll_event(BrtRuntime *self, int milliseconds, BrtEvent *event) {
     try {
-        error.clear(); if (!self || !self->running || !event || milliseconds < 0 || milliseconds > 1000)
+        error.clear(); if (!self || !self->running || !event || milliseconds < -1)
             throw std::runtime_error("invalid poll");
         self->check();
-        for (unsigned i = 0; i < 64 && self->dispatch(self->connection.get()); ++i) {}
-        self->drain();
-        self->pump_system();
-        {
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            if (self->input_overflow) throw std::runtime_error("native input queue overflow; restart application");
-        }
-        {
+        self->take_wake();
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass) self->wait(milliseconds);
+            self->pump();
             std::lock_guard<std::mutex> lock(self->activated_mutex);
             if (!self->events.empty()) {
                 *event = self->events.front(); self->events.erase(self->events.begin()); return 1;
@@ -3394,9 +3590,28 @@ extern "C" int brt_poll_event(BrtRuntime *self, int milliseconds, BrtEvent *even
                 std::fprintf(stderr, "native host: %zu events dropped\n", self->events_dropped);
                 self->events_dropped = 0;
             }
+            if (!milliseconds) break;
         }
-        if (milliseconds) usleep(static_cast<useconds_t>(milliseconds) * 1000);
         return 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_poll_fds(BrtRuntime *self, struct pollfd *fds, size_t cap, int *timeout_ms) {
+    try {
+        error.clear(); if (!self || !self->running || (!fds && cap) || !timeout_ms) throw std::runtime_error("invalid poll descriptors");
+        self->check();
+        size_t n = self->wait_set(fds, cap, timeout_ms);
+        /* Already there to take: no wait. Inside a firmware callback, finish_native wakes instead. */
+        bool settled;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            settled = !self->native_depth && !self->focus_transition;
+            if (settled && (!self->inputs.empty() || self->input_overflow)) *timeout_ms = 0;
+        }
+        if (settled) {
+            std::lock_guard<std::mutex> lock(self->activated_mutex);
+            if (!self->events.empty()) *timeout_ms = 0;
+        }
+        return static_cast<int>(n);
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" int brt_set_surface(BrtRuntime *self, const BrtSurfaceOptions *options) {
@@ -3411,22 +3626,26 @@ extern "C" int brt_set_surface(BrtRuntime *self, const BrtSurfaceOptions *option
 }
 extern "C" int brt_poll_input(BrtRuntime *self, int milliseconds, BrtInput *input) {
     try {
-        error.clear(); if (!self || !self->running || !input || milliseconds < 0 || milliseconds > 1000)
+        error.clear(); if (!self || !self->running || !input || milliseconds < -1)
             throw std::runtime_error("invalid input poll");
         self->check();
-        for (unsigned i=0; i<64 && self->dispatch(self->connection.get()); ++i) {}
-        self->drain();
-        self->pump_system();
-        {
-            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
-            if (self->input_overflow) throw std::runtime_error("native input queue overflow; restart application");
-            if (!self->inputs.empty() && !self->native_depth && !self->focus_transition) {
-                *input=self->inputs.front(); self->inputs.erase(self->inputs.begin());
-                self->input_frame=self->input_frames.front(); self->input_frames.erase(self->input_frames.begin());
-                input->generation=self->generation; return 1;
+        self->take_wake();
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass) self->wait(milliseconds);
+            self->pump();
+            {
+                std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+                if (!self->inputs.empty() && !self->native_depth && !self->focus_transition) {
+                    *input=self->inputs.front(); self->inputs.erase(self->inputs.begin());
+                    self->input_frame=self->input_frames.front(); self->input_frames.erase(self->input_frames.begin());
+                    input->generation=self->generation; return 1;
+                }
             }
+            if (!milliseconds) break;
+            /* An event is the caller's to take (bread_app_poll gathers them next). */
+            std::lock_guard<std::mutex> lock(self->activated_mutex);
+            if (!self->events.empty()) break;
         }
-        if (milliseconds) usleep(static_cast<useconds_t>(milliseconds)*1000);
         return 0;
     } catch (const std::exception &e) { error=e.what(); return -1; }
 }

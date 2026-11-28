@@ -24,7 +24,7 @@ struct Entry {
     unsigned id = 0; std::string app_id, name, exec;
     std::vector<std::string> extensions;  // lowercase, dot-prefixed; empty: no file types
     bool override_extensions = false;     // extensions_mode=override
-    std::string menu, service;            // bread-menu sync keys; unused here
+    std::string menu, service;            // bread-menu sync keys; service is also passed at launch
 };
 struct Result { size_t maps, inserted, rejected; };
 
@@ -39,7 +39,8 @@ bool parse_text(const std::string &text, Entry &entry, std::string &why);
 bool parse_extensions(const std::string *extensions, const std::string *mode, Entry &entry, std::string &why);
 // system: the /etc registry, whose entries must have an id= (no allocation table in recovery).
 std::vector<Entry> load_registry(const char *dir, bool system = false);
-// Baker's exec value: Baker runs it through /bin/sh, so the application learns its number.
+// Baker's exec value: Baker runs it through /bin/sh, so the application learns its number, D-Bus
+// name and name, as from bread-menu's launcher.
 std::string launch_command(const Entry &entry);
 Result inject(const std::vector<Entry> &entries, const char *process, const std::string &exe_sha);
 void run(const char *process);

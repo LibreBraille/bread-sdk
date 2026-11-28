@@ -11,7 +11,10 @@ unsigned bread_app_abi_version(void);
  * braille surface, and bread_app_surface does not apply to it. Either kind of app can push surface
  * screens (bread_app_push_surface). */
 enum {BREAD_APP_WIDGETS=1};
-/* activity 0: the number in BREAD_ACTIVITY, which Baker sets for every registry application. */
+/* activity 0: the number in BREAD_ACTIVITY, which Baker sets for every registry application. A
+ * name or service_name left NULL or "": the ones bread-menu's launcher sets in BREAD_APP_NAME and
+ * BREAD_SERVICE (from bread-menuext 0.3-2 and runtime 0.3-7), the registry's name and
+ * com.humanware.app.SERVICE. */
 typedef struct {const char *name,*service_name;int activity;size_t width;unsigned flags;} BreadAppOptions;
 /* One line of a surface, for screens the app draws itself (a terminal, a game, a custom control).
  * TEXT is translated with the user's braille settings (COMPUTER: computer braille) and panned by
@@ -52,9 +55,11 @@ BreadApp *bread_app_open(const BreadAppOptions *);
  * and for flags this runtime does not know (BRT_RAW_CELLS, BRT_EDIT_KEYS and BRT_RECOVER_OVERFLOW
  * need bread-app-runtime 0.3-5), so setting a new flag also probes for it. */
 int bread_app_surface(BreadApp *,uint64_t view_id,unsigned flags);
-/* One input from the top screen, waiting up to MILLISECONDS (at most 1000): 1 an input, 0 none,
- * -1 error. Keys are queued until polled: poll at least every few hundred milliseconds, even
- * while working. A surface's inputs (see BrtInput in native_runtime.h for its fields):
+/* One input from the top screen, waiting up to MILLISECONDS for something to happen (a key, an
+ * event, a firmware callback finishing, a bus message, a timeout due), or with -1 until something
+ * does (runtime 0.3-7; see brt_poll_event): 1 an input, 0 none, -1 error. Keys are queued until
+ * polled: while working rather than waiting here, poll at least every few hundred milliseconds.
+ * A surface's inputs (see BrtInput in native_runtime.h for its fields):
  *   COMMAND  a navigation or editing command (BRT_COMMAND_*), VALUE the key's code
  *   TEXT     a typed character, VALUE a code point (see below)
  *   RAW      an unresolved key with BRT_RAW_TERMINAL, VALUE its code
@@ -81,6 +86,9 @@ int bread_app_surface(BreadApp *,uint64_t view_id,unsigned flags);
  * BRT_RECOVER_OVERFLOW (0.3-5), which drops them and reports STATE. bread_app_lost counts what was
  * dropped. */
 int bread_app_poll(BreadApp *,int milliseconds,BrtInput *);
+/* The descriptors to wait on with the app's own, and the time until the next poll is due in
+ * TIMEOUT_MS (-1: none): see brt_poll_fds. Then bread_app_poll with 0. Runtime 0.3-7. */
+int bread_app_poll_fds(BreadApp *,struct pollfd *fds,size_t cap,int *timeout_ms);
 int bread_app_state(BreadApp *,BrtState *);
 /* Launch argument from the firmware's own argument parser, exactly as stock apps
  * receive it. Baker's file-manager launches use key "content" with the file's
@@ -272,9 +280,9 @@ uint32_t bread_app_top(BreadApp *);
  *              popped
  *   FOCUSED    screen, row, value: the row (id) now focused on the display, and its index
  *   MENU       screen, row, value: the context-menu key (Space+M; Space+H on the NLS eReader;
- *              Ctrl+M on a QWERTY keyboard) on a list screen, with the focused row's id and
- *              index (0 and -1 on an empty screen); answer it with a menu such as
- *              bread_app_ask_choice
+ *              Ctrl+M on a QWERTY keyboard) on a list screen or a form (from runtime 0.3-7), with
+ *              the focused row's id and index (0 and -1 on an empty screen, and on a form's
+ *              confirm and cancel rows); answer it with a menu such as bread_app_ask_choice
  *   KEY        screen, row, value: a key the screen takes (bread_app_keys), with the focused
  *              row's id, and the key code as value
  *   SYSTEM     -, row, value: a system question's answer (bread_app_system): its id as row,
@@ -292,6 +300,7 @@ int bread_app_rows(BreadApp *,uint32_t screen,const BrtRow *rows,size_t count);
 int bread_app_label(BreadApp *,uint32_t screen,size_t row,const char *text);
 int bread_app_insert_row(BreadApp *,uint32_t screen,size_t index,uint32_t id,const char *label);
 int bread_app_remove_row(BreadApp *,uint32_t screen,size_t index);
+int bread_app_move_row(BreadApp *,uint32_t screen,size_t from,size_t to);   /* runtime 0.3-7 */
 int bread_app_cursor(BreadApp *,uint32_t screen,size_t row);
 /* Whether Exit on the ROOT list goes back (app handles it, stays open) or leaves the app (default
  * on the top page). An app rendering its own pages on the root list sets this per page. */

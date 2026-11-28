@@ -6,6 +6,7 @@
 extern "C" {
 #endif
 typedef struct BrtRuntime BrtRuntime;
+struct pollfd;
 typedef struct { uint32_t id; const char *label; } BrtRow;
 /* surface_current: the current container is a surface (the root in surface mode, or one made by
  * brt_create_surface); current: its id, or BRT_NO_PARENT when it is not one of the app's. */
@@ -175,7 +176,9 @@ int brt_editor_text(BrtRuntime *, uint32_t container, char *buffer, size_t size)
 /* The firmware's FormDialog: the widgets the app adds to it (brt_add_text, brt_add_toggle,
  * brt_add_choice, brt_add_status with its id, in order; not action rows), then a CONFIRM row and a
  * CANCEL row. Shown with a text field first, it opens editing it. Committing a field reports it
- * and moves to the next, as in any list. The confirm row answers 1; the cancel row or Exit
+ * and moves to the next, as in any list. From runtime 0.3-7 its widgets can be removed and moved
+ * (brt_remove_row, brt_move_row) and the cursor put on its confirm and cancel rows (brt_set_cursor
+ * with the number of widgets, and one more). The confirm row answers 1; the cancel row or Exit
  * answers 0; either returns to its PARENT (required). Cancelling does not undo values already
  * committed (each was reported as it was), so the app keeps what it needs to restore. TITLE is
  * only a silent name. */
@@ -201,10 +204,11 @@ int brt_destroy_container(BrtRuntime *, uint32_t container);
  *              the user (moving, first-letter navigation) or a container becoming current
  *              (Prompt::onFocus). Rows the firmware makes itself (a choice row's list, a
  *              question's rows) are not reported.
- *   MENU       container, row, value: the device's context-menu key in a list container (Space+M;
- *              Space+H on the NLS eReader, where Space+M is the main menu; Ctrl+M on a QWERTY
- *              keyboard), with the focused row's id and display index (row 0 and -1 when it has
- *              no rows); not while a text field is being edited. The firmware has no general
+ *   MENU       container, row, value: the device's context-menu key in a list container or a form
+ *              (Space+M; Space+H on the NLS eReader, where Space+M is the main menu; Ctrl+M on a
+ *              QWERTY keyboard), with the focused row's id and display index (row 0 and -1 when
+ *              it has no rows; on a form's confirm or cancel row, row 0 and -1); not while a text
+ *              field is being edited. The firmware has no general
  *              context menu of its own (its apps each build theirs): answer it with a menu, such
  *              as brt_create_ask_choice
  *   KEY        container, row, value: a key the container takes (brt_set_keys), with the focused
@@ -217,6 +221,18 @@ enum BrtEventKind { BRT_EVENT_ACTIVATED = 1, BRT_EVENT_CLOSED, BRT_EVENT_EXIT, B
 enum BrtCloseReason { BRT_CLOSED_BY_USER = 0, BRT_CLOSED_BY_TIMEOUT = 1 };
 typedef struct { enum BrtEventKind kind; uint32_t container; uint32_t row; int32_t value; } BrtEvent;
 int brt_poll_event(BrtRuntime *, int milliseconds, BrtEvent *);
+/* POLLING. brt_poll_event, brt_poll_input and brt_poll make a pass (the app's bus, queued updates,
+ * timeouts, system dialog answers) and return what it found; finding nothing, they wait up to
+ * MILLISECONDS for something to happen (a key, an event, a firmware callback finishing, a bus
+ * message, a timeout due) and make one more pass. MILLISECONDS -1 waits until something happens;
+ * 0 never waits. brt_poll_input also stops waiting when an event is queued, for the caller to take.
+ * (Before runtime 0.3-7 they slept the whole time, at most 1000 ms, and -1 was invalid.)
+ *
+ * An app with descriptors of its own waits on brt_poll_fds's with them instead: it fills at most
+ * CAP (3 is enough) and gives the time until the runtime next has work due in TIMEOUT_MS (-1:
+ * none, 0: something to take now), and the app then polls with 0. Returns how many it filled, -1
+ * on error. */
+int brt_poll_fds(BrtRuntime *, struct pollfd *fds, size_t cap, int *timeout_ms);
 /* A TOAST is shown by the firmware's notification centre (com.humanware.app.notification, the
  * service that BaseApp::displayToast calls over D-Bus) over whatever is current, this app's
  * screens or another app's, so it works while the app is in the background too. It shows for the
@@ -246,6 +262,10 @@ int brt_set_label(BrtRuntime *, uint32_t container, size_t row, const char *);
  * another row); removing the focused row shows the row the cursor lands on. */
 int brt_insert_row(BrtRuntime *, uint32_t container, size_t index, uint32_t id, const char *label);
 int brt_remove_row(BrtRuntime *, uint32_t container, size_t index);
+/* Move the row (an action row or a widget) at display index FROM to TO, with the cursor staying
+ * on the row it was on, on a list or a form (runtime 0.3-7; from then, a form's widgets can be
+ * removed too). */
+int brt_move_row(BrtRuntime *, uint32_t container, size_t from, size_t to);
 /* Append a native ToggleValuePrompt row after the existing rows (a fresh brt_set_rows clears it
  * too); widget ids must be unique within the container. on_label/off_label are the
  * value text for the two states; initial != 0 starts in the first (on) state. Activating the
@@ -274,7 +294,10 @@ int brt_add_text(BrtRuntime *, uint32_t container, uint32_t id, const char *labe
 /* A multi-line text field (the firmware's MultilineEditPrompt), for notes and longer text: like
  * brt_add_text, but while editing Enter inserts a line break, so the value may span lines. */
 int brt_add_multiline(BrtRuntime *, uint32_t container, uint32_t id, const char *label, const char *initial);
-/* Replace the value. Fails (through the poll if queued) while the user is editing the field. */
+/* Replace the value. While the user is editing the field, it replaces what they are editing if
+ * they have typed nothing yet; otherwise it becomes the committed value (Exit puts it back, Enter
+ * commits what they typed). Before runtime 0.3-7 it failed (through the poll if queued) while the
+ * field was being edited. */
 int brt_set_text(BrtRuntime *, uint32_t container, uint32_t id, const char *value);
 /* The last committed value (UTF-8): copies up to SIZE-1 bytes and a NUL into BUFFER (which may
  * be NULL when SIZE is 0) and returns the full length, or -1. Uncommitted typing is not seen. */

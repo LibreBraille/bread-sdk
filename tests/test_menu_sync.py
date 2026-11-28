@@ -211,7 +211,8 @@ class Install(SyncBase):
         self.assert_installed('package_manager', PM_ROW)
         self.assert_installed('braille_shell', BS_ROW)
         self.assertEqual(self.read('usr/bin/bread-braille-shell'),
-                         '#!/bin/sh\nexport BREAD_ACTIVITY=1004\n'
+                         '#!/bin/sh\nexport BREAD_ACTIVITY=1004\nexport BREAD_SERVICE=com.humanware.app.braille_shell\n'
+                         "export BREAD_APP_NAME='braille shell'\n"
                          'exec /opt/bin/bread-app-run /opt/lib/braille-shell/braille-shell --daemon\n')
         self.assertEqual(self.read('mnt/profile/appsConfigs/braille_shell.xml'),
                          '<version>0.60</version>\n<app id="org.librebraille.BrailleShell"><type>app</type>'
@@ -1269,6 +1270,16 @@ class ActivityNumbers(SyncBase):
         return self.read(IDS) if self.exists(IDS) else ''
 
     @each_shell
+    def test_the_launcher_passes_the_activity_d_bus_name_and_name(self):
+        self.conf('notes.conf', 'app_id=org.example.notes\nname=notes (beta) 2.0\nexec=/usr/bin/env\nmenu=notes\nservice=notes\n')
+        self.sync()
+        run = subprocess.run(['sh', str(self.root / 'usr/bin/bread-notes')], capture_output=True, text=True, env={'PATH': '/usr/bin:/bin'})
+        lines = run.stdout.splitlines()
+        self.assertIn('BREAD_ACTIVITY=2000', lines)
+        self.assertIn('BREAD_SERVICE=com.humanware.app.notes', lines)
+        self.assertIn('BREAD_APP_NAME=notes (beta) 2.0', lines)
+
+    @each_shell
     def test_numbers_are_allocated_kept_and_released(self):
         self.conf('b.conf', app('b', 'menu=b\nservice=b\n'))
         self.conf('c.conf', app('c'))
@@ -1283,7 +1294,8 @@ class ActivityNumbers(SyncBase):
         self.conf('a.conf', app('a'))
         self.sync()
         self.assertEqual(self.ids(), '2000 org.example.b\n2001 org.example.c\n2002 org.example.a\n')
-        self.assertEqual(self.read('usr/bin/bread-b'), '#!/bin/sh\nexport BREAD_ACTIVITY=2000\nexec /opt/bin/b\n')
+        self.assertEqual(self.read('usr/bin/bread-b'), "#!/bin/sh\nexport BREAD_ACTIVITY=2000\nexport BREAD_SERVICE=com.humanware.app.b\n"
+                         "export BREAD_APP_NAME='b'\nexec /opt/bin/b\n")
         # A removed entry's number is free again; an invalid one keeps its own.
         (self.root / APPS_D / 'b.conf').unlink()
         self.conf('c.conf', app('c', 'color=blue\n'))
@@ -1365,9 +1377,10 @@ class Migration(SyncBase):
 
     @staticmethod
     def renamed(data):
-        # The new name, and a launcher that passes the activity number.
+        # The new name, and a launcher that passes the activity number, D-Bus name and name.
         return data.replace(b'org.bread.menutest.1001', PM_APP.encode()).replace(
-            b'#!/bin/sh\nexec ', b'#!/bin/sh\nexport BREAD_ACTIVITY=1001\nexec ')
+            b'#!/bin/sh\nexec ', b"#!/bin/sh\nexport BREAD_ACTIVITY=1001\nexport BREAD_SERVICE=com.humanware.app.package_manager\n"
+            b"export BREAD_APP_NAME='package manager'\nexec ")
 
     @each_shell
     def test_generated_files_match_integrate_sh_byte_for_byte(self):
@@ -1576,6 +1589,27 @@ class ParserParity(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.build.cleanup()
+
+    def test_launcher_and_baker_pass_the_same_environment(self):
+        # Baker starts an app through its activity table (launch_command), or a menu row through
+        # bread-menu's launcher: either way it learns its number, D-Bus name and name alike.
+        conf = 'id=2100\napp_id=org.example.notes\nname=notes (beta) 2.0\nexec=/usr/bin/env\nmenu=notes\nservice=notes\n'
+        work = Path(self.build.name)
+        (work / 'notes.conf').write_text(conf)
+        command = subprocess.run([self.harness, 'launch', str(work / 'notes.conf')], capture_output=True, text=True)
+        self.assertEqual(command.returncode, 0, command.stdout + command.stderr)
+        baker = subprocess.run(['/bin/sh', '-c', command.stdout.strip()], capture_output=True, text=True, env={'PATH': '/usr/bin:/bin'})
+        sync = Install('test_fresh_install_writes_everything_in_registry_order')   # for its fake reader
+        sync.setUp()
+        try:
+            sync.conf('notes.conf', conf)
+            sync.sync()
+            launcher = subprocess.run(['sh', str(sync.root / 'usr/bin/bread-notes')], capture_output=True, text=True, env={'PATH': '/usr/bin:/bin'})
+        finally:
+            sync.doCleanups()
+        bread = lambda out: sorted(line for line in out.splitlines() if line.startswith('BREAD_'))
+        self.assertEqual(bread(baker.stdout), ['BREAD_ACTIVITY=2100', 'BREAD_APP_NAME=notes (beta) 2.0', 'BREAD_SERVICE=com.humanware.app.notes'])
+        self.assertEqual(bread(launcher.stdout), bread(baker.stdout))
 
     def test_reserved_tables_match(self):
         native = re.findall(r'\{(\d+), "([^"]+)"\}', (BASE / 'menuext/source/menuext.h').read_text().split('reserved_ids[] = {', 1)[1].split('};', 1)[0])

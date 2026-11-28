@@ -42,7 +42,7 @@ int main(void) {
     while (!stopping) {
         if (bread_app_surface(app, 100, BRT_CAN_BACK) < 0) break;
         BrtInput event;
-        int ready = bread_app_poll(app, 20, &event);
+        int ready = bread_app_poll(app, -1, &event);   /* until something happens */
         if (ready < 0) break;
         if (ready && event.kind == BRT_INPUT_STATE) { /* focus changed */ }
         if (ready && event.kind == BRT_INPUT_COMMAND && event.command == BRT_COMMAND_BACK)
@@ -61,9 +61,10 @@ int main(void) {
 
 | Call | Purpose |
 | --- | --- |
-| `bread_app_open` | Registers the application under its activity number and D-Bus service name, which must match its registry file. Activity 0 means the number Baker passes in `BREAD_ACTIVITY`. See [When opening fails](#when-opening-fails). |
+| `bread_app_open` | Registers the application under its activity number and D-Bus service name, which must match its registry file. Activity 0 means the number Baker passes in `BREAD_ACTIVITY`. A name or service name left `NULL` or empty means the one Baker passes in `BREAD_APP_NAME` or `BREAD_SERVICE` (bread-menuext 0.3-2 and runtime 0.3-7), so an application needn't repeat its registry file. See [When opening fails](#when-opening-fails). |
 | `bread_app_surface` | Declares the current view of a surface root and its input flags: `BRT_CAN_BACK`, `BRT_DISMISS_ANY`, `BRT_RAW_TERMINAL`, `BRT_EDITING`, and from 0.3-5 `BRT_RAW_CELLS`, `BRT_EDIT_KEYS` and `BRT_RECOVER_OVERFLOW`. See [Changing the view](#changing-the-view). |
-| `bread_app_poll` | Waits up to the given milliseconds (at most 1000) for one input. Returns 1 with an input, 0 on timeout, -1 on error. |
+| `bread_app_poll` | Pumps the firmware and returns one input, waiting up to the given milliseconds for something to happen (a key, an event, a firmware callback finishing, a bus message, a timeout due) when there is none yet: -1 waits until something does, and 0 never waits. Returns 1 with an input, 0 otherwise, -1 on error. A signal also ends the wait. Before runtime 0.3-7 it slept the whole time, at most 1000 ms. |
+| `bread_app_poll_fds` | (Runtime 0.3-7.) For an application with descriptors of its own: the runtime's descriptors to `poll(2)` together with them, and the time until the runtime next has work due (-1: none). After the wait, call `bread_app_poll` with 0. |
 | `bread_app_state` | Reports whether the application is focused (`focused`), whether its root is current (`root_current`), and whether the current screen is one of its surfaces, the root or a pushed one (`surface_current`, with its id in `current`). |
 | `bread_app_present` | Shows a frame on the top screen when it is a surface: text, optional speech text, cursor, and dots added to cells. Returns 1 when shown, 0 when not now (draw again after the next state change), -1 when the text can never be shown. Present only while focused and `surface_current`. |
 | `bread_app_argument` | Reads the launch argument for the current focus; see [Opening files](#opening-files). |
@@ -386,7 +387,7 @@ BrtRow rows[] = {{1, "new note"}, {2, "close"}};
 bread_app_rows(app, 0, rows, 2);
 while (!stopping) {
     BrtInput input;
-    if (bread_app_poll(app, 20, &input) < 0) break;
+    if (bread_app_poll(app, -1, &input) < 0) break;
     BreadEvent event;
     while (bread_app_event(app, &event) == 1) {
         if (event.kind == BREAD_EVENT_ACTIVATED && event.screen == 0 && event.row == 1)
@@ -416,7 +417,7 @@ position, are always kept, past 64 if need be.
 | `BREAD_EVENT_CLOSED` | A screen was closed by Exit, or a message timed out. It is already popped. |
 | `BREAD_EVENT_ANSWERED` | A question, choice list, value dialog or form was answered. It is already popped. |
 | `BREAD_EVENT_FOCUSED` | The cursor moved to another row. |
-| `BREAD_EVENT_MENU` | The context-menu key, with the focused row. Answer it with a menu such as `bread_app_ask_choice`. |
+| `BREAD_EVENT_MENU` | The context-menu key, with the focused row, on a list screen or (from runtime 0.3-7) a form. Answer it with a menu such as `bread_app_ask_choice`. |
 | `BREAD_EVENT_KEY` | A key the screen takes with `bread_app_keys`. |
 | `BREAD_EVENT_SYSTEM` | The answer to a system question from `bread_app_system`. |
 
@@ -425,7 +426,7 @@ These calls work on a list screen, the root or one pushed over it.
 | Task | Calls |
 | --- | --- |
 | Set the rows | `bread_app_rows` |
-| Change rows in place | `bread_app_insert_row`, `bread_app_remove_row`, `bread_app_label`, `bread_app_cursor` |
+| Change rows in place | `bread_app_insert_row`, `bread_app_remove_row`, `bread_app_move_row` (runtime 0.3-7), `bread_app_label`, `bread_app_cursor` |
 | Add widgets | `bread_app_add_toggle`, `bread_app_add_text`, `bread_app_add_choice`, `bread_app_add_status`, `bread_app_add_progress` |
 | Change widgets | The matching `bread_app_set_*` call, or `bread_app_update_progress` for a progress row |
 | Read widgets back | `bread_app_toggle_state`, `bread_app_text_value`, `bread_app_choice_value` |
@@ -447,7 +448,7 @@ pushed to handle Exit itself.
 | `bread_app_ask` | Shows the firmware's question dialog with a confirm and a cancel row. |
 | `bread_app_ask_choice` | Shows a list of choices. Choosing one answers with its row. |
 | `bread_app_value` | Shows a dialog with one text field. Read it with `bread_app_value_text` when its answer arrives: it stays readable until the next poll, or until the screen it returned to closes, whichever is first. |
-| `bread_app_form` | Shows a dialog holding the widgets the application adds to it. Their values stay readable after the answer as a value dialog's do. |
+| `bread_app_form` | Shows a dialog holding the widgets the application adds to it. Their values stay readable after the answer as a value dialog's do. From runtime 0.3-7, widgets can be removed and moved while it shows, and `bread_app_cursor` reaches its confirm and cancel rows (the number of widgets, and one more). |
 | `bread_app_editor` | Shows the firmware's full-screen text editor. Read its text with `bread_app_editor_text` when it closes: like a value dialog's answer, it stays readable until the next poll, or until the screen it returned to closes. |
 | `bread_app_document` | Shows long read-only text in the firmware's document reader. |
 | `bread_app_wait` | Shows the firmware's wait screen while the application works. `BRT_WAIT_PERCENT` adds a percentage and `BRT_WAIT_STEP` a step. Update the message with `bread_app_set_wait`, the percentage with `bread_app_progress` and the step with `bread_app_step`. Pop it when the work is done. Exit closes it, which the application may treat as cancelling. |
@@ -499,7 +500,7 @@ extensions=.md|.org
 | Key | What it does | Rules |
 | --- | --- | --- |
 | `app_id` | The application's name in the main menu and its activity configuration. | 1-96 characters from letters, digits and `._-`, unique, not starting with `com.humanware.`. Use a reverse-DNS name of your own, such as `com.example.notes`. |
-| `id` | The application's activity number, by which Baker launches and focuses it. | Optional, and best left out: `bread-menu sync` then allocates one from 2000 up and keeps it until the registry file is removed. Baker and the generated launcher pass the number in `BREAD_ACTIVITY`, so open activity 0. An explicit `id` is 100 to 65535; 1000-1999 are reserved for system applications (Cellshock's and the NLS editors'). Required in `/etc/bread-menu/apps.d`. |
+| `id` | The application's activity number, by which Baker launches and focuses it. | Optional, and best left out: `bread-menu sync` then allocates one from 2000 up and keeps it until the registry file is removed. Baker passes the number in `BREAD_ACTIVITY`, whether it starts the application from its activity number or through the generated launcher, so open activity 0. An explicit `id` is 100 to 65535; 1000-1999 are reserved for system applications (Cellshock's and the NLS editors'). Required in `/etc/bread-menu/apps.d`. |
 | `name` | Baker's internal name for the activity, shown in its logs. | 1-64 characters from letters, digits, space and `._-+()`. |
 | `exec` | The command Baker runs to start the application, and the command in the generated launcher. Baker adds no arguments. | Absolute path, run through `/bin/sh`, no shell metacharacters. Start it with `/opt/bin/bread-app-run`, which checks that native applications may start on this boot. |
 | `menu` | Adds a main-menu item with this label. Without it, the application has no menu entry. | Same characters as `name`. Requires `service`. |
@@ -519,7 +520,7 @@ service name with `_` replaced by `-`.
 
 | File | Contents |
 | --- | --- |
-| `/usr/bin/bread-<dash>` | Launcher that runs `exec`. |
+| `/usr/bin/bread-<dash>` | Launcher that runs `exec`, with the activity number in `BREAD_ACTIVITY`, `com.humanware.app.<service>` in `BREAD_SERVICE` and `name` in `BREAD_APP_NAME` (the last two from bread-menuext 0.3-2), as Baker's own launches by activity number do. |
 | `/mnt/profile/appsConfigs/<service>.xml` | Activity configuration naming the launcher. |
 | `/etc/dbus-1/system.d/<dash>.conf` | Lets the application own its service name. |
 | `appmenu.xml` and `userprofile/appmenu.xml` | One row before the clock in the reader's product. |
@@ -595,6 +596,11 @@ The rest of this section describes the package for building it another way.
   never show.
 - Use `bread-app-runtime (>= 0.3-6)` for `bread_app_braille` and the other
   `bread_app_braille_*` calls.
+- Use `bread-app-runtime (>= 0.3-7)` for polls that wait until something
+  happens (-1), `bread_app_poll_fds`, `bread_app_move_row`, removing and moving
+  a form's widgets, `BREAD_EVENT_MENU` on a form, and a text field set while
+  it is edited. Add `bread-menuext (>= 0.3-2)` to open with no name or service
+  name.
 - An application that must also run on an older runtime can look the calls up
   with `dlsym` and probe a flag with `bread_app_surface` or
   `bread_app_push_surface`, which refuse an unknown flag with -1.

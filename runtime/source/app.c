@@ -90,19 +90,31 @@ static int activity_of(int activity){
  }
  return activity?activity:baker;
 }
+/* A name or service left NULL or "": the one bread-menu's launcher passed in VARIABLE (into BUFFER),
+ * else NULL. Read once and removed, as BREAD_ACTIVITY is. */
+static const char *launched_as(const char *given,const char *variable,char *buffer,size_t size){
+ const char *s=getenv(variable);int fits=s&&*s&&strlen(s)<size;
+ if(fits)snprintf(buffer,size,"%s",s);
+ unsetenv(variable);
+ if(given&&*given)return given;
+ return fits?buffer:NULL;
+}
 BreadApp *bread_app_open(const BreadAppOptions *options){
  if(failed_open){if(bread_app_close(failed_open)){snprintf(last_error,sizeof last_error,"prior failed open is still closing; original error: %.440s",failed_error);return NULL;}failed_open=NULL;}
  int activity=options?activity_of(options->activity):-1;
- if(!options||!options->name||!options->service_name||activity<=0||(options->flags&~(unsigned)BREAD_APP_WIDGETS)){error("invalid app metadata");return NULL;}
+ char name_buffer[128],service_buffer[128];
+ const char *name=options?launched_as(options->name,"BREAD_APP_NAME",name_buffer,sizeof name_buffer):NULL;
+ const char *service=options?launched_as(options->service_name,"BREAD_SERVICE",service_buffer,sizeof service_buffer):NULL;
+ if(!options||!name||!service||activity<=0||(options->flags&~(unsigned)BREAD_APP_WIDGETS)){error("invalid app metadata");return NULL;}
  size_t width=options->width?options->width:(size_t)bread_app_cells();
  if(width!=20&&width!=40){error("unsupported braille width");return NULL;}
  BreadApp *self=calloc(1,sizeof *self);if(!self)return NULL;self->width=width;
  self->widgets=(options->flags&BREAD_APP_WIDGETS)!=0;self->depth=1;
  if(!self->widgets)self->stack[0].flags=SURFACE_SCREEN;
- self->native=brt_open("/usr/lib",options->name,activity);
+ self->native=brt_open("/usr/lib",name,activity);
  if(!self->native){error(brt_error());free(self);return NULL;}
  fprintf(stderr,"shared app: claim stable service\n");
- if(brt_claim_name(self->native,options->service_name)){error(brt_error());close_failed_open(self);return NULL;}
+ if(brt_claim_name(self->native,service)){error(brt_error());close_failed_open(self);return NULL;}
  fprintf(stderr,"shared app: connect translator\n");
  self->translation=bread_translation_open();
  if(!self->translation){error("translator connection failed");close_failed_open(self);return NULL;}
@@ -273,6 +285,10 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
   * waits for a modal to finish. Leave new SDK inputs queued until then. */
  int ready=0;
  if(self->has_queued||self->pending_read<self->pending_count){
+  /* Held input goes out once the firmware has settled: then wait for nothing, as
+   * bread_app_poll_fds says; until then the runtime wakes when a callback finishes. */
+  BrtState state;
+  if(!brt_state(self->native,&state)&&!state.native_depth&&!state.focus_transition)ms=0;
   int result=gather(self,ms);if(result<0)return result;
  }else ready=brt_poll_input(self->native,ms,input);
  if(ready<0)return ready;
@@ -326,6 +342,16 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
  return decoded;
 }
 int bread_app_state(BreadApp *self,BrtState *state){return self?brt_state(self->native,state):-1;}
+int bread_app_poll_fds(BreadApp *self,struct pollfd *fds,size_t cap,int *timeout_ms){
+ if(!self){error("invalid app");return -1;}
+ int n=brt_poll_fds(self->native,fds,cap,timeout_ms);if(n<0){error(brt_error());return -1;}
+ /* Text or a key held here goes out at the next poll once the firmware has settled; until then
+  * the runtime wakes when a callback finishes. */
+ if(self->has_queued||self->pending_read<self->pending_count){
+  BrtState state;if(!brt_state(self->native,&state)&&!state.native_depth&&!state.focus_transition)*timeout_ms=0;
+ }
+ return n;
+}
 int bread_app_argument(BreadApp *self,const char *key,char *value,size_t capacity){
  if(!self){error("invalid app");return -1;}
  int result=brt_focus_argument(self->native,key,value,capacity);if(result<0)error(brt_error());return result;
@@ -615,6 +641,7 @@ int bread_app_system(BreadApp *self,int kind,const BrtSystemDialog *dialog,uint3
 int bread_app_system_close(BreadApp *self,uint32_t id){NATIVE(brt_system_close(self->native,id));}
 int bread_app_insert_row(BreadApp *self,uint32_t screen,size_t index,uint32_t id,const char *label){NATIVE(brt_insert_row(self->native,screen,index,id,label));}
 int bread_app_remove_row(BreadApp *self,uint32_t screen,size_t index){NATIVE(brt_remove_row(self->native,screen,index));}
+int bread_app_move_row(BreadApp *self,uint32_t screen,size_t from,size_t to){NATIVE(brt_move_row(self->native,screen,from,to));}
 int bread_app_add_toggle(BreadApp *self,uint32_t screen,uint32_t id,const char *label,const char *on,const char *off,int initial){NATIVE(brt_add_toggle(self->native,screen,id,label,on,off,initial));}
 int bread_app_set_toggle(BreadApp *self,uint32_t screen,uint32_t id,int state){NATIVE(brt_set_toggle(self->native,screen,id,state));}
 int bread_app_toggle_state(BreadApp *self,uint32_t screen,uint32_t id){NATIVE(brt_toggle_state(self->native,screen,id));}
