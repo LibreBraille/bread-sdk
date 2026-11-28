@@ -288,7 +288,7 @@ struct BrtRuntime {
     std::array<void*,46> wait_table{};      // >= profile->wait_words (44)
     std::array<void*,46> form_table{};      // FormDialog's (44 words) with root_table's hooks
     void (*original_form_validate)(void*,void*,const std::wstring*) = nullptr;
-    std::array<void*,112> editor_table{};   // MultilineEditPrompt's vtable with the editor key hook
+    std::array<void*,112> editor_table{};   // >= profile->multiline_words (110 / 107), with the editor key hook
     bool (*original_editor_key)(void*,const void*) = nullptr;
     bool (*original_wait_key)(void*,const void*) = nullptr;
     void *last_focus = nullptr;             // the prompt last reported as focused
@@ -2119,8 +2119,11 @@ struct BrtRuntime {
         auto node = new_node(serial, id, ContainerKind::Editor, parent);
         node->native = make_container(label_text, parent_native(*node));
         if (!editor_table[2]) {
+            /* Copy the whole vtable, secondary vtables included, and no word past it. */
+            if (profile->multiline_words < 20 || static_cast<size_t>(profile->multiline_words) > editor_table.size())
+                throw std::runtime_error("editor unavailable for this firmware profile");
             auto source = symbol<void**>(libraries[0], "_ZTV19MultilineEditPrompt");
-            std::copy(source, source + editor_table.size(), editor_table.begin());
+            std::copy(source, source + profile->multiline_words, editor_table.begin());
             original_editor_key = reinterpret_cast<bool(*)(void*,const void*)>(editor_table[17]);
             editor_table[17] = reinterpret_cast<void*>(editor_key);
         }

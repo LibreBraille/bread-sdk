@@ -105,21 +105,41 @@ struct Profile { const char *name; size_t app_bytes; const char *hash[4]; const 
      * 3.0.1 as 2.6: LoadingPrompt 360 (D0 0x70108; make_shared 376 libBaseApp 0x760d6), ArrowDial
      * 176 (D0 0x45818 only: no constructor call site on 3.0.1), AutoDismiss 240 (D0 0x6aa60). */
     size_t loading_bytes, dial_bytes, dismiss_bytes;
-    /* PlatformBaseApp's primary vtable (see above); last, as tests/test_runtime_profiles.py reads them. */
-    int primary_slots, focus_get_slot, focus_args_slot; };
+    /* PlatformBaseApp's primary vtable (see above). tests/test_runtime_profiles.py reads them by
+     * position, so new fields go after them. */
+    int primary_slots, focus_get_slot, focus_args_slot;
+    /* SpeakableDocument, the stock editors' document view (0 = not characterized, so documents are
+     * refused): SpeakableDocument : Document : Container, single inheritance. doc_bytes is its size
+     * (D0 sized delete, vtable word 6: 3.1 384, 2.6 376; a 64-byte canary past it stays intact
+     * through construction, 1 MB of edits and D1). Document fields, 2.6 at 3.1's offset minus 8
+     * (the Container base is 8 bytes smaller and its tail padding is reused): doc_prompt the
+     * shared_ptr<MultilineEditPrompt>, raw pointer first (every Document::perform* loads it; 3.1
+     * 0xf4, 2.6 0xec); doc_exit the std::function<void()> Document::onDiscard calls instead of
+     * close() when set (0xfc / 0xf4); doc_read_mode the read-mode bool (0x10c / 0x104); doc_unsaved
+     * the std::function<void(bool)> setUnsavedDocumentCallback stores (0x15c / 0x154). doc_words:
+     * _ZTV17SpeakableDocument, 48 words on both (onFocus word 30, onKey word 33, D0 word 6).
+     * MultilineEditPrompt bytes: edit_readonly (EditPrompt::setReadOnlyMode; 3.1 +0xa4, 2.6 +0x9c),
+     * edit_braille_table (setUseBrailleTable; +0xa6 / +0x9e), multiline_confirm (the delete
+     * confirmation that handleCharacter / handleKeyCombination read; +0x161 / +0x159) and
+     * content_unsaved (the EditableContent copy of the unsaved callback, which is what fires it;
+     * informational: +0xc0 / +0xa8). multiline_words: _ZTV19MultilineEditPrompt's symbol size in
+     * words (3.1 110, 2.6 107: a 98 / 95-word primary part and two secondary vtables). NLS 3.0.1's
+     * document is not characterized, so its doc fields are 0; multiline_words is its own vtable's. */
+    size_t doc_bytes, doc_prompt, doc_exit, doc_read_mode, doc_unsaved; int doc_words;
+    size_t edit_readonly, edit_braille_table, multiline_confirm, content_unsaved; int multiline_words; };
 inline constexpr Profile profiles[] = {
     {"nls", 0x4f0, {
         "f1737d8912db4367c478fbb0eda4045f41b524323eade9c18f21dc1f83853bc0",
         "8e869be5a5d36c7e895a8422a7955fcc8a693c9efaf163c1e5cd1eb406175a95",
         "857d8bd56524b69944961d2e1722bc288fd7caf56a3c0b7c7986150dce570a1f",
         "1ea40b8d02e55d797a7f735971f1a91141df467561a1f2c6413af7fe1ebe20e3"},
-     "d5ac1637b189efc1f9e1e7bf2d370ff13b764e61804c75bee9ddfbbc4163b28f",0x118,0x4a0, false,240,112,28,26, 192,0x80,28, 280,0x9d, 192, 320,248, 93,29, 112,26,0,0, 448,53, 288,236,44, 296,248,280,272,236, 368, 360,176,240, 44,27,28},
+     "d5ac1637b189efc1f9e1e7bf2d370ff13b764e61804c75bee9ddfbbc4163b28f",0x118,0x4a0, false,240,112,28,26, 192,0x80,28, 280,0x9d, 192, 320,248, 93,29, 112,26,0,0, 448,53, 288,236,44, 296,248,280,272,236, 368, 360,176,240, 44,27,28, 0,0,0,0,0,0, 0,0,0,0,107},
     {"braille-reader-2.6", 0x570, {
         "6a4549e1891f451394d54c4c10383b311b6e253d77d7074f49e3443510b07f87",
         "75ded9ad4a3ff43d9635487ace5c7590d0c9d88a590c8cde45d60ddc4bc5175a",
         "ed2af3491191ae88fe818d0387c5c8f8a8072b7a66d751e971e889b8c83f20f7",
         "bb6c8f0599feec8ed07f1618d723febf5de8a087a551db423f94abb37f3f10ad"},
-     "d39b8fb5091de92bc99b72bca3882c7598d372bdc7c859737a5bf50a297ee971",0x118,0x51c, false,240,112,28,26, 192,0x80,28, 280,0x9d, 216, 320,248, 93,29, 112,26,0,0, 448,53, 288,236,44, 296,248,280,272,236, 368, 360,176,240, 50,27,28},
+     "d39b8fb5091de92bc99b72bca3882c7598d372bdc7c859737a5bf50a297ee971",0x118,0x51c, false,240,112,28,26, 192,0x80,28, 280,0x9d, 216, 320,248, 93,29, 112,26,0,0, 448,53, 288,236,44, 296,248,280,272,236, 368, 360,176,240, 50,27,28, 376,0xec,0xf4,0x104,0x154,48, 0x9c,0x9e,0x159,0xa8,107},
     /* The *-menuext entries are the libBaseApp copies that bread-menuext before 0.3-1 patched and
      * bind-mounted; a reader runs one until it reboots after upgrading. */
     {"nls-menuext", 0x4f0, {
@@ -127,20 +147,20 @@ inline constexpr Profile profiles[] = {
         "8e869be5a5d36c7e895a8422a7955fcc8a693c9efaf163c1e5cd1eb406175a95",
         "857d8bd56524b69944961d2e1722bc288fd7caf56a3c0b7c7986150dce570a1f",
         "1ea40b8d02e55d797a7f735971f1a91141df467561a1f2c6413af7fe1ebe20e3"},
-     "d5ac1637b189efc1f9e1e7bf2d370ff13b764e61804c75bee9ddfbbc4163b28f",0x118,0x4a0, false,240,112,28,26, 192,0x80,28, 280,0x9d, 192, 320,248, 93,29, 112,26,0,0, 448,53, 288,236,44, 296,248,280,272,236, 368, 360,176,240, 44,27,28},
+     "d5ac1637b189efc1f9e1e7bf2d370ff13b764e61804c75bee9ddfbbc4163b28f",0x118,0x4a0, false,240,112,28,26, 192,0x80,28, 280,0x9d, 192, 320,248, 93,29, 112,26,0,0, 448,53, 288,236,44, 296,248,280,272,236, 368, 360,176,240, 44,27,28, 0,0,0,0,0,0, 0,0,0,0,107},
     {"braille-reader-2.6-menuext", 0x570, {
         "8ea6fe80bfc68641749ded62e8437d08f28601d140593ac713bfcbca0a428b10",
         "75ded9ad4a3ff43d9635487ace5c7590d0c9d88a590c8cde45d60ddc4bc5175a",
         "ed2af3491191ae88fe818d0387c5c8f8a8072b7a66d751e971e889b8c83f20f7",
         "bb6c8f0599feec8ed07f1618d723febf5de8a087a551db423f94abb37f3f10ad"},
-     "d39b8fb5091de92bc99b72bca3882c7598d372bdc7c859737a5bf50a297ee971",0x118,0x51c, false,240,112,28,26, 192,0x80,28, 280,0x9d, 216, 320,248, 93,29, 112,26,0,0, 448,53, 288,236,44, 296,248,280,272,236, 368, 360,176,240, 50,27,28},
+     "d39b8fb5091de92bc99b72bca3882c7598d372bdc7c859737a5bf50a297ee971",0x118,0x51c, false,240,112,28,26, 192,0x80,28, 280,0x9d, 216, 320,248, 93,29, 112,26,0,0, 448,53, 288,236,44, 296,248,280,272,236, 368, 360,176,240, 50,27,28, 376,0xec,0xf4,0x104,0x154,48, 0x9c,0x9e,0x159,0xa8,107},
     /* The 2.6 copy patched by bread-menuext 0.2-2 and earlier. */
     {"braille-reader-2.6-menuext-0.2-2", 0x570, {
         "f745bbb0760ea39a58e0e33a187be1b7a6a25189d4a402500f3a7834fe30c517",
         "75ded9ad4a3ff43d9635487ace5c7590d0c9d88a590c8cde45d60ddc4bc5175a",
         "ed2af3491191ae88fe818d0387c5c8f8a8072b7a66d751e971e889b8c83f20f7",
         "bb6c8f0599feec8ed07f1618d723febf5de8a087a551db423f94abb37f3f10ad"},
-     "d39b8fb5091de92bc99b72bca3882c7598d372bdc7c859737a5bf50a297ee971",0x118,0x51c, false,240,112,28,26, 192,0x80,28, 280,0x9d, 216, 320,248, 93,29, 112,26,0,0, 448,53, 288,236,44, 296,248,280,272,236, 368, 360,176,240, 50,27,28},
+     "d39b8fb5091de92bc99b72bca3882c7598d372bdc7c859737a5bf50a297ee971",0x118,0x51c, false,240,112,28,26, 192,0x80,28, 280,0x9d, 216, 320,248, 93,29, 112,26,0,0, 448,53, 288,236,44, 296,248,280,272,236, 368, 360,176,240, 50,27,28, 376,0xec,0xf4,0x104,0x154,48, 0x9c,0x9e,0x159,0xa8,107},
     /* NLS_eReader 3.1.0_build4432. libBaseApp.so is the first fingerprint file,
      * so two entries: stock, and the copy older bread-menuext boot hooks patched
      * and bind-mounted over /usr/lib/libBaseApp.so (sha 2bf9889b). The other
@@ -154,12 +174,12 @@ inline constexpr Profile profiles[] = {
         "e2d9e62c3291287fde1560806297fce6415d62dbaedcf2365ad2702478ba5408",
         "367863df1b7c3a241006cbca92e0c2748d766a701891d1d7eb9c23ff2d176efb",
         "bb6c8f0599feec8ed07f1618d723febf5de8a087a551db423f94abb37f3f10ad"},
-     "a03cfea68969b2db1b1dfb8ffc5abc7652cf6bf759fc903aa912719d591a22b3",0x118,0x538, true,248,120,29,27, 208,0x94,29, 288,0xa5, 224, 328,256, 96,30, 120,27,240,27, 456,53, 296,244,44, 304,256,288,272,244, 376, 376,184,248, 51,29,30},
+     "a03cfea68969b2db1b1dfb8ffc5abc7652cf6bf759fc903aa912719d591a22b3",0x118,0x538, true,248,120,29,27, 208,0x94,29, 288,0xa5, 224, 328,256, 96,30, 120,27,240,27, 456,53, 296,244,44, 304,256,288,272,244, 376, 376,184,248, 51,29,30, 384,0xf4,0xfc,0x10c,0x15c,48, 0xa4,0xa6,0x161,0xc0,110},
     {"nls-3.1-menuext", 0x588, {
         "2bf9889b13c798bdab92a2107a6789d7383eb990a83580820e8d8e7c93b14b2e",
         "e2d9e62c3291287fde1560806297fce6415d62dbaedcf2365ad2702478ba5408",
         "367863df1b7c3a241006cbca92e0c2748d766a701891d1d7eb9c23ff2d176efb",
         "bb6c8f0599feec8ed07f1618d723febf5de8a087a551db423f94abb37f3f10ad"},
-     "a03cfea68969b2db1b1dfb8ffc5abc7652cf6bf759fc903aa912719d591a22b3",0x118,0x538, true,248,120,29,27, 208,0x94,29, 288,0xa5, 224, 328,256, 96,30, 120,27,240,27, 456,53, 296,244,44, 304,256,288,272,244, 376, 376,184,248, 51,29,30}
+     "a03cfea68969b2db1b1dfb8ffc5abc7652cf6bf759fc903aa912719d591a22b3",0x118,0x538, true,248,120,29,27, 208,0x94,29, 288,0xa5, 224, 328,256, 96,30, 120,27,240,27, 456,53, 296,244,44, 304,256,288,272,244, 376, 376,184,248, 51,29,30, 384,0xf4,0xfc,0x10c,0x15c,48, 0xa4,0xa6,0x161,0xc0,110}
 };
 }
