@@ -1489,6 +1489,11 @@ struct BrtRuntime {
     void add_prompt(Container &node, const Shared &prompt, const std::function<void()> &record,
                     bool show_first = true, size_t index = SIZE_MAX) {
         bool first = show_first && row_count(node) == 0;
+        /* A widget added to a form goes before its confirm and cancel rows, so a cursor on one of
+         * them stays there. (Before its first widget, index 0 is where the form opens.) */
+        Spot spot;
+        if (node.kind == ContainerKind::Form && row_count(node) > 0) spot = cursor_spot(node);
+        spot.focus = nullptr;
         if (node.kind == ContainerKind::Form)    /* before its confirm and cancel rows */
             symbol<Shared(*)(void*,Shared)>(libraries[0], "_ZN10FormDialog9addPromptESt10shared_ptrI6PromptE")
                 (node.native.get(), prompt);
@@ -1504,6 +1509,7 @@ struct BrtRuntime {
             else node.order.insert(node.order.begin() + static_cast<long>(index), prompt.get());
             record();
         }
+        keep_focus(node, spot);
         if (first && visible(node))
             symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(node.native.get(), true);
     }
@@ -1842,22 +1848,42 @@ struct BrtRuntime {
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
         return index >= 0 && static_cast<size_t>(index) < node.order.size() ? node.order[index] : nullptr;
     }
+    /* Where the firmware's cursor is: on one of the node's rows (FOCUS), or on a form's confirm
+     * or cancel row (TAIL 0 or 1), which follow its widgets and are not in node.order. */
+    struct Spot { void *focus = nullptr; int tail = -1; };
+    Spot cursor_spot(Container &node) {
+        Spot spot;
+        if (!running) return spot;
+        int index = symbol<int(*)(const void*)>(libraries[0], "_ZNK9Container15getCurrentIndexEv")(node.native.get());
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        if (index >= 0 && static_cast<size_t>(index) < node.order.size()) spot.focus = node.order[index];
+        else if (node.kind == ContainerKind::Form && index >= 0) spot.tail = index - static_cast<int>(node.order.size());
+        return spot;
+    }
     /* addPrompt(prompt, index) and removePrompt leave the cursor's index where it was, so a row
      * inserted or removed above it would silently change the current row. Put the cursor back on
-     * FOCUS (setIndex does not redraw), drawn again silently; if FOCUS was removed, show the row
-     * that took its place. */
-    void keep_focus(Container &node, void *focus) {
-        if (!running || !focus) return;
+     * the row it was on (setIndex does not redraw), drawn again silently; if that row was removed,
+     * show the row that took its place. A form's confirm or cancel row moves with the widgets'
+     * count, and still shows itself. */
+    void keep_focus(Container &node, const Spot &spot) {
+        if (!running || (!spot.focus && spot.tail < 0)) return;
         auto set_index = symbol<void(*)(void*,int)>(libraries[0], "_ZN9Container8setIndexEi");
         int now = symbol<int(*)(const void*)>(libraries[0], "_ZNK9Container15getCurrentIndexEv")(node.native.get());
         int position = -1, size;
+        void *focus = spot.focus;
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             auto at = std::find(node.order.begin(), node.order.end(), focus);
-            if (at != node.order.end()) position = static_cast<int>(at - node.order.begin());
+            if (focus && at != node.order.end()) position = static_cast<int>(at - node.order.begin());
             size = static_cast<int>(node.order.size());
         }
-        if (position >= 0) {
+        if (!focus) {
+            if (now != size + spot.tail) {
+                set_index(node.native.get(), size + spot.tail);
+                if (visible(node))
+                    symbol<void(*)(void*,bool)>(libraries[0], "_ZN9Container18displayCurrentItemEb")(node.native.get(), false);
+            }
+        } else if (position >= 0) {
             if (position != now) {
                 set_index(node.native.get(), position);
                 /* addPrompt at or above the cursor can draw the row that took the index meanwhile;
@@ -1872,9 +1898,9 @@ struct BrtRuntime {
         }
     }
     void insert_row_now(Container &node, size_t index, uint32_t id, const std::string &text) {
-        void *focus = focused_prompt(node);
+        Spot spot = cursor_spot(node);
         append_action(node, id, text, true, index);
-        keep_focus(node, focus);
+        keep_focus(node, spot);
     }
     /* Container::removePrompt takes the Container's mutex. The prompt is kept for the grace
      * period. */
@@ -1889,7 +1915,7 @@ struct BrtRuntime {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             for (auto &pr : node.progresses) if (pr.prompt == p) { stop_progress(p); break; }
         }
-        void *focus = focused_prompt(node);
+        Spot spot = cursor_spot(node);
         symbol<void(*)(void*,void*)>(libraries[0], "_ZN9Container12removePromptEP6Prompt")(node.native.get(), p);
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
@@ -1904,7 +1930,7 @@ struct BrtRuntime {
             node.order.erase(std::remove(node.order.begin(), node.order.end(), p), node.order.end());
             if (last_focus == p) last_focus = nullptr;
         }
-        keep_focus(node, focus);
+        keep_focus(node, spot);
     }
     /* removePrompt, then Container::addPrompt(prompt, TO) with the same prompt: on a form too,
      * where TO stays before its confirm and cancel rows. The cursor stays on its row. */
@@ -1920,7 +1946,7 @@ struct BrtRuntime {
             if (!keep) throw std::runtime_error("invalid row");
         }
         if (from == to) return;
-        void *focus = focused_prompt(node);
+        Spot spot = cursor_spot(node);
         symbol<void(*)(void*,void*)>(libraries[0], "_ZN9Container12removePromptEP6Prompt")(node.native.get(), p);
         symbol<Shared(*)(void*,Shared,int)>(libraries[0], "_ZN9Container9addPromptESt10shared_ptrI6PromptEi")
             (node.native.get(), keep, static_cast<int>(to));
@@ -1929,7 +1955,7 @@ struct BrtRuntime {
             node.order.erase(node.order.begin() + static_cast<long>(from));
             node.order.insert(node.order.begin() + static_cast<long>(to), p);
         }
-        keep_focus(node, focus);
+        keep_focus(node, spot);
     }
     /* A form's confirm and cancel rows follow its widgets. */
     void set_cursor_now(Container &node, size_t index) {

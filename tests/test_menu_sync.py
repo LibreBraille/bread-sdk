@@ -1590,6 +1590,27 @@ class ParserParity(unittest.TestCase):
     def tearDownClass(cls):
         cls.build.cleanup()
 
+    def test_launcher_and_baker_pass_the_same_environment(self):
+        # Baker starts an app through its activity table (launch_command), or a menu row through
+        # bread-menu's launcher: either way it learns its number, D-Bus name and name alike.
+        conf = 'id=2100\napp_id=org.example.notes\nname=notes (beta) 2.0\nexec=/usr/bin/env\nmenu=notes\nservice=notes\n'
+        work = Path(self.build.name)
+        (work / 'notes.conf').write_text(conf)
+        command = subprocess.run([self.harness, 'launch', str(work / 'notes.conf')], capture_output=True, text=True)
+        self.assertEqual(command.returncode, 0, command.stdout + command.stderr)
+        baker = subprocess.run(['/bin/sh', '-c', command.stdout.strip()], capture_output=True, text=True, env={'PATH': '/usr/bin:/bin'})
+        sync = Install('test_fresh_install_writes_everything_in_registry_order')   # for its fake reader
+        sync.setUp()
+        try:
+            sync.conf('notes.conf', conf)
+            sync.sync()
+            launcher = subprocess.run(['sh', str(sync.root / 'usr/bin/bread-notes')], capture_output=True, text=True, env={'PATH': '/usr/bin:/bin'})
+        finally:
+            sync.doCleanups()
+        bread = lambda out: sorted(line for line in out.splitlines() if line.startswith('BREAD_'))
+        self.assertEqual(bread(baker.stdout), ['BREAD_ACTIVITY=2100', 'BREAD_APP_NAME=notes (beta) 2.0', 'BREAD_SERVICE=com.humanware.app.notes'])
+        self.assertEqual(bread(launcher.stdout), bread(baker.stdout))
+
     def test_reserved_tables_match(self):
         native = re.findall(r'\{(\d+), "([^"]+)"\}', (BASE / 'menuext/source/menuext.h').read_text().split('reserved_ids[] = {', 1)[1].split('};', 1)[0])
         shell = re.findall(r'reserved\["(\d+)"\] = "([^"]+)"', SCRIPT.read_text())

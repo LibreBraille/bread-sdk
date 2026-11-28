@@ -1,5 +1,7 @@
 // Host checks of bread-menuext's registry and file-type logic; run as
 // "menuext-logic GROUP" or "menuext-logic check FILE" (see check_file).
+#include <fstream>
+#include <iterator>
 #include "menuext.h"
 
 #include <cstdio>
@@ -217,9 +219,12 @@ static void registry() {
     CHECK(why_of("id=02100\napp_id=com.example.notes\nname=a\nexec=/a\n") == "ok");
     for (const char *id : {"", "99", "65536", "x"})
         CHECK(why_of(std::string("id=") + id + "\napp_id=com.example.notes\nname=a\nexec=/a\n") == "id must be 100..65535");
-    // Baker's exec value tells the application its number.
-    e.id = 2000; e.exec = "/opt/bin/bread-app-run /opt/lib/notes/notes ";
-    CHECK(launch_command(e) == "BREAD_ACTIVITY=2000 /opt/bin/bread-app-run /opt/lib/notes/notes ");
+    // Baker's exec value tells the application its number, D-Bus name (when it has one) and name.
+    e.id = 2000; e.service.clear(); e.name = "notes (beta)"; e.exec = "/opt/bin/bread-app-run /opt/lib/notes/notes ";
+    CHECK(launch_command(e) == "BREAD_ACTIVITY=2000 BREAD_APP_NAME='notes (beta)' /opt/bin/bread-app-run /opt/lib/notes/notes ");
+    e.service = "notes";
+    CHECK(launch_command(e) == "BREAD_ACTIVITY=2000 BREAD_SERVICE=com.humanware.app.notes BREAD_APP_NAME='notes (beta)' "
+                               "/opt/bin/bread-app-run /opt/lib/notes/notes ");
 }
 
 // Parity harness: "menuext-logic check FILE" prints "ok" (exit 0) or
@@ -242,6 +247,15 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "check")) return check_file(argv[2]);
     // Fuzzing: one verdict line per file, and the entries the preload would load from DIR.
     if (argc >= 2 && !strcmp(argv[1], "check-all")) { for (int i = 2; i < argc; ++i) check_file(argv[i]); return 0; }
+    // Baker's exec value for a registry file with an id=.
+    if (argc == 3 && !strcmp(argv[1], "launch")) {
+        std::ifstream in(argv[2], std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        Entry e; std::string why;
+        if (!parse_text(text, e, why)) { printf("reject: %s\n", why.c_str()); return 1; }
+        printf("%s\n", launch_command(e).c_str());
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "load")) {
         for (auto &e : load_registry(argv[2])) printf("%u %s\n", e.id, e.app_id.c_str());
         return 0;

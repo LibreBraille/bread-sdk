@@ -61,7 +61,7 @@ int main(void) {
 
 | Call | Purpose |
 | --- | --- |
-| `bread_app_open` | Registers the application under its activity number and D-Bus service name, which must match its registry file. Activity 0 means the number Baker passes in `BREAD_ACTIVITY`. A name or service name left `NULL` or empty means the one bread-menu's launcher passes in `BREAD_APP_NAME` or `BREAD_SERVICE` (bread-menuext 0.3-2 and runtime 0.3-5), so an application needn't repeat its registry file. |
+| `bread_app_open` | Registers the application under its activity number and D-Bus service name, which must match its registry file. Activity 0 means the number Baker passes in `BREAD_ACTIVITY`. A name or service name left `NULL` or empty means the one Baker passes in `BREAD_APP_NAME` or `BREAD_SERVICE` (bread-menuext 0.3-2 and runtime 0.3-5), so an application needn't repeat its registry file. |
 | `bread_app_surface` | Declares the current view of a surface root and its input flags: `BRT_CAN_BACK`, `BRT_DISMISS_ANY`, `BRT_RAW_TERMINAL`, `BRT_EDITING`. |
 | `bread_app_poll` | Pumps the firmware and returns one input, waiting up to the given milliseconds for something to happen (a key, an event, a firmware callback finishing, a bus message, a timeout due) when there is none yet: -1 waits until something does, and 0 never waits. Returns 1 with an input, 0 otherwise, -1 on error. A signal also ends the wait. Before runtime 0.3-5 it slept the whole time, at most 1000 ms. |
 | `bread_app_poll_fds` | (Runtime 0.3-5.) For an application with descriptors of its own: the runtime's descriptors to `poll(2)` together with them, and the time until the runtime next has work due (-1: none). After the wait, call `bread_app_poll` with 0. |
@@ -212,7 +212,7 @@ extensions=.md|.org
 | Key | What it does | Rules |
 | --- | --- | --- |
 | `app_id` | The application's name in the main menu and its activity configuration. | 1-96 characters from letters, digits and `._-`, unique, not starting with `com.humanware.`. Use a reverse-DNS name of your own, such as `com.example.notes`. |
-| `id` | The application's activity number, by which Baker launches and focuses it. | Optional, and best left out: `bread-menu sync` then allocates one from 2000 up and keeps it until the registry file is removed. Baker and the generated launcher pass the number in `BREAD_ACTIVITY`, so open activity 0. An explicit `id` is 100 to 65535; 1000-1999 are reserved for system applications (Cellshock's and the NLS editors'). Required in `/etc/bread-menu/apps.d`. |
+| `id` | The application's activity number, by which Baker launches and focuses it. | Optional, and best left out: `bread-menu sync` then allocates one from 2000 up and keeps it until the registry file is removed. Baker passes the number in `BREAD_ACTIVITY`, whether it starts the application from its activity number or through the generated launcher, so open activity 0. An explicit `id` is 100 to 65535; 1000-1999 are reserved for system applications (Cellshock's and the NLS editors'). Required in `/etc/bread-menu/apps.d`. |
 | `name` | Baker's internal name for the activity, shown in its logs. | 1-64 characters from letters, digits, space and `._-+()`. |
 | `exec` | The command Baker runs to start the application, and the command in the generated launcher. Baker adds no arguments. | Absolute path, run through `/bin/sh`, no shell metacharacters. Start it with `/opt/bin/bread-app-run`, which checks that native applications may start on this boot. |
 | `menu` | Adds a main-menu item with this label. Without it, the application has no menu entry. | Same characters as `name`. Requires `service`. |
@@ -232,7 +232,7 @@ service name with `_` replaced by `-`.
 
 | File | Contents |
 | --- | --- |
-| `/usr/bin/bread-<dash>` | Launcher that runs `exec`, with the activity number in `BREAD_ACTIVITY`, `com.humanware.app.<service>` in `BREAD_SERVICE` and `name` in `BREAD_APP_NAME` (the last two from bread-menuext 0.3-2). |
+| `/usr/bin/bread-<dash>` | Launcher that runs `exec`, with the activity number in `BREAD_ACTIVITY`, `com.humanware.app.<service>` in `BREAD_SERVICE` and `name` in `BREAD_APP_NAME` (the last two from bread-menuext 0.3-2), as Baker's own launches by activity number do. |
 | `/mnt/profile/appsConfigs/<service>.xml` | Activity configuration naming the launcher. |
 | `/etc/dbus-1/system.d/<dash>.conf` | Lets the application own its service name. |
 | `appmenu.xml` and `userprofile/appmenu.xml` | One row before the clock in the reader's product. |

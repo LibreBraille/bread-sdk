@@ -256,6 +256,10 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
   * waits for a modal to finish. Leave new SDK inputs queued until then. */
  int ready=0;
  if(self->has_queued||self->pending_read<self->pending_count){
+  /* Held input goes out once the firmware has settled: then wait for nothing, as
+   * bread_app_poll_fds says; until then the runtime wakes when a callback finishes. */
+  BrtState state;
+  if(!brt_state(self->native,&state)&&!state.native_depth&&!state.focus_transition)ms=0;
   int result=gather(self,ms);if(result<0)return result;
  }else ready=brt_poll_input(self->native,ms,input);
  if(ready<0)return ready;

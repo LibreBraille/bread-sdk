@@ -54,11 +54,14 @@ static BrtEvent queued_events[256]; static size_t queued_count;
 static void native(enum BrtEventKind kind, uint32_t container, uint32_t row) {
     assert(queued_count < 256); queued_events[queued_count++] = (BrtEvent){ kind, container, row, (int32_t)row };
 }
+static int event_calls, first_event_ms, fake_depth;   /* the wait of a poll's first brt_poll_event */
 int brt_poll_event(BrtRuntime *r, int ms, BrtEvent *e) {
-    (void)r; (void)ms; if (!queued_count) return 0;
+    (void)r; if (!event_calls++) first_event_ms = ms; if (!queued_count) return 0;
     *e = queued_events[0]; memmove(queued_events, queued_events + 1, --queued_count * sizeof *e); return 1;
 }
-int brt_state(BrtRuntime *r, BrtState *s) { (void)r; memset(s, 0, sizeof *s); s->focused = 1; s->root_current = 1; return 0; }
+int brt_state(BrtRuntime *r, BrtState *s) {
+    (void)r; memset(s, 0, sizeof *s); s->focused = 1; s->root_current = 1; s->native_depth = (unsigned)fake_depth; return 0;
+}
 static int opened_activity;
 static char opened_name[128];
 BrtRuntime *brt_open(const char *d, const char *n, int activity) {
@@ -72,7 +75,7 @@ static BreadApp *fresh(void) {
     memset(&app, 0, sizeof app);
     app.native = (BrtRuntime *)1; app.widgets = 1; app.depth = 1;
     app.seen_focused = app.seen_root = 1;          /* matches brt_state: polls report no change */
-    live_count = 0; destroy_failures = 0; queued_count = 0;
+    live_count = 0; destroy_failures = 0; queued_count = 0; event_calls = 0; fake_depth = 0;
     return &app;
 }
 
@@ -80,9 +83,21 @@ int main(void) {
     BreadEvent e;
 
     BrtInput input;
+    /* A key held for later (the firmware was busy when it came) waits for nothing once the
+       firmware has settled, as bread_app_poll_fds says; while a callback is still running, the
+       wait is the caller's, which the runtime ends when the callback finishes. */
+    BreadApp *app = fresh();
+    app->has_queued = 1;
+    assert(bread_app_poll(app, -1, &input) == 0 && first_event_ms == 0);
+    app = fresh();
+    app->has_queued = 1; fake_depth = 1;
+    assert(bread_app_poll(app, -1, &input) == 0 && first_event_ms == -1);
+    app = fresh();
+    assert(bread_app_poll(app, -1, &input) == 0 && first_event_ms == 0);   /* after brt_poll_input's wait */
+
     /* More events than 64, none of them droppable: all are taken in one poll and arrive in order.
        Nothing is lost and reads never fail. */
-    BreadApp *app = fresh();
+    app = fresh();
     for (uint32_t row = 0; row < 70; row++) native(BRT_EVENT_ACTIVATED, 0, row);
     assert(bread_app_poll(app, 0, &input) == 0 && queued_count == 0);
     for (uint32_t row = 0; row < 70; row++) {
