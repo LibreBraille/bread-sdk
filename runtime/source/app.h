@@ -612,6 +612,16 @@ int bread_app_doc_bookmark_go(BreadApp *,uint32_t screen,int number);
 int bread_app_doc_bookmark_remove(BreadApp *,uint32_t screen,int number);
 int bread_app_doc_bookmarks(BreadApp *,uint32_t screen,BreadBookmark *list,size_t capacity);
 int bread_app_doc_set_bookmarks(BreadApp *,uint32_t screen,const BreadBookmark *list,size_t count);
+/* DEVICE (bread-app-runtime 0.4-3): facts the firmware reports, for the app's own decisions.
+ *   model     the EEPROM model id: 1 _APHBT20 (Chameleon 20), 2 _APHQT40 (Mantis Q40), 3 _HWBT20,
+ *             4 _HWQT40, 5 _NLSBR20 (NLS eReader), 6 _HWBI40, 7 _HWBI20, 0x80 _DTBM, 0x81 _STREAMV3,
+ *             0x82 _STRATUS2; 0 for a name not in this list
+ *   name      the firmware's internal model name ("_APHQT40"), "" if it reports none
+ *   language  the system language ("en_US", "da_DK"), "" if it reports none
+ *   product, version  /etc/sw-versions' first line ("Braille_Reader", "2.6.0_build5120")
+ * Set SIZE to sizeof(BreadDevice). 0, or -1. */
+typedef struct {size_t size;int model;char name[16];char language[16];char product[32];char version[32];} BreadDevice;
+int bread_app_device(BreadApp *,BreadDevice *);
 #ifdef __cplusplus
 }
 #endif

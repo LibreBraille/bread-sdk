@@ -574,6 +574,11 @@ int brt_file_encodings(BrtRuntime *, int braille, size_t index, char *id, size_t
 /* Put the cursor on text field ID of a list CONTAINER and start editing it, as a form does with its
  * first field: now if CONTAINER is showing, else when it is next shown. */
 int brt_edit_field(BrtRuntime *, uint32_t container, uint32_t id);
+/* DEVICE FACTS (bread-app-runtime 0.4-3): the firmware's system language ("en_US", "da_DK";
+ * PlatformBaseApp::getSysLang) and internal model name ("_APHQT40", "_NLSBR20";
+ * getModelNameInternal), like snprintf; -1 when this firmware lacks them. */
+int brt_system_language(BrtRuntime *, char *buffer, size_t size);
+int brt_model_name(BrtRuntime *, char *buffer, size_t size);
 #ifdef __cplusplus
 }
 #endif

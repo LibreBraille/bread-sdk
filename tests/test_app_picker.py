@@ -39,7 +39,7 @@ class AppPicker(unittest.TestCase):
             stubs = temporary / 'stubs.c'
             stubs.write_text('#include <stdlib.h>\n' + ''.join(
                 f'void {name}(void) {{ abort(); }}\n' for name in sorted(undefined - defined)
-                if name.startswith(('brt_', 'bread_view_', 'bread_text_', 'bread_translation_'))))
+                if name.startswith(('brt_', 'bread_view_', 'bread_text_', 'bread_translation_', 'bread_device_'))))
             subprocess.run(['gcc', *sanitizers.flags(), *map(str, objects), str(stubs), '-o', str(binary)],
                            check=True)
             tree = temporary / 'tree'

@@ -3,6 +3,7 @@
 #include "view.h"
 #include "translation.h"
 #include "picker.h"
+#include "device.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -846,4 +847,10 @@ int bread_app_file_change(BreadApp *self,uint32_t screen,char *from,size_t from_
  if(!self){error("invalid app");return -1;}
  if(!self->picker||bread_picker_screen(self->picker)!=screen)return 0;
  return picker_failed(bread_picker_change(self->picker,from,from_size,to,to_size));
+}
+/* DEVICE FACTS (device.c). */
+void bread_runtime_error(const char *text){error(text);}
+int bread_app_device(BreadApp *self,BreadDevice *device){
+ if(!self){error("invalid app");return -1;}
+ return bread_device_query(self->native,NULL,device);
 }

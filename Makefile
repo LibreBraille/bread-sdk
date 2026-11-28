@@ -23,6 +23,7 @@ MENUEXT_IPK = $(DIST)/bread-menuext_$(MENUEXT_VERSION)_armv7-3.2.ipk
 
 RUNTIME_SOURCES = $(wildcard $(SDK)/*.c $(SDK)/*.cpp $(SDK)/*.h) build/glibc-compat.c
 MENUEXT_SOURCES = $(wildcard $(MENUEXT)/source/*) build/glibc-compat.c build/menuext-compat.c
+DEVICE_OBJECTS = $(OBJ)/device.o
 MENUEXT_PAYLOAD = $(MENUEXT)/package_runtime.py $(wildcard $(MENUEXT)/package/*)
 
 .PHONY: all test clean
@@ -45,10 +46,10 @@ $(OBJ)/menuext-compat.o: build/menuext-compat.c
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) $(ARMFLAGS) -fPIC -c $< -o $@
 
-$(DIST)/libbread-app.so: $(RUNTIME_SOURCES) $(OBJ)/app.o $(OBJ)/view.o $(OBJ)/translation.o $(OBJ)/picker.o $(OBJ)/glibc-compat.o $(OBJ)/imports/libdl.so.2 build/check-target-abi.py build/elf_info.py
+$(DIST)/libbread-app.so: $(RUNTIME_SOURCES) $(OBJ)/app.o $(OBJ)/view.o $(OBJ)/translation.o $(OBJ)/picker.o $(DEVICE_OBJECTS) $(OBJ)/glibc-compat.o $(OBJ)/imports/libdl.so.2 build/check-target-abi.py build/elf_info.py
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -fPIC -fno-rtti -pthread $(ARMFLAGS) \
 	    -shared $(SDK)/native_runtime.cpp $(SDK)/native_keys.cpp \
-	    $(OBJ)/app.o $(OBJ)/view.o $(OBJ)/translation.o $(OBJ)/picker.o \
+	    $(OBJ)/app.o $(OBJ)/view.o $(OBJ)/translation.o $(OBJ)/picker.o $(DEVICE_OBJECTS) \
 	    $(OBJ)/glibc-compat.o $(WRAP) \
 	    -Wl,-soname,libbread-app.so -Wl,--enable-new-dtags,-rpath,/opt/lib/bread-app-runtime \
 	    $(IMPORTS) -Wl,--no-as-needed -l:libdl.so.2 -l:libpthread.so.0 -Wl,--as-needed -o $@

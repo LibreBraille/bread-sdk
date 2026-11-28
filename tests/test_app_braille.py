@@ -649,7 +649,7 @@ class AppBraille(unittest.TestCase):
                                        check=True).stdout.split()
             stubs = temporary / 'stubs.c'
             stubs.write_text('#include <stdlib.h>\n' + ''.join(
-                f'void {name}(void) {{ abort(); }}\n' for name in undefined if name.startswith(('brt_', 'bread_picker_'))))
+                f'void {name}(void) {{ abort(); }}\n' for name in undefined if name.startswith(('brt_', 'bread_picker_', 'bread_device_'))))
             # Linked against the fake, so translation.c's dlopen("libdbus-1.so.3") finds it loaded.
             subprocess.run(['gcc', *sanitizers.flags(), *map(str, objects), str(stubs), str(library),
                             '-ldl', '-Wl,-rpath,' + str(temporary), '-o', str(binary)], check=True)
