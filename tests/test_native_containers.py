@@ -298,7 +298,7 @@ int main() {
     BrtRow form_row{1, "Row"};
     assert(brt_set_rows(&rt, 63, &form_row, 1) == -1 && std::string(brt_error()) == "a form holds widgets only, added in order");
     assert(brt_insert_row(&rt, 63, 0, 2, "Row") == -1);
-    {   // widgets can be removed and moved (0.3-5); the cursor reaches the confirm and cancel rows
+    {   // widgets can be removed and moved (0.3-7); the cursor reaches the confirm and cancel rows
         size_t widgets = brt_add_status(&rt, 63, 3, "Ready", 0) == 1 ? 1 : 0;
         widgets += brt_add_text(&rt, 63, 4, "Name", "", 0) == 1;
         if (rt.profile->toggle_bytes) ++widgets;

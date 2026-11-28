@@ -16,32 +16,42 @@ struct BreadView {
     unsigned long generation,context;
 };
 
-int bread_text_decode(const char *text,uint32_t **out,size_t *count) {
-    if(!text||!out||!count){errno=EINVAL;return -1;}
-    *out=NULL;*count=0;
-    size_t length=strlen(text);
-    if(length>BREAD_TEXT_LIMIT){errno=E2BIG;return -1;}
-    uint32_t *result=malloc((length+1)*sizeof(*result));if(!result)return -1;
+/* Decode TEXT into RESULT (NULL: only validate): the number of scalars, or -1 with errno. */
+static long scan(const char *text,uint32_t *result) {
     const unsigned char *p=(const unsigned char *)text;size_t n=0;
     while(*p) {
         uint32_t scalar=*p++;unsigned extra=0;
         if(scalar>=0xc2&&scalar<=0xdf){scalar&=31;extra=1;}
         else if(scalar>=0xe0&&scalar<=0xef){scalar&=15;extra=2;}
         else if(scalar>=0xf0&&scalar<=0xf4){scalar&=7;extra=3;}
-        else if(scalar>=128)goto invalid;
+        else if(scalar>=128){errno=EILSEQ;return -1;}
         for(unsigned i=0;i<extra;i++) {
-            if((*p&0xc0)!=0x80)goto invalid;
+            if((*p&0xc0)!=0x80){errno=EILSEQ;return -1;}
             scalar=(scalar<<6)|(*p++&63);
         }
         if((extra==1&&scalar<0x80)||(extra==2&&scalar<0x800)||
            (extra==3&&scalar<0x10000)||scalar>0x10ffff||
-           (scalar>=0xd800&&scalar<=0xdfff))goto invalid;
+           (scalar>=0xd800&&scalar<=0xdfff)){errno=EILSEQ;return -1;}
         if(scalar<32||(scalar>=0x7f&&scalar<=0x9f))scalar=' ';
-        result[n++]=scalar;
+        if(result)result[n]=scalar;
+        n++;
     }
-    *out=result;*count=n;return 0;
-invalid:
-    free(result);errno=EILSEQ;return -1;
+    return (long)n;
+}
+int bread_text_decode(const char *text,uint32_t **out,size_t *count) {
+    if(!text||!out||!count){errno=EINVAL;return -1;}
+    *out=NULL;*count=0;
+    size_t length=strlen(text);
+    if(length>BREAD_TEXT_LIMIT){errno=E2BIG;return -1;}
+    uint32_t *result=malloc((length+1)*sizeof(*result));if(!result)return -1;
+    long n=scan(text,result);
+    if(n<0){free(result);return -1;}
+    *out=result;*count=(size_t)n;return 0;
+}
+int bread_view_check_text(const char *text) {
+    if(!text){errno=EINVAL;return -1;}
+    if(strnlen(text,BREAD_TEXT_LIMIT+1)>BREAD_TEXT_LIMIT){errno=E2BIG;return -1;}
+    return scan(text,NULL)<0?-1:0;
 }
 size_t bread_text_window(const unsigned char *cells,size_t count,size_t pan,
                          size_t width,unsigned char *frame) {

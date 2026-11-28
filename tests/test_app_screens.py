@@ -62,6 +62,7 @@ int brt_poll_event(BrtRuntime *r, int ms, BrtEvent *e) {
 int brt_state(BrtRuntime *r, BrtState *s) {
     (void)r; memset(s, 0, sizeof *s); s->focused = 1; s->root_current = 1; s->native_depth = (unsigned)fake_depth; return 0;
 }
+int brt_lost(BrtRuntime *r, uint64_t *lost, uint64_t *overflows) { (void)r; *lost = 0; if (overflows) *overflows = 0; return 0; }
 static int opened_activity;
 static char opened_name[128];
 BrtRuntime *brt_open(const char *d, const char *n, int activity) {
@@ -246,6 +247,18 @@ int main(void) {
         }
         setenv("BREAD_ACTIVITY", "2000", 1);
         assert(!bread_app_open(&options) && opened_activity == 2000 && !getenv("BREAD_ACTIVITY"));
+        /* A retry after a failed open still opens that number, though the variable is gone. */
+        opened_activity = -1;
+        assert(!bread_app_open(&options) && opened_activity == 2000 && !getenv("BREAD_ACTIVITY"));
+        /* A new value replaces it, a bad one included. */
+        setenv("BREAD_ACTIVITY", "2001", 1);
+        assert(!bread_app_open(&options) && opened_activity == 2001);
+        setenv("BREAD_ACTIVITY", "x", 1);
+        opened_activity = -1;
+        assert(!bread_app_open(&options) && !strcmp(bread_app_error(), "invalid app metadata") && opened_activity == -1);
+        assert(!bread_app_open(&options) && opened_activity == -1);
+        setenv("BREAD_ACTIVITY", "2000", 1);
+        assert(!bread_app_open(&options) && opened_activity == 2000);
         options.activity = 1100;
         setenv("BREAD_ACTIVITY", "2000", 1);
         assert(!bread_app_open(&options) && opened_activity == 1100 && !getenv("BREAD_ACTIVITY"));
@@ -303,13 +316,13 @@ class AppScreens(unittest.TestCase):
             program = Path(temporary) / 'screens.o'
             subprocess.run(['gcc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', *sanitizers.flags(), '-I' + str(sdk), '-c',
                             str(source), '-o', str(program)], check=True)
-            # Every other native, view or translator call app.c makes aborts if a case reaches it.
+            # Every other native, view, text or translator call app.c makes aborts if a case reaches it.
             undefined = subprocess.run(['nm', '-u', str(program)], capture_output=True, text=True,
                                        check=True).stdout.split()
             stubs = Path(temporary) / 'stubs.c'
             stubs.write_text('#include <stdlib.h>\n' + ''.join(
                 f'void {name}(void) {{ abort(); }}\n' for name in undefined
-                if name.startswith(('brt_', 'bread_view_', 'bread_translation_'))))
+                if name.startswith(('brt_', 'bread_view_', 'bread_text_', 'bread_translation_'))))
             subprocess.run(['gcc', *sanitizers.flags(), str(program), str(stubs), '-o', str(binary)], check=True)
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60,
                                     env=sanitizers.ENVIRONMENT)

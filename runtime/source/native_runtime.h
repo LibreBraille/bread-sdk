@@ -13,7 +13,18 @@ typedef struct { uint32_t id; const char *label; } BrtRow;
 typedef struct { uint64_t generation; int focused; int root_current;
     unsigned native_depth, focus_transition; uint64_t focus_epoch;
     int surface_current; uint32_t current; } BrtState;
-enum BrtSurfaceFlags { BRT_CAN_BACK=1, BRT_DISMISS_ANY=2, BRT_RAW_TERMINAL=4, BRT_EDITING=8 };
+/* BRT_RAW_CELLS, BRT_EDIT_KEYS and BRT_RECOVER_OVERFLOW are opt-in additions (bread-app-runtime
+ * 0.3-5); older runtimes refuse them with -1, so setting one also probes for it.
+ *   BRT_RAW_CELLS         typed braille cells reach the app untranslated (see bread_app_poll in
+ *                         app.h); the native layer delivers them as it always does.
+ *   BRT_EDIT_KEYS         with BRT_EDITING: a key the EditPrompt keymap binds to anything but
+ *                         BackSpace, DeleteChar, Tab, Enter, BrailleSpace or QwertySpace stays RAW
+ *                         (so BRT_RAW_TERMINAL delivers it) instead of being resolved as a
+ *                         Container, Prompt or BasicAction command. Ignored without BRT_EDITING.
+ *   BRT_RECOVER_OVERFLOW  a full input queue (128 unread keys) is emptied and counted
+ *                         (brt_lost) instead of failing every later poll. */
+enum BrtSurfaceFlags { BRT_CAN_BACK=1, BRT_DISMISS_ANY=2, BRT_RAW_TERMINAL=4, BRT_EDITING=8,
+    BRT_RAW_CELLS=16, BRT_EDIT_KEYS=32, BRT_RECOVER_OVERFLOW=64 };
 typedef struct { unsigned flags; } BrtSurfaceOptions;
 enum BrtInputKind { BRT_INPUT_COMMAND=1, BRT_INPUT_TEXT=2, BRT_INPUT_RAW=3, BRT_INPUT_STATE=4,
     BRT_INPUT_ROUTE=5 };
@@ -23,9 +34,30 @@ enum BrtCommand { BRT_COMMAND_NONE=0, BRT_COMMAND_PREVIOUS, BRT_COMMAND_NEXT,
     BRT_COMMAND_BACKSPACE, BRT_COMMAND_DELETE, BRT_COMMAND_TAB };
 typedef struct { enum BrtInputKind kind; enum BrtCommand command;
     unsigned char type, state, aux, source; uint32_t value; uint64_t generation,focus_epoch; } BrtInput;
-/* ROUTE value is a zero-based physical cell index. The surface consumer checks
- * its current width and occupied cells. RAW retains normalized terminal metadata;
- * duplicate type0 reports and non-ordinary releases never reach a C surface. */
+/* A surface input, from the firmware's key event (five words: type, state, aux, value, source).
+ *   TYPE    the event type: 1 a typed character, 2 a key combination; 0 for BRT_INPUT_STATE.
+ *   STATE   the press state, 1 or 255. Releases, held keys and type 0 (duplicate) reports are
+ *           never delivered.
+ *   AUX, SOURCE  the low 8 bits of the event's words 2 and 4, as the firmware sent them. Their
+ *           meaning (and which values a braille keyboard, the thumb keys or a QWERTY keyboard
+ *           send) is not established; do not rely on them.
+ *   VALUE   COMMAND and RAW: the key's code (see KEYS), even once a command is resolved, so
+ *           brt_input_command / brt_key_command can name its binding in any keymap context.
+ *           ROUTE: a zero-based physical cell index (0-126); the consumer checks it against its
+ *           width and occupied cells. TEXT: a code point (the native layer gives a typed
+ *           character as U+2800 plus its dots; the SDK's app.c translates it, see app.h).
+ *   GENERATION  the runtime generation when the input was polled, not when it was pressed.
+ *   FOCUS_EPOCH the focus epoch when the key was pressed.
+ * Keys bound to the firmware's global commands (PlatformBaseApp, BaseApp, baker) are never
+ * delivered. A combination is resolved in this order: Exit with BRT_CAN_BACK (an EditPrompt Exit
+ * binding outranks Container's under BRT_EDITING); a routing key (ROUTE); with BRT_EDITING the
+ * EditPrompt keys BackSpace, DeleteChar, Tab and Enter (BACKSPACE, DELETE, TAB, SELECT) and
+ * BrailleSpace / QwertySpace (TEXT ' '); then Container PrevLine / NextLine / MoveFirst /
+ * MoveLast (PREVIOUS, NEXT, FIRST, LAST), Prompt PanLeft / PanRight and BasicAction Enter
+ * (SELECT), skipped under BRT_EDITING|BRT_EDIT_KEYS for a key EditPrompt binds otherwise; anything
+ * else is RAW with BRT_RAW_TERMINAL, or left to the firmware. Which physical keys produce each
+ * command depends on the device's keymap. A typed character is TEXT. With BRT_DISMISS_ANY, TEXT,
+ * and a key that would be left to the firmware, arrive as DISMISS. */
 /* Pure file inspection. It neither loads vendor code nor connects to D-Bus. */
 const char *brt_probe(const char *library_directory);
 /* Construction has native configuration/service side effects; never implicit. */
@@ -144,7 +176,7 @@ int brt_editor_text(BrtRuntime *, uint32_t container, char *buffer, size_t size)
 /* The firmware's FormDialog: the widgets the app adds to it (brt_add_text, brt_add_toggle,
  * brt_add_choice, brt_add_status with its id, in order; not action rows), then a CONFIRM row and a
  * CANCEL row. Shown with a text field first, it opens editing it. Committing a field reports it
- * and moves to the next, as in any list. From runtime 0.3-5 its widgets can be removed and moved
+ * and moves to the next, as in any list. From runtime 0.3-7 its widgets can be removed and moved
  * (brt_remove_row, brt_move_row) and the cursor put on its confirm and cancel rows (brt_set_cursor
  * with the number of widgets, and one more). The confirm row answers 1; the cancel row or Exit
  * answers 0; either returns to its PARENT (required). Cancelling does not undo values already
@@ -194,7 +226,7 @@ int brt_poll_event(BrtRuntime *, int milliseconds, BrtEvent *);
  * MILLISECONDS for something to happen (a key, an event, a firmware callback finishing, a bus
  * message, a timeout due) and make one more pass. MILLISECONDS -1 waits until something happens;
  * 0 never waits. brt_poll_input also stops waiting when an event is queued, for the caller to take.
- * (Before runtime 0.3-5 they slept the whole time, at most 1000 ms, and -1 was invalid.)
+ * (Before runtime 0.3-7 they slept the whole time, at most 1000 ms, and -1 was invalid.)
  *
  * An app with descriptors of its own waits on brt_poll_fds's with them instead: it fills at most
  * CAP (3 is enough) and gives the time until the runtime next has work due in TIMEOUT_MS (-1:
@@ -231,7 +263,7 @@ int brt_set_label(BrtRuntime *, uint32_t container, size_t row, const char *);
 int brt_insert_row(BrtRuntime *, uint32_t container, size_t index, uint32_t id, const char *label);
 int brt_remove_row(BrtRuntime *, uint32_t container, size_t index);
 /* Move the row (an action row or a widget) at display index FROM to TO, with the cursor staying
- * on the row it was on, on a list or a form (runtime 0.3-5; from then, a form's widgets can be
+ * on the row it was on, on a list or a form (runtime 0.3-7; from then, a form's widgets can be
  * removed too). */
 int brt_move_row(BrtRuntime *, uint32_t container, size_t from, size_t to);
 /* Append a native ToggleValuePrompt row after the existing rows (a fresh brt_set_rows clears it
@@ -264,7 +296,7 @@ int brt_add_text(BrtRuntime *, uint32_t container, uint32_t id, const char *labe
 int brt_add_multiline(BrtRuntime *, uint32_t container, uint32_t id, const char *label, const char *initial);
 /* Replace the value. While the user is editing the field, it replaces what they are editing if
  * they have typed nothing yet; otherwise it becomes the committed value (Exit puts it back, Enter
- * commits what they typed). Before runtime 0.3-5 it failed (through the poll if queued) while the
+ * commits what they typed). Before runtime 0.3-7 it failed (through the poll if queued) while the
  * field was being edited. */
 int brt_set_text(BrtRuntime *, uint32_t container, uint32_t id, const char *value);
 /* The last committed value (UTF-8): copies up to SIZE-1 bytes and a NUL into BUFFER (which may
@@ -347,6 +379,10 @@ int brt_system_close(BrtRuntime *, uint32_t uid);
 enum BrtKeyFlags { BRT_KEYS_UNHANDLED = 1 };
 int brt_set_keys(BrtRuntime *, uint32_t container, const uint32_t *codes, size_t count, unsigned flags);
 int brt_key_command(BrtRuntime *, uint32_t code, const char *context, char *out, size_t size);
+/* As brt_key_command, for a COMMAND or RAW input from brt_poll_input, rebuilt from its own TYPE,
+ * STATE, AUX, VALUE and SOURCE rather than a synthesized press (brt_key_command sends aux 0 and
+ * source 1). -1 for any other kind of input. */
+int brt_input_command(BrtRuntime *, const BrtInput *, const char *context, char *out, size_t size);
 /* A root (parentless) list that handles Exit itself (BRT_EVENT_EXIT, app stays) vs lets the app close. */
 int brt_set_can_back(BrtRuntime *, uint32_t container, int can_back);
 /* Current state of a toggle row by id: 1 = first/on, 0 = second/off, -1 unknown/error.
@@ -373,6 +409,16 @@ int brt_set_surface(BrtRuntime *, const BrtSurfaceOptions *);
 int brt_poll_input(BrtRuntime *, int milliseconds, BrtInput *);
 /* 1 applied, 0 deferred/stale, -1 invalid/error. No native RPC holds a state lock. */
 int brt_surface_write(BrtRuntime *, uint64_t lease, const uint8_t *cells, size_t width);
+/* Display serials: brt_surface_write counts the frames it writes (the first is 1). FRAME is the
+ * count now (0 before any). brt_input_frame gives the count when the key that brt_poll_input last
+ * returned was pressed (0 before any input). 0, or -1. */
+int brt_frame_serial(BrtRuntime *, uint64_t *frame);
+int brt_input_frame(BrtRuntime *, uint64_t *frame);
+/* Inputs lost since the runtime was created: surface keys discarded unread (a focus, screen or
+ * surface change, a key classified while one happened, a full queue) and widget events dropped
+ * from a full event queue. OVERFLOWS (may be NULL) counts full surface queues recovered under
+ * BRT_RECOVER_OVERFLOW. Both only grow. 0, or -1. */
+int brt_lost(BrtRuntime *, uint64_t *lost, uint64_t *overflows);
 int brt_speak(BrtRuntime *, uint64_t lease, const char *text);
 /* Speak TEXT now, interrupting the firmware's speech, while any of the app's containers is current
  * in the foreground (not only a surface): 1 spoken, 0 not now (in the background, during a

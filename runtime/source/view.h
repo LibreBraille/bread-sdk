@@ -47,6 +47,9 @@ void bread_view_free(BreadView *view);
  * Unicode scalars, rejects malformed input, and maps controls to spaces.
  * Inputs over 65536 UTF-8 bytes fail explicitly. Window pads its full width. */
 int bread_text_decode(const char *text,uint32_t **scalars,size_t *count);
+/* 0 when bread_text_decode would accept TEXT, else -1 with errno EINVAL (NULL), E2BIG (over
+ * 65536 bytes) or EILSEQ (malformed UTF-8). Allocates nothing. */
+int bread_view_check_text(const char *text);
 size_t bread_text_window(const unsigned char *cells,size_t count,size_t pan,
                          size_t width,unsigned char *frame);
 #ifdef __cplusplus

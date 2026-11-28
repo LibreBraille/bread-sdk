@@ -2,6 +2,8 @@
 #include "app.h"
 #include "view.h"
 #include "translation.h"
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +14,15 @@ struct BreadApp {
  unsigned flags;int has_view,started,has_frame,seen_focused,seen_root,seen_surface,cursor_visible,home_requested,has_dots;
  size_t cursor;uint32_t seen_current;
  uint8_t frame[40],dots[40];BrtInput pending[32],queued;size_t pending_read,pending_count;int has_queued;
+ /* Display serials (brt_frame_serial) of the keys behind pending[] and queued, and of the input
+  * bread_app_poll returned last. */
+ uint64_t pending_frame,queued_frame,input_frame;
+ /* bread_app_lost: inputs this file dropped since the app last asked, and the native count
+  * (brt_lost) it had then. seen_overflows: the native recovered-overflow count last reported. */
+ uint64_t lost,native_lost_seen,seen_overflows;
+ /* Set by the first bread_app_translation_revision: report a state change when the firmware's
+  * translation revision moves from seen_revision. */
+ int watch_revision;uint32_t seen_revision;
  /* stack[0] is the root (container 0), and SURFACE_SCREEN marks the screens the app draws (the
   * root of a surface app, pushed surfaces). events is a ring filled by bread_app_poll. */
  int widgets;struct {uint32_t id;unsigned flags;} stack[32];size_t depth;
@@ -67,13 +78,17 @@ static void announce(void *user,const char *text,unsigned long context,unsigned 
  BreadApp *self=user;(void)context;if(current(user,epoch))(void)brt_speak(self->native,self->lease,text);
 }
 /* Activity 0: the number Baker passed in BREAD_ACTIVITY, -1 when there is none. The variable
- * is removed either way, so the application's children do not inherit it. */
+ * is removed when read, so the application's children do not inherit it, and the number read is
+ * kept for a retry after a failed open (until the variable is set again). */
 static int activity_of(int activity){
- const char *s=getenv("BREAD_ACTIVITY");long v=0;int bad=!s||!*s;
- for(;!bad&&*s;s++)if(*s<'0'||*s>'9'||(v=v*10+(*s-'0'))>65535)bad=1;
- unsetenv("BREAD_ACTIVITY");
- if(activity)return activity;
- return bad||!v?-1:(int)v;
+ static int baker=-1;
+ const char *s=getenv("BREAD_ACTIVITY");
+ if(s){
+  long v=0;int bad=!*s;
+  for(;!bad&&*s;s++)if(*s<'0'||*s>'9'||(v=v*10+(*s-'0'))>65535)bad=1;
+  unsetenv("BREAD_ACTIVITY");baker=bad||!v?-1:(int)v;
+ }
+ return activity?activity:baker;
 }
 /* A name or service left NULL or "": the one bread-menu's launcher passed in VARIABLE (into BUFFER),
  * else NULL. Read once and removed, as BREAD_ACTIVITY is. */
@@ -121,7 +136,9 @@ int bread_app_surface(BreadApp *self,uint64_t id,unsigned flags){
  BrtSurfaceOptions options={flags};int result=brt_set_surface(self->native,&options);
  if(result<0){error(brt_error());return -1;}
  if(result>0)return result;
+ self->lost+=self->pending_count-self->pending_read+(self->has_queued?1:0);
  self->pending_read=self->pending_count=0;self->has_queued=0;
+ self->stack[0].flags=SURFACE_SCREEN|flags;
  self->view_id=id;self->flags=flags;self->has_view=1;return result;
 }
 static int stacked(BreadApp *self,uint32_t screen){
@@ -216,6 +233,7 @@ static void take(BreadApp *self,const BrtEvent *e){
   for(size_t k=0;k<self->event_count&&drop<0;k++)if(queued(self,k)->kind==BREAD_EVENT_KEY)drop=(long)k;
   if(drop>=0||out.kind==BREAD_EVENT_KEY){
    if(!self->events_dropped++)fprintf(stderr,"bread app: widget event queue full; dropping cursor moves and keys\n");
+   self->lost++;
    if(drop<0)return;
    memmove(queued(self,(size_t)drop),queued(self,(size_t)drop+1),(self->event_count-(size_t)drop-1)*sizeof *self->events);
    self->event_count--;
@@ -224,7 +242,7 @@ static void take(BreadApp *self,const BrtEvent *e){
  if(self->event_count==self->event_cap){
   size_t cap=self->event_cap?self->event_cap*2:64;
   BreadEvent *grown=realloc(self->events,cap*sizeof *grown);
-  if(!grown){fprintf(stderr,"bread app: out of memory; widget event lost\n");return;}
+  if(!grown){fprintf(stderr,"bread app: out of memory; widget event lost\n");self->lost++;return;}
   self->events=grown;self->event_cap=cap;
  }
  *queued(self,self->event_count++)=out;
@@ -236,15 +254,26 @@ static int gather(BreadApp *self,int ms){
  while((r=brt_poll_event(self->native,ms,&e))==1){take(self,&e);ms=0;}
  return r;
 }
-static int decode_text(BreadApp *self,BrtInput *input,const BrtState *state){
- if(input->kind!=BRT_INPUT_TEXT||input->value<0x2800||input->value>0x28ff)return 1;
- unsigned dots=input->value-0x2800;
+/* The BrtSurfaceFlags SCREEN was pushed with (the root's from bread_app_surface). */
+static unsigned surface_flags(BreadApp *self,uint32_t screen){
+ int i=stacked(self,screen);
+ return i<0||!(self->stack[i].flags&SURFACE_SCREEN)?0:self->stack[i].flags&~(unsigned)(SURFACE_SCREEN|KEEP_ANSWERED);
+}
+/* A typed cell (U+2800 plus dots; the firmware may also set 0x10000) as the app takes it: raw with
+ * BRT_RAW_CELLS, else ' ', SELECT, BACKSPACE or its computer braille text. 1 an input, 0 none
+ * now (the rest of a cell's text waits in pending[]). */
+static int decode_text(BreadApp *self,BrtInput *input,const BrtState *state,uint64_t frame){
+ if(input->kind!=BRT_INPUT_TEXT)return 1;
+ uint32_t cell=input->value&~0x10000u;
+ if(cell<0x2800||cell>0x28ff)return 1;
+ unsigned dots=cell-0x2800;
+ if(surface_flags(self,state->current)&BRT_RAW_CELLS){input->value=cell;return 1;}
  if(!dots){input->value=' ';return 1;}
  if(dots==0x80||dots==0x40){input->kind=BRT_INPUT_COMMAND;input->command=dots==0x80?BRT_COMMAND_SELECT:BRT_COMMAND_BACKSPACE;return 1;}
- uint32_t chars[32];int count=bread_translation_backward(self->translation,dots,chars,32);if(count<=0)return 0;
- BrtState after;if(brt_state(self->native,&after)||!after.focused||!after.surface_current||after.focus_epoch!=state->focus_epoch)return 0;
+ uint32_t chars[32];int count=bread_translation_backward(self->translation,dots,chars,32);if(count<=0){self->lost++;return 0;}
+ BrtState after;if(brt_state(self->native,&after)||!after.focused||!after.surface_current||after.focus_epoch!=state->focus_epoch){self->lost++;return 0;}
  input->generation=after.generation;
- self->pending_read=0;self->pending_count=(size_t)count;self->pending_epoch=state->focus_epoch;
+ self->pending_read=0;self->pending_count=(size_t)count;self->pending_epoch=state->focus_epoch;self->pending_frame=frame;
  for(int i=0;i<count;i++){self->pending[i]=*input;self->pending[i].value=chars[i];}
  if(after.native_depth||after.focus_transition)return 0;
  *input=self->pending[self->pending_read++];return 1;
@@ -263,38 +292,54 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
   int result=gather(self,ms);if(result<0)return result;
  }else ready=brt_poll_input(self->native,ms,input);
  if(ready<0)return ready;
+ uint64_t frame=0;
+ if(ready&&brt_input_frame(self->native,&frame))frame=0;
  if(gather(self,0)<0){error(brt_error());return -1;}
  BrtState state;
  if(brt_state(self->native,&state))return -1;
- if(ready&&input->focus_epoch!=state.focus_epoch)ready=0;
- if(self->has_queued&&(!state.focused||!state.surface_current||state.focus_epoch!=self->queued_epoch))self->has_queued=0;
- if(!state.focused||!state.surface_current||state.focus_epoch!=self->pending_epoch)self->pending_read=self->pending_count=0;
+ if(ready&&input->focus_epoch!=state.focus_epoch){ready=0;self->lost++;}
+ if(self->has_queued&&(!state.focused||!state.surface_current||state.focus_epoch!=self->queued_epoch)){self->has_queued=0;self->lost++;}
+ if(!state.focused||!state.surface_current||state.focus_epoch!=self->pending_epoch){
+  self->lost+=self->pending_count-self->pending_read;self->pending_read=self->pending_count=0;
+ }
+ /* Opt-in state changes: the translation revision (watch_revision) and a recovered input-queue
+  * overflow (BRT_RECOVER_OVERFLOW, the only source of native overflows that are not fatal). */
+ uint32_t revision=0;uint64_t native_lost,overflows=self->seen_overflows;
+ int revised=self->watch_revision&&!brt_translation_revision(self->native,&revision)&&revision!=self->seen_revision;
+ if(brt_lost(self->native,&native_lost,&overflows))overflows=self->seen_overflows;
  int changed=state.focus_epoch!=self->seen_epoch||state.focused!=self->seen_focused||state.root_current!=self->seen_root||
-    state.surface_current!=self->seen_surface||state.current!=self->seen_current;
+    state.surface_current!=self->seen_surface||state.current!=self->seen_current||revised||overflows!=self->seen_overflows;
  /* Report a state change only once the firmware has settled (no native callback in flight, no focus
   * transition), which is when the app can draw. Reported earlier, an app that draws on STATE would
   * be refused by bread_app_present and never told again. Until then, keep the change and any key
   * for later. */
  if(changed&&(state.native_depth||state.focus_transition)){
-  if(ready){self->queued=*input;self->queued_epoch=input->focus_epoch;self->has_queued=1;}
+  if(ready){self->queued=*input;self->queued_epoch=input->focus_epoch;self->queued_frame=frame;self->has_queued=1;}
   return 0;
  }
  if(changed){
   self->seen_epoch=state.focus_epoch;self->seen_focused=state.focused;self->seen_root=state.root_current;
-  self->seen_surface=state.surface_current;self->seen_current=state.current;
-  if(ready&&state.focused&&state.surface_current){self->queued=*input;self->queued_epoch=state.focus_epoch;self->has_queued=1;}
+  self->seen_surface=state.surface_current;self->seen_current=state.current;self->seen_overflows=overflows;
+  if(revised)self->seen_revision=revision;
+  if(ready&&state.focused&&state.surface_current){self->queued=*input;self->queued_epoch=state.focus_epoch;self->queued_frame=frame;self->has_queued=1;}
+  else if(ready)self->lost++;
+  self->input_frame=0;
   *input=(BrtInput){.kind=BRT_INPUT_STATE,.generation=state.generation,.focus_epoch=state.focus_epoch};return 1;
  }
- if(!state.focused||!state.surface_current)return 0;
+ if(!state.focused||!state.surface_current){if(ready)self->lost++;return 0;}
  if(state.native_depth||state.focus_transition){
-  if(ready){self->queued=*input;self->queued_epoch=input->focus_epoch;self->has_queued=1;}
+  if(ready){self->queued=*input;self->queued_epoch=input->focus_epoch;self->queued_frame=frame;self->has_queued=1;}
   return 0;
  }
- if(self->pending_read<self->pending_count){*input=self->pending[self->pending_read++];input->generation=state.generation;return 1;}
- if(self->has_queued){*input=self->queued;self->has_queued=0;ready=1;}
+ if(self->pending_read<self->pending_count){
+  *input=self->pending[self->pending_read++];input->generation=state.generation;self->input_frame=self->pending_frame;return 1;
+ }
+ if(self->has_queued){*input=self->queued;frame=self->queued_frame;self->has_queued=0;ready=1;}
  if(!ready)return 0;
  input->generation=state.generation;
- return decode_text(self,input,&state);
+ int decoded=decode_text(self,input,&state,frame);
+ if(decoded)self->input_frame=frame;
+ return decoded;
 }
 int bread_app_state(BreadApp *self,BrtState *state){return self?brt_state(self->native,state):-1;}
 int bread_app_poll_fds(BreadApp *self,struct pollfd *fds,size_t cap,int *timeout_ms){
@@ -314,7 +359,12 @@ int bread_app_argument(BreadApp *self,const char *key,char *value,size_t capacit
 int bread_app_present(BreadApp *self,const BreadAppFrame *row,size_t *extent,size_t *occupied){
  if(extent)*extent=0;
  if(occupied)*occupied=0;
- if(!self||!row||!extent||!occupied||!(self->stack[self->depth-1].flags&SURFACE_SCREEN))return 0;
+ if(!self||!row||!extent||!occupied)return 0;
+ /* Text that can never be shown fails whatever the state, so the app does not retry it. */
+ if(bread_view_check_text(row->text)<0){
+  error(errno==E2BIG?"frame text is longer than 65536 bytes":"frame text is not valid UTF-8");return -1;
+ }
+ if(!(self->stack[self->depth-1].flags&SURFACE_SCREEN))return 0;
  BrtState state;if(brt_state(self->native,&state)||!state.focused||!state.surface_current||
   state.current!=self->stack[self->depth-1].id||state.native_depth||state.focus_transition)return 0;
  uint32_t revision;if(brt_translation_revision(self->native,&revision))return 0;
@@ -328,6 +378,161 @@ int bread_app_present(BreadApp *self,const BreadAppFrame *row,size_t *extent,siz
   (unsigned long)self->epoch,frame,extent,occupied);
 }
 int bread_app_backtranslate(BreadApp *self,unsigned dots,uint32_t *text,size_t cap){return self?bread_translation_backward(self->translation,dots,text,cap):-1;}
+int bread_app_backtranslate_cells(BreadApp *self,const uint8_t *cells,size_t count,int computer,uint32_t *text,size_t capacity){
+ if(!self||(!cells&&count)||(!text&&capacity)){error("invalid back-translation");return -1;}
+ long needed=bread_translation_backward_cells(self->translation,cells,count,computer!=0,text,capacity);
+ if(needed<0||needed>INT_MAX){error("back-translation failed");return -1;}
+ if((size_t)needed>capacity){
+  snprintf(last_error,sizeof last_error,"back-translation needs %ld code points",needed);return -1;
+ }
+ return (int)needed;
+}
+int bread_app_translation_revision(BreadApp *self,uint32_t *revision){
+ if(!self||!revision){error("invalid revision");return -1;}
+ if(brt_translation_revision(self->native,revision)){error(brt_error());return -1;}
+ if(!self->watch_revision){self->watch_revision=1;self->seen_revision=*revision;}
+ return 0;
+}
+/* A translation and its text->cell map: map[t] is the first cell of text index t, -1 until known.
+ * Each new index costs one forwardW with that index as cursor, with the table id of the first call;
+ * every reply must have the same cells and agree with every entry already known (monotone). The
+ * translation is borrowed from the app. */
+struct BreadBraille {
+ BreadTranslation *translation;char table[256];int grade,broken;uint32_t revision;
+ uint32_t *text;size_t length,cursor,cursor_cell;uint8_t *cells;size_t count;
+ long *map;int32_t *reply;unsigned char *valid;
+};
+static void braille_fail(BreadBraille *b,const char *text){b->broken=1;error(text);}
+/* One forwardW with cursor AT: 1 with the cell of text index AT in CELL, checking the cells against
+ * those of the first call when there was one. A position whose validity flag is false is cell 0:
+ * the service flags a computed cursor position false when its answer is 0. */
+static int braille_ask(BreadBraille *b,size_t at,long *cell){
+ uint8_t *cells;size_t count;
+ if(!bread_translation_forward_map(b->translation,b->table,b->text,b->length,at,&cells,&count,b->reply,b->valid)){
+  error("braille translation failed");return 0;
+ }
+ if(b->cells&&(count!=b->count||memcmp(cells,b->cells,count))){free(cells);braille_fail(b,"braille translation changed between calls");return 0;}
+ if(!b->cells){b->cells=cells;b->count=count;}else free(cells);
+ if(b->valid[0]&&b->reply[0]){braille_fail(b,"braille positions do not start at cell 0");return 0;}
+ if(b->valid[b->length]&&(b->reply[b->length]<0||(size_t)b->reply[b->length]!=b->count)){
+  braille_fail(b,"braille positions do not end at the last cell");return 0;
+ }
+ *cell=at==0?0:at==b->length?(long)b->count:b->valid[at]?(long)b->reply[at]:0;
+ return 1;
+}
+/* Whether CELL for text index T agrees with every known entry: in 0..count, and monotone. */
+static int braille_consistent(const BreadBraille *b,size_t t,long cell){
+ if(cell<0||(size_t)cell>b->count)return 0;
+ for(size_t j=0;j<=b->length;j++){
+  long known=b->map[j];if(known<0)continue;
+  if((j<t&&known>cell)||(j>t&&known<cell)||(j==t&&known!=cell))return 0;
+ }
+ return 1;
+}
+BreadBraille *bread_app_braille(BreadApp *self,const char *text,size_t size,unsigned flags,size_t cursor){
+ if(!self||(!text&&size)||(flags&~(unsigned)BREAD_BRAILLE_COMPUTER)){error("invalid braille request");return NULL;}
+ if(size>65536){error("braille text is longer than 65536 bytes");return NULL;}
+ if(size&&memchr(text,0,size)){error("braille text contains NUL");return NULL;}
+ char *copy=malloc(size+1);if(!copy){error("out of memory");return NULL;}
+ if(size)memcpy(copy,text,size);
+ copy[size]=0;
+ BreadBraille *b=calloc(1,sizeof *b);
+ if(!b){free(copy);error("out of memory");return NULL;}
+ b->translation=self->translation;
+ if(bread_text_decode(copy,&b->text,&b->length)){free(copy);free(b);error("braille text is not valid UTF-8");return NULL;}
+ free(copy);
+ b->map=malloc((b->length+1)*sizeof *b->map);b->reply=malloc((b->length+1)*sizeof *b->reply);b->valid=malloc(b->length+1);
+ if(!b->map||!b->reply||!b->valid){bread_app_braille_free(b);error("out of memory");return NULL;}
+ for(size_t i=0;i<=b->length;i++)b->map[i]=-1;
+ /* The revision before translating: if the table changes meanwhile, the app sees it as stale. */
+ if(brt_translation_revision(self->native,&b->revision)){error(brt_error());bread_app_braille_free(b);return NULL;}
+ if(!bread_translation_table(self->translation,(flags&BREAD_BRAILLE_COMPUTER)!=0,b->table,&b->grade)){
+  error("the braille translator named no table");bread_app_braille_free(b);return NULL;
+ }
+ b->cursor=cursor<b->length?cursor:b->length;
+ long cell=0;
+ if(b->length){
+  if(!braille_ask(b,b->cursor,&cell)){bread_app_braille_free(b);return NULL;}
+  size_t k=0;while(k<=b->length&&b->valid[k])k++;
+  if(k>b->length){ /* every entry computed (computer braille): the whole map in one call */
+   for(size_t i=0;i<=b->length;i++){
+    if(b->reply[i]<0||(size_t)b->reply[i]>b->count||(i&&b->reply[i]<b->map[i-1])){
+     error("braille positions are not monotone");bread_app_braille_free(b);return NULL;
+    }
+    b->map[i]=b->reply[i];
+   }
+  }
+ }else b->cells=calloc(1,1);
+ if(!b->cells){error("out of memory");bread_app_braille_free(b);return NULL;}
+ b->map[0]=0;b->map[b->length]=(long)b->count;
+ if(!braille_consistent(b,b->cursor,cell)){error("braille positions are not monotone");bread_app_braille_free(b);return NULL;}
+ b->map[b->cursor]=cell;b->cursor_cell=(size_t)cell;
+ return b;
+}
+const uint8_t *bread_app_braille_cells(const BreadBraille *b,size_t *count){
+ if(count)*count=b?b->count:0;
+ return b?b->cells:NULL;
+}
+size_t bread_app_braille_length(const BreadBraille *b){return b?b->length:0;}
+size_t bread_app_braille_cursor_cell(const BreadBraille *b){return b?b->cursor_cell:0;}
+int bread_app_braille_grade(const BreadBraille *b){return b?b->grade:-1;}
+uint32_t bread_app_braille_revision(const BreadBraille *b){return b?b->revision:0;}
+int bread_app_braille_exact(const BreadBraille *b){return b?1:0;}
+long bread_app_braille_cell_of(BreadBraille *b,size_t index){
+ if(!b){error("invalid braille");return -1;}
+ if(b->broken){error("braille positions are inconsistent; translate again");return -1;}
+ if(index>b->length){error("text index out of range");return -1;}
+ if(b->map[index]>=0)return b->map[index];
+ long cell;if(!braille_ask(b,index,&cell))return -1;
+ if(!braille_consistent(b,index,cell)){braille_fail(b,"braille positions are not monotone");return -1;}
+ b->map[index]=cell;return cell;
+}
+/* The first text index whose cell is at least CELL (at most count), or -1. The search starts
+ * between the known entries around CELL, so known positions cost no call. */
+static long braille_lower(BreadBraille *b,size_t cell){
+ size_t low=0,high=b->length; /* cell_of(length) == count >= CELL */
+ for(size_t j=0;j<=b->length;j++){
+  long known=b->map[j];if(known<0)continue;
+  if((size_t)known<cell){if(j+1>low)low=j+1;}else if(j<high)high=j;
+ }
+ while(low<high){
+  size_t middle=low+(high-low)/2;long at=bread_app_braille_cell_of(b,middle);if(at<0)return -1;
+  if((size_t)at>=cell)high=middle;else low=middle+1;
+ }
+ return (long)low;
+}
+long bread_app_braille_text_of(BreadBraille *b,size_t cell,size_t *first,size_t *last){
+ if(!b){error("invalid braille");return -1;}
+ if(b->broken){error("braille positions are inconsistent; translate again");return -1;}
+ if(cell>b->count){error("cell out of range");return -1;}
+ long at=braille_lower(b,cell);if(at<0)return -1;
+ size_t from=(size_t)at,to=b->length;
+ if(cell<b->count&&(first||last)){
+  /* The cell's group: the last index whose cell is at most CELL, back to the first index with the
+   * same cell. */
+  long after=braille_lower(b,cell+1);if(after<0)return -1;
+  to=(size_t)after-1; /* after >= 1, since cell_of(0) == 0 <= CELL */
+  long start=bread_app_braille_cell_of(b,to);if(start<0)return -1;
+  long begin=braille_lower(b,(size_t)start);if(begin<0)return -1;
+  from=(size_t)begin;
+ }
+ if(first)*first=from;
+ if(last)*last=to;
+ return at;
+}
+void bread_app_braille_free(BreadBraille *b){
+ if(!b)return;
+ free(b->text);free(b->cells);free(b->map);free(b->reply);free(b->valid);free(b);
+}
+uint64_t bread_app_frame_serial(BreadApp *self){
+ uint64_t frame=0;if(self&&brt_frame_serial(self->native,&frame))frame=0;return frame;
+}
+uint64_t bread_app_input_frame(BreadApp *self){return self?self->input_frame:0;}
+uint64_t bread_app_lost(BreadApp *self){
+ if(!self)return 0;
+ uint64_t native=self->native_lost_seen;if(brt_lost(self->native,&native,NULL))native=self->native_lost_seen;
+ uint64_t lost=native-self->native_lost_seen+self->lost;self->native_lost_seen=native;self->lost=0;return lost;
+}
 int bread_app_speak(BreadApp *self,const char *text){
  if(!self||!text){error("invalid speech");return -1;}
  int result=brt_say(self->native,text);if(result<0)error(brt_error());return result;
@@ -371,8 +576,8 @@ int bread_app_push(BreadApp *self,uint32_t screen,unsigned flags){
 }
 int bread_app_push_surface(BreadApp *self,uint32_t screen,unsigned flags){
  if(!room(self))return -1;
- if(flags&~15u){error("invalid surface flags");return -1;}
- return over(self,screen,SURFACE_SCREEN,brt_create_surface(self->native,screen,top(self),flags));
+ if(flags&~127u){error("invalid surface flags");return -1;}
+ return over(self,screen,SURFACE_SCREEN|flags,brt_create_surface(self->native,screen,top(self),flags));
 }
 int bread_app_message(BreadApp *self,uint32_t screen,const char *text,unsigned timeout_ms,int feedback){
  if(!room(self))return -1;
@@ -431,6 +636,7 @@ int bread_app_cursor(BreadApp *self,uint32_t screen,size_t row){NATIVE(brt_set_c
 int bread_app_can_back(BreadApp *self,uint32_t screen,int can_back){NATIVE(brt_set_can_back(self->native,screen,can_back));}
 int bread_app_keys(BreadApp *self,uint32_t screen,const uint32_t *codes,size_t count,unsigned flags){NATIVE(brt_set_keys(self->native,screen,codes,count,flags));}
 int bread_app_key_command(BreadApp *self,uint32_t code,const char *context,char *buffer,size_t size){NATIVE(brt_key_command(self->native,code,context,buffer,size));}
+int bread_app_input_command(BreadApp *self,const BrtInput *input,const char *context,char *buffer,size_t size){NATIVE(brt_input_command(self->native,input,context,buffer,size));}
 int bread_app_system(BreadApp *self,int kind,const BrtSystemDialog *dialog,uint32_t *id){NATIVE(brt_system_dialog(self->native,kind,dialog,id));}
 int bread_app_system_close(BreadApp *self,uint32_t id){NATIVE(brt_system_close(self->native,id));}
 int bread_app_insert_row(BreadApp *self,uint32_t screen,size_t index,uint32_t id,const char *label){NATIVE(brt_insert_row(self->native,screen,index,id,label));}

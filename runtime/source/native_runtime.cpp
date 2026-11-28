@@ -417,7 +417,14 @@ struct BrtRuntime {
     void *current = nullptr;    // BaseApp's current Container, as of the last native callback or switch
     uint64_t show = 0;          // container to make current once the queue is applied (serial)
     std::vector<BrtInput> inputs;
+    std::vector<uint64_t> input_frames;  // display_serial when each of inputs was pressed
     bool input_overflow = false;
+    uint64_t display_serial = 0;    // frames brt_surface_write has written (ui_mutex)
+    uint64_t input_frame = 0;       // display_serial of the input brt_poll_input returned last
+    uint64_t inputs_lost = 0, overflows = 0;  // ui_mutex; see brt_lost
+    uint64_t events_lost = 0;       // widget events dropped by report() (activated_mutex)
+    /* Discard the unread surface inputs, counting them. Caller holds ui_mutex. */
+    void drop_inputs() { inputs_lost += inputs.size(); inputs.clear(); input_frames.clear(); }
     bool surface = false;
     unsigned surface_flags = 0;
     uint64_t surface_epoch = 0;
@@ -456,6 +463,7 @@ struct BrtRuntime {
     void (*poll_data)(PollData*, const void*) = nullptr;
     uint64_t generation = 0;
     const uint32_t *translation_revision = nullptr;
+    uint32_t pumped_revision = 0;    // the revision the last pump saw (see pump)
     bool (*dispatch)(void*) = nullptr;
     void (*leave)(void*) = nullptr;
     void *(*current_container)(void*) = nullptr;
@@ -562,6 +570,12 @@ struct BrtRuntime {
         for (unsigned i = 0; i < 64 && dispatch(connection.get()); ++i) {}
         drain();
         pump_system();
+        /* A translation change the firmware handled meanwhile is a state change the app may have
+         * opted into (bread_app_translation_revision): end the wait so it hears of it. */
+        if (translation_revision) {
+            uint32_t revision = __atomic_load_n(translation_revision, __ATOMIC_RELAXED);
+            if (revision != pumped_revision) { pumped_revision = revision; wake(); }
+        }
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
         if (input_overflow) throw std::runtime_error("native input queue overflow; restart application");
     }
@@ -636,13 +650,16 @@ struct BrtRuntime {
                         input.kind=BRT_INPUT_TEXT;input.value=' ';
                     }
                 }
+                /* BRT_EDIT_KEYS: any other EditPrompt binding (a word or paragraph move, a
+                 * selection) outranks the list bindings below, and the key stays RAW. */
+                const bool edit_owned=(flags & BRT_EDITING) && (flags & BRT_EDIT_KEYS) && *edit;
                 struct Mapping { const char *context,*native; BrtCommand command; };
                 const Mapping mapping[]={{"Container","PrevLine",BRT_COMMAND_PREVIOUS},
                     {"Container","NextLine",BRT_COMMAND_NEXT},{"Container","MoveFirst",BRT_COMMAND_FIRST},
                     {"Container","MoveLast",BRT_COMMAND_LAST},{"Prompt","PanLeft",BRT_COMMAND_PAN_LEFT},
                     {"Prompt","PanRight",BRT_COMMAND_PAN_RIGHT},{"BasicAction","Enter",BRT_COMMAND_SELECT}};
                 for (const auto &m : mapping) {
-                    if (input.kind!=BRT_INPUT_RAW) break;
+                    if (input.kind!=BRT_INPUT_RAW || edit_owned) break;
                     char native[96]{};
                     int result=command(app,combo,m.context,native,sizeof native);
                     if (result < 0) return false;
@@ -658,17 +675,24 @@ struct BrtRuntime {
             input.kind=BRT_INPUT_COMMAND; input.command=BRT_COMMAND_DISMISS;
         }
         std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        if (epoch != surface_epoch) ++inputs_lost;   // pressed before a focus, screen or surface change
         if (closing || !focused || focus_transition || epoch != surface_epoch) return false;
         /* Losing even one character can turn a terminal command into another
          * command. Latch the fault until this runtime is destroyed; consuming
-         * subsequent keys also prevents native fallback from acting on them. */
-        if (input_overflow) return true;
+         * subsequent keys also prevents native fallback from acting on them.
+         * BRT_RECOVER_OVERFLOW instead empties the queue, counts it and starts
+         * a new surface epoch, which the SDK reports as a state change. */
+        if (input_overflow) { ++inputs_lost; return true; }
+        /* The key, a recovered overflow (a state change) or a fatal one (the next poll fails) is
+         * the app's to see now; inside a firmware callback, finish_native wakes it instead. */
+        if (!native_depth && !focus_transition) wake();
         if (inputs.size() == 128) {
-            inputs.clear(); input_overflow = true; return true;
+            drop_inputs(); ++inputs_lost;
+            if (flags & BRT_RECOVER_OVERFLOW) { ++overflows; ++surface_epoch; ++generation; }
+            else input_overflow = true;
+            return true;
         }
-        input.focus_epoch=focus_epoch;inputs.push_back(input);
-        if (!native_depth && !focus_transition) wake();      // else finish_native wakes, when it can be taken
-        return true;
+        input.focus_epoch=focus_epoch;inputs.push_back(input);input_frames.push_back(display_serial); return true;
     }
     static void key(void *observer, const void *event) {
         auto self = instance; if (!self) return;
@@ -755,7 +779,7 @@ struct BrtRuntime {
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             ++self->native_depth; ++self->generation; ++self->focus_epoch;
-            self->inputs.clear(); ++self->surface_epoch;
+            self->drop_inputs(); ++self->surface_epoch;
         }
         try {
             self->original_document_focus(container);
@@ -869,7 +893,7 @@ struct BrtRuntime {
             ++self->focus_transition; ++self->generation;
             ++self->focus_epoch;
             serial = ++self->focus_serial;
-            self->inputs.clear(); ++self->surface_epoch;
+            self->drop_inputs(); ++self->surface_epoch;
             /* An empty argument leaves this focus without arguments; a non-empty
              * one reaches focus_arguments through native onFocusGetWithArgument. */
             self->arguments.clear(); self->argument_serial = serial; self->argument_pending = false;
@@ -901,7 +925,7 @@ struct BrtRuntime {
             ++self->focus_transition; ++self->generation;
             ++self->focus_epoch;
             ++self->focus_serial;
-            self->inputs.clear(); ++self->surface_epoch;
+            self->drop_inputs(); ++self->surface_epoch;
         }
         /* Native pause resets the Condition used by modal waitForMessage.
          * Deliver it even during closing, without waiting for a key handler. */
@@ -914,7 +938,7 @@ struct BrtRuntime {
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             ++self->native_depth; ++self->generation; ++self->focus_epoch;
-            self->inputs.clear(); ++self->surface_epoch;
+            self->drop_inputs(); ++self->surface_epoch;
         }
         self->restore_uncommitted(container);
         try {self->original_root_focus(container); self->enable_editor(container);}
@@ -1078,6 +1102,7 @@ struct BrtRuntime {
             if (old == events.end())
                 old = std::find_if(events.begin(), events.end(), [](const BrtEvent &e) { return e.kind == BRT_EVENT_KEY; });
             bool drop = old != events.end() || event.kind == BRT_EVENT_KEY || events.size() >= 4096;
+            if (drop) ++events_lost;
             if (drop && !events_dropped++)
                 std::fputs("native host: event queue full; dropping cursor moves and keys\n", stderr);
             if (old != events.end()) events.erase(old);
@@ -2705,6 +2730,7 @@ extern "C" BrtRuntime *brt_open(const char *directory, const char *name, int act
         self->action_table[12] = reinterpret_cast<void*>(BrtRuntime::prompt_focus);
         self->current_container = symbol<void*(*)(void*)>(self->libraries[0], "_ZN7BaseApp19getCurrentContainerEv");
         self->translation_revision = symbol<const uint32_t*>(self->libraries[0], "_ZN9Container17lazyInvalidateInxE");
+        self->pumped_revision = __atomic_load_n(self->translation_revision, __ATOMIC_RELAXED);
         self->combination_ctor = symbol<void(*)(void*,const void*)>(RTLD_DEFAULT,"_ZN19KeyCombinationEventC1ERKN4Keys5EventE");
         self->combination_destroy = symbol<void(*)(void*)>(RTLD_DEFAULT,"_ZN19KeyCombinationEventD1Ev");
         BrtRuntime::instance = self.get();
@@ -2870,6 +2896,20 @@ extern "C" int brt_key_command(BrtRuntime *self, uint32_t code, const char *cont
          * as the firmware sets it) is a character press, anything else a combination. */
         uint32_t type = (code & ~0x100ffu) == 0x2800 ? 1 : 2;
         uint32_t event[5] = {type, type == 1 ? 1u : 255u, 0, code, 1};
+        int result = self->resolve(event, context, out, size);
+        if (result < 0) throw std::runtime_error("key lookup unavailable");
+        return result;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_input_command(BrtRuntime *self, const BrtInput *input, const char *context, char *out, size_t size) {
+    try {
+        error.clear(); if (!self || !input || !context || !*context || !out || !size) throw std::runtime_error("invalid key lookup");
+        self->check();
+        *out = 0;
+        if ((input->kind != BRT_INPUT_COMMAND && input->kind != BRT_INPUT_RAW) || (input->type != 1 && input->type != 2))
+            throw std::runtime_error("not a key input");
+        /* The Keys::Event as it arrived (its words 2 and 4 as BrtInput keeps them). */
+        uint32_t event[5] = {input->type, input->state, input->aux, input->value, input->source};
         int result = self->resolve(event, context, out, size);
         if (result < 0) throw std::runtime_error("key lookup unavailable");
         return result;
@@ -3069,7 +3109,7 @@ extern "C" int brt_create_container(BrtRuntime *self, uint32_t id, uint32_t pare
 }
 extern "C" int brt_create_surface(BrtRuntime *self, uint32_t id, uint32_t parent, unsigned flags) {
     try {
-        error.clear(); if (!self || (flags & ~15u)) throw std::runtime_error("invalid surface");
+        error.clear(); if (!self || (flags & ~127u)) throw std::runtime_error("invalid surface");
         self->check();
         return create_container(self, id, ContainerKind::Surface, parent, [self, id, parent, flags](uint64_t serial) {
             self->create_surface_now(serial, id, parent, flags);
@@ -3565,7 +3605,7 @@ extern "C" int brt_poll_fds(BrtRuntime *self, struct pollfd *fds, size_t cap, in
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             settled = !self->native_depth && !self->focus_transition;
-            if (settled && !self->inputs.empty()) *timeout_ms = 0;
+            if (settled && (!self->inputs.empty() || self->input_overflow)) *timeout_ms = 0;
         }
         if (settled) {
             std::lock_guard<std::mutex> lock(self->activated_mutex);
@@ -3576,11 +3616,11 @@ extern "C" int brt_poll_fds(BrtRuntime *self, struct pollfd *fds, size_t cap, in
 }
 extern "C" int brt_set_surface(BrtRuntime *self, const BrtSurfaceOptions *options) {
     try {
-        error.clear(); if (!self || !options || (options->flags & ~15u)) throw std::runtime_error("invalid surface options");
+        error.clear(); if (!self || !options || (options->flags & ~127u)) throw std::runtime_error("invalid surface options");
         self->check(); std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
         self->surface=true; self->surface_flags=options->flags;
         self->surface_current=self->surface_native(self->current);
-        self->inputs.clear(); ++self->surface_epoch; ++self->generation;
+        self->drop_inputs(); ++self->surface_epoch; ++self->generation;
         return 0;
     } catch (const std::exception &e) { error=e.what(); return -1; }
 }
@@ -3597,6 +3637,7 @@ extern "C" int brt_poll_input(BrtRuntime *self, int milliseconds, BrtInput *inpu
                 std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
                 if (!self->inputs.empty() && !self->native_depth && !self->focus_transition) {
                     *input=self->inputs.front(); self->inputs.erase(self->inputs.begin());
+                    self->input_frame=self->input_frames.front(); self->input_frames.erase(self->input_frames.begin());
                     input->generation=self->generation; return 1;
                 }
             }
@@ -3621,7 +3662,32 @@ extern "C" int brt_surface_write(BrtRuntime *self, uint64_t lease, const uint8_t
         /* Exactly one nonblocking driver write. No RPC, native UI call, retry
          * loop, translation, or speech runs under the short snapshot lock. */
         ssize_t written=write(self->display_fd,cells,width);
-        return written==static_cast<ssize_t>(width) ? 1 : 0;
+        if (written!=static_cast<ssize_t>(width)) return 0;
+        ++self->display_serial; return 1;
+    } catch (const std::exception &e) { error=e.what(); return -1; }
+}
+extern "C" int brt_frame_serial(BrtRuntime *self, uint64_t *frame) {
+    try {
+        error.clear(); if (!self || !frame) throw std::runtime_error("invalid frame serial");
+        self->check(); std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+        *frame=self->display_serial; return 0;
+    } catch (const std::exception &e) { error=e.what(); return -1; }
+}
+extern "C" int brt_input_frame(BrtRuntime *self, uint64_t *frame) {
+    try {
+        error.clear(); if (!self || !frame) throw std::runtime_error("invalid frame serial");
+        self->check(); std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+        *frame=self->input_frame; return 0;
+    } catch (const std::exception &e) { error=e.what(); return -1; }
+}
+extern "C" int brt_lost(BrtRuntime *self, uint64_t *lost, uint64_t *overflows) {
+    try {
+        error.clear(); if (!self || !lost) throw std::runtime_error("invalid loss count");
+        self->check();
+        uint64_t inputs, events;
+        { std::lock_guard<std::recursive_mutex> lock(self->ui_mutex); inputs=self->inputs_lost; if (overflows) *overflows=self->overflows; }
+        { std::lock_guard<std::mutex> lock(self->activated_mutex); events=self->events_lost; }
+        *lost=inputs+events; return 0;
     } catch (const std::exception &e) { error=e.what(); return -1; }
 }
 /* Speak TEXT with the firmware's own speech, interrupting what it is saying (INTERRUPT) or after it,
@@ -3726,7 +3792,7 @@ extern "C" int brt_try_close(BrtRuntime *self) {
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             self->closing = true; self->focused = false; ++self->generation;
-            self->inputs.clear(); ++self->surface_epoch;
+            self->drop_inputs(); ++self->surface_epoch;
             if (self->native_depth || self->focus_transition) {
                 error = "native callbacks active; close deferred"; return 1;
             }

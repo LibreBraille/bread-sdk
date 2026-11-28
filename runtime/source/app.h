@@ -13,12 +13,20 @@ unsigned bread_app_abi_version(void);
 enum {BREAD_APP_WIDGETS=1};
 /* activity 0: the number in BREAD_ACTIVITY, which Baker sets for every registry application. A
  * name or service_name left NULL or "": the ones bread-menu's launcher sets in BREAD_APP_NAME and
- * BREAD_SERVICE (from bread-menuext 0.3-2 and runtime 0.3-5), the registry's name and
+ * BREAD_SERVICE (from bread-menuext 0.3-2 and runtime 0.3-7), the registry's name and
  * com.humanware.app.SERVICE. */
 typedef struct {const char *name,*service_name;int activity;size_t width;unsigned flags;} BreadAppOptions;
 /* One line of a surface, for screens the app draws itself (a terminal, a game, a custom control).
  * TEXT is translated with the user's braille settings (COMPUTER: computer braille) and panned by
  * PAN cells; SPEECH_TEXT (NULL: TEXT, "": silent) is spoken when it changes or CONTEXT does.
+ * TEXT is translated by the firmware's braille translation service, with the table the firmware
+ * uses for the display (the user's language and grade), or its computer braille table with
+ * COMPUTER. It must be valid UTF-8 of at most 65536 bytes; each control character (tabs and line
+ * breaks too) shows as a space. The frame keeps no position information: CURSOR, PAN and DOTS
+ * are physical display cells after translation, not text positions. To place a cursor at a text
+ * position or map a routing key back to text, translate with bread_app_braille (0.3-6) and draw
+ * its cells as DOTS with TEXT "". A frame presented again
+ * after any screen change is spoken again, even if unchanged.
  * Progress and status belong in widgets (a wait screen, progress or status rows). */
 typedef struct {const char *text,*speech_text;int computer;size_t pan;unsigned long context;
  /* Cursor is a cell offset on the display; cursor_visible marks it with dots 7 and 8. */
@@ -29,12 +37,57 @@ typedef struct {const char *text,*speech_text;int computer;size_t pan;unsigned l
  const uint8_t *dots;} BreadAppFrame;
 int bread_app_cells(void);
 int bread_app_probe(void);
+/* On failure bread_app_open returns NULL with bread_app_error set, and leaves nothing for the app
+ * to free or close. The app may call it again: a retry first finishes closing what the failed
+ * attempt left (until then it fails with "prior failed open is still closing"), and activity 0
+ * still means the number BREAD_ACTIVITY held, although the variable is removed at the first
+ * attempt (from bread-app-runtime 0.3-5; before, a retry with activity 0 always failed with
+ * "invalid app metadata"). One application per process; after bread_app_close returns 0 it may
+ * open again. A failure late in opening can leave Baker believing the activity is running until
+ * the process exits, so exit rather than retry in a loop. */
 BreadApp *bread_app_open(const BreadAppOptions *);
+/* VIEW_ID names what the root surface shows, for the app's own use; FLAGS are BrtSurfaceFlags.
+ * Calling again with the same id and flags does nothing (0), so the app may call it every turn. A
+ * different id or different flags discards every key not yet returned by bread_app_poll, without
+ * a state change (bread_app_lost counts them), so change the view only between polls, after
+ * handling its keys. It sets the root's flags only: a pushed surface keeps the flags it was pushed
+ * with, and calling this while one is on top still discards its keys. Fails (-1) in a widget app,
+ * and for flags this runtime does not know (BRT_RAW_CELLS, BRT_EDIT_KEYS and BRT_RECOVER_OVERFLOW
+ * need bread-app-runtime 0.3-5), so setting a new flag also probes for it. */
 int bread_app_surface(BreadApp *,uint64_t view_id,unsigned flags);
-/* MILLISECONDS -1 waits until something happens (runtime 0.3-5; see brt_poll_event). */
+/* One input from the top screen, waiting up to MILLISECONDS for something to happen (a key, an
+ * event, a firmware callback finishing, a bus message, a timeout due), or with -1 until something
+ * does (runtime 0.3-7; see brt_poll_event): 1 an input, 0 none, -1 error. Keys are queued until
+ * polled: while working rather than waiting here, poll at least every few hundred milliseconds.
+ * A surface's inputs (see BrtInput in native_runtime.h for its fields):
+ *   COMMAND  a navigation or editing command (BRT_COMMAND_*), VALUE the key's code
+ *   TEXT     a typed character, VALUE a code point (see below)
+ *   RAW      an unresolved key with BRT_RAW_TERMINAL, VALUE its code
+ *   ROUTE    a routing key, VALUE the zero-based cell of the frame shown when it was pressed
+ *            (see bread_app_input_frame)
+ *   STATE    focus or the top screen changed: call bread_app_state and draw again. Also, opted
+ *            into, after a translation change (bread_app_translation_revision) and a recovered
+ *            input-queue overflow (BRT_RECOVER_OVERFLOW).
+ * Typing on a surface: a typed braille cell arrives as TEXT whose VALUE is a Unicode code point.
+ * The runtime looks the cell up in the device language's computer braille table, whatever grade
+ * the user reads; a cell that the table spells with several characters arrives as several TEXT
+ * inputs. A blank cell is ' '. Dot 8 alone arrives as BRT_COMMAND_SELECT and dot 7 alone as
+ * BRT_COMMAND_BACKSPACE, as do Enter and Backspace where the keymap binds them. With BRT_EDITING
+ * the firmware's editing keys also arrive as BRT_COMMAND_DELETE and BRT_COMMAND_TAB, and Space as
+ * ' '. The user's contracted braille is not applied to typing: with BRT_RAW_CELLS (0.3-5) typed
+ * cells arrive untranslated instead, as TEXT with VALUE U+2800 plus the dots (bit 0 dot 1 ... bit
+ * 7 dot 8; dot 7 or dot 8 alone too, not rewritten to commands), to back-translate with
+ * bread_app_backtranslate_cells. Combinations are unchanged. A cell's 0x10000 firmware bit is
+ * cleared before any of this (from 0.3-5; before, such a cell arrived as an untranslated TEXT
+ * 0x128xx).
+ * Lost input: keys pressed while focus or the screen changes, or while bread_app_surface changes
+ * the view, are dropped; more than 128 unread keys on a surface is fatal (every later poll fails
+ * with "native input queue overflow", and the app must restart) unless the surface has
+ * BRT_RECOVER_OVERFLOW (0.3-5), which drops them and reports STATE. bread_app_lost counts what was
+ * dropped. */
 int bread_app_poll(BreadApp *,int milliseconds,BrtInput *);
 /* The descriptors to wait on with the app's own, and the time until the next poll is due in
- * TIMEOUT_MS (-1: none): see brt_poll_fds. Then bread_app_poll with 0. Runtime 0.3-5. */
+ * TIMEOUT_MS (-1: none): see brt_poll_fds. Then bread_app_poll with 0. Runtime 0.3-7. */
 int bread_app_poll_fds(BreadApp *,struct pollfd *fds,size_t cap,int *timeout_ms);
 int bread_app_state(BreadApp *,BrtState *);
 /* Launch argument from the firmware's own argument parser, exactly as stock apps
@@ -53,8 +106,33 @@ int bread_app_state(BreadApp *,BrtState *);
  * ABI 1 runtimes have it from bread-app-runtime 0.2-6; ABI 2 runtimes from 0.3-2. */
 int bread_app_argument(BreadApp *,const char *key,char *value,size_t capacity);
 /* Draw the top screen when it is a surface (the root of a surface app, or a pushed surface) and
- * the app is in the foreground: 1 shown, 0 not now (draw again after the next state change). */
+ * the app is in the foreground: 1 shown, 0 not now (draw again after the next state change), -1
+ * never (TEXT NULL, not valid UTF-8, or over 65536 bytes; see bread_app_error; runtimes before
+ * bread-app-runtime 0.3-5 return 0 for these too). Present after every poll: a present with
+ * unchanged text is cheap (translations are cached and an identical frame is not written again),
+ * and it translates again when the user's braille table changed. To keep ROUTE inputs matched to
+ * what was shown, present at most once per poll, after handling that poll's input, or compare
+ * bread_app_input_frame with bread_app_frame_serial. */
 int bread_app_present(BreadApp *,const BreadAppFrame *,size_t *extent,size_t *occupied);
+/* FRAME SERIALS (bread-app-runtime 0.3-5). bread_app_frame_serial is the serial of the last frame
+ * written to the display (0 before any): read it right after bread_app_present to name the frame
+ * the app mapped. An unchanged frame presented again keeps its serial. bread_app_input_frame is
+ * the serial of the frame that was on the display when the input bread_app_poll last returned was
+ * pressed (0 for a STATE input, or before any). A ROUTE input names a cell of that frame: if the
+ * app may have presented another since, ignore or remap a route whose frame is older than the
+ * one it mapped. */
+uint64_t bread_app_frame_serial(BreadApp *);
+uint64_t bread_app_input_frame(BreadApp *);
+/* Inputs and widget events dropped since the app last asked (0 at first since bread_app_open):
+ * keys typed during a focus, screen or surface change, keys left unread when bread_app_surface
+ * changed the view, a full surface queue, a typed cell that could not be back-translated, and
+ * cursor moves and keys dropped past the widget event limit. Reading clears it. 0.3-5. */
+uint64_t bread_app_lost(BreadApp *);
+/* The firmware's translation revision into REVISION: it changes when the braille table, grade or
+ * language does, and on other display-profile changes. 0, or -1 (bread_app_error). The first call
+ * also opts in: from then on bread_app_poll reports a BRT_INPUT_STATE when the revision changes,
+ * so anything the app translated or measured itself must be done again. 0.3-5. */
+int bread_app_translation_revision(BreadApp *,uint32_t *revision);
 /* Speak TEXT now, interrupting other speech, from any screen while the app is in the foreground:
  * 1 spoken, 0 not now, -1 error. Use it for what a screen's own text does not say ("selected").
  * A surface's frame speech and the native widgets' speech are automatic. */
@@ -69,6 +147,70 @@ int bread_app_feedback(BreadApp *,int feedback);
  * device's language whatever grade the user reads (the z cell is "z", never "as"): the number of
  * code points written, or -1. */
 int bread_app_backtranslate(BreadApp *,unsigned dots,uint32_t *,size_t);
+/* COUNT cells (bit 0 dot 1 ... bit 7 dot 8; such as BRT_RAW_CELLS typing, value - 0x2800) as text,
+ * translated together, with the table the firmware uses for the display, so the user's grade and
+ * language apply (COMPUTER 0), or with computer braille (1). Returns the number of code points
+ * written to TEXT, or -1 (bread_app_error; a CAPACITY too small names the size needed). 0 cells
+ * give 0. Cells that only make sense with what follows (a capital or number sign, the first cell
+ * of a contraction) should be translated with it. bread-app-runtime 0.3-5. */
+int bread_app_backtranslate_cells(BreadApp *,const uint8_t *cells,size_t count,int computer,
+ uint32_t *text,size_t capacity);
+/* BRAILLE WITH POSITIONS (bread-app-runtime 0.3-6). bread_app_braille translates SIZE bytes of
+ * UTF-8 TEXT (no NUL, at most 65536 bytes) as a frame's TEXT would be shown: with the table the
+ * firmware uses for the display, or computer braille with BREAD_BRAILLE_COMPUTER. Text indices
+ * count code points as the runtime decodes them, each control character (tab, line break) one,
+ * shown as a space; they run from 0 to bread_app_braille_length, the end. CURSOR is a text index
+ * (clamped to 0..length, so SIZE_MAX means the end); the cells do not depend on it. NULL on error
+ * (bread_app_error), including a translator that names no table. It costs two translator calls
+ * (one for empty text), each about 2 ms on the device (1.8 to 6 ms observed).
+ * Free it with bread_app_braille_free, before bread_app_close. Each object is fixed: translate
+ * again when the text changes, or when bread_app_translation_revision no longer equals
+ * bread_app_braille_revision.
+ *   cells        the cells (bit 0 dot 1 ... bit 7 dot 8), COUNT of them, owned by the object
+ *   cursor_cell  bread_app_braille_cell_of(CURSOR), known without a further call
+ *   grade        0 computer braille, 1 or 2, as the translator reports its table
+ *   revision     the firmware's translation revision when it was translated
+ *   exact        1: every position comes from the firmware's translator
+ * bread_app_braille_cell_of: the first cell of text index INDEX (0..length; the end is COUNT), or
+ * -1. Characters translated together (a contraction, a capital or number sign and its letter,
+ * whitespace the translator collapses) share their group's first cell, so cell_of never decreases
+ * with INDEX but may stay the same. With computer braille every position is known after
+ * bread_app_braille; with grade 1 or 2 each new index costs one translator call, then is kept.
+ * bread_app_braille_text_of: for CELL (0..COUNT), the first text index whose cell is at least CELL
+ * (for COUNT, the first of any trailing characters that produce no cell, normally the end), or
+ * -1. FIRST and LAST (may be NULL) get the text range of the group CELL belongs to, the characters
+ * that produced it; for COUNT, the return value and the end. For the first cell of a group the
+ * return value is FIRST; for a later cell of one (the letter after a capital sign) it is the
+ * group after. Costs about 2*log2(length) calls with grade 1 or 2 the first time, fewer once
+ * positions are known. Both fail with -1 for an index or cell out of range, and permanently for
+ * the object (translate again) when the translator's answers disagree: cells that changed between
+ * calls, or positions that are not monotone. */
+typedef struct BreadBraille BreadBraille;
+enum {BREAD_BRAILLE_COMPUTER=1};
+BreadBraille *bread_app_braille(BreadApp *,const char *text,size_t size,unsigned flags,size_t cursor);
+const uint8_t *bread_app_braille_cells(const BreadBraille *,size_t *count);
+size_t bread_app_braille_length(const BreadBraille *);
+size_t bread_app_braille_cursor_cell(const BreadBraille *);
+int bread_app_braille_grade(const BreadBraille *);
+uint32_t bread_app_braille_revision(const BreadBraille *);
+int bread_app_braille_exact(const BreadBraille *);
+long bread_app_braille_cell_of(BreadBraille *,size_t index);
+long bread_app_braille_text_of(BreadBraille *,size_t cell,size_t *first,size_t *last);
+void bread_app_braille_free(BreadBraille *);
+/* An editor, per frame, with B for the line it shows:
+ *   1. Translate the line with the text cursor: B = bread_app_braille(app, line, size, 0, cursor).
+ *      When only the cursor moves, keep B and take bread_app_braille_cell_of(B, cursor) (one call
+ *      the first time); translate again when the line changes or the revision does.
+ *   2. Choose PAN so that the cursor's cell shows, for example cell / width * width.
+ *   3. Copy cells[pan .. pan + width) into a width-byte DOTS array (0 past the end), OR dots 7-8
+ *      over a selection's cells, from bread_app_braille_cell_of of its two edges, and present
+ *      BreadAppFrame{.text = "", .dots = dots, .cursor = cursor_cell - pan, .cursor_visible = 1,
+ *      .speech_text = ...}: with TEXT "" the display is exactly these cells, so it matches the map.
+ *   4. A ROUTE input on cell VALUE: bread_app_braille_text_of(B, pan + VALUE, &first, &last) and
+ *      put the cursor on FIRST (clamp pan + VALUE to COUNT first, past the end of the text).
+ *   5. Pan edges: bread_app_braille_text_of(B, pan, ...) names the first character a window
+ *      starting at PAN shows, and bread_app_braille_cell_of(B, first) the start of its group, to
+ *      start a window on a whole group. */
 int bread_app_home(BreadApp *);
 /* Move focus to another running menu activity, such as a packaged application. */
 int bread_app_focus(BreadApp *,int activity);
@@ -87,7 +229,10 @@ enum {BREAD_SCREEN_MANUAL_BACK=1};
 int bread_app_push(BreadApp *,uint32_t screen,unsigned flags);
 /* A surface screen: the app draws it with bread_app_present and gets its keys from bread_app_poll,
  * as on a surface root, while it is the top screen; it has no rows or widgets. FLAGS are
- * BrtSurfaceFlags (BRT_CAN_BACK, BRT_DISMISS_ANY, BRT_RAW_TERMINAL, BRT_EDITING). Exit closes it
+ * BrtSurfaceFlags (BRT_CAN_BACK, BRT_DISMISS_ANY, BRT_RAW_TERMINAL, BRT_EDITING; from
+ * bread-app-runtime 0.3-5 also BRT_RAW_CELLS, BRT_EDIT_KEYS, BRT_RECOVER_OVERFLOW, which older
+ * runtimes refuse with -1), fixed for the screen's life. Typing works as on the root (see
+ * bread_app_poll). Exit closes it
  * (BREAD_EVENT_CLOSED) unless BRT_CAN_BACK makes Exit a BRT_COMMAND_BACK input for the app. A
  * state change (BRT_INPUT_STATE) from bread_app_poll means draw the top screen again. */
 int bread_app_push_surface(BreadApp *,uint32_t screen,unsigned flags);
@@ -135,7 +280,7 @@ uint32_t bread_app_top(BreadApp *);
  *              popped
  *   FOCUSED    screen, row, value: the row (id) now focused on the display, and its index
  *   MENU       screen, row, value: the context-menu key (Space+M; Space+H on the NLS eReader;
- *              Ctrl+M on a QWERTY keyboard) on a list screen or a form (from runtime 0.3-5), with
+ *              Ctrl+M on a QWERTY keyboard) on a list screen or a form (from runtime 0.3-7), with
  *              the focused row's id and index (0 and -1 on an empty screen, and on a form's
  *              confirm and cancel rows); answer it with a menu such as bread_app_ask_choice
  *   KEY        screen, row, value: a key the screen takes (bread_app_keys), with the focused
@@ -155,7 +300,7 @@ int bread_app_rows(BreadApp *,uint32_t screen,const BrtRow *rows,size_t count);
 int bread_app_label(BreadApp *,uint32_t screen,size_t row,const char *text);
 int bread_app_insert_row(BreadApp *,uint32_t screen,size_t index,uint32_t id,const char *label);
 int bread_app_remove_row(BreadApp *,uint32_t screen,size_t index);
-int bread_app_move_row(BreadApp *,uint32_t screen,size_t from,size_t to);   /* runtime 0.3-5 */
+int bread_app_move_row(BreadApp *,uint32_t screen,size_t from,size_t to);   /* runtime 0.3-7 */
 int bread_app_cursor(BreadApp *,uint32_t screen,size_t row);
 /* Whether Exit on the ROOT list goes back (app handles it, stays open) or leaves the app (default
  * on the top page). An app rendering its own pages on the root list sets this per page. */
@@ -166,6 +311,12 @@ int bread_app_can_back(BreadApp *,uint32_t screen,int can_back);
 int bread_app_keys(BreadApp *,uint32_t screen,const uint32_t *codes,size_t count,unsigned flags);
 /* What CODE means in the firmware's keymap CONTEXT: 1 with its command name, 0 none, -1 error. */
 int bread_app_key_command(BreadApp *,uint32_t code,const char *context,char *buffer,size_t size);
+/* What INPUT, a COMMAND or RAW input from bread_app_poll, means in the firmware's keymap CONTEXT
+ * ("EditPrompt", "Container", "Prompt"...), resolved from the event's own fields rather than a
+ * synthesized press as bread_app_key_command does: 1 with the command name, 0 none, -1 error
+ * (any other kind of input included). An editor can name its keys this way, for example a RAW
+ * word move under BRT_EDITING|BRT_EDIT_KEYS|BRT_RAW_TERMINAL. bread-app-runtime 0.3-5. */
+int bread_app_input_command(BreadApp *,const BrtInput *,const char *context,char *buffer,size_t size);
 /* A system dialog from the firmware's notification centre, shown over whatever is current, also
  * while the app is in the background (see brt_system_dialog): KIND BRT_SYSTEM_MESSAGE or
  * BRT_SYSTEM_QUESTION. A question's answer is BREAD_EVENT_SYSTEM with its ID as row. */
@@ -267,7 +418,13 @@ int bread_app_toast(BreadApp *,const char *text,int feedback,unsigned flags);
  * (SPEECH 1), in the device's language, like snprintf: see brt_translate. An unchanged result
  * means this firmware has no such id. */
 int bread_app_translate(BreadApp *,const char *id,int speech,char *buffer,size_t size);
-/* 0 closed; 1 native handlers still unwinding, poll and retry. */
+/* 0 closed; 1 native handlers still unwinding, poll and retry. While the app is focused it first
+ * asks for the main menu and waits for the firmware to pause it.
+ * SAVING STATE. The runtime installs no signal handlers: the process keeps the default actions
+ * unless the app sets its own, and no SDK event announces a shutdown. Save at every
+ * BRT_INPUT_STATE whose bread_app_state reports focused == 0 (the user left the app), and handle
+ * SIGTERM and SIGINT in the app: set a flag in the handler, then save and loop bread_app_close
+ * from the main loop. Do not call SDK functions from a signal handler. */
 int bread_app_close(BreadApp *);
 const char *bread_app_error(void);
 #ifdef __cplusplus

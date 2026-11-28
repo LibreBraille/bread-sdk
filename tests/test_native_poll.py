@@ -3,7 +3,7 @@
 A poll takes the wake-up descriptor, makes a pass, and finding nothing waits on the wake-up
 descriptor and the buses until the runtime next has work due, then makes one more pass. Each way
 work arrives must end the wait promptly: an event or an input queued on another thread, a firmware
-callback finishing with updates queued behind it, the bus. Deadlines (a message's timeout, retired
+callback finishing with updates queued behind it, the bus, a translation change. Deadlines (a message's timeout, retired
 objects to free, sd-bus's own timeout) bound it. 0 never waits; -1 waits until one of them.
 """
 from pathlib import Path
@@ -137,6 +137,17 @@ int main() {
     rt.current = ours->native.get();
     assert(brt_poll_fds(&rt, fds, 3, &timeout) == 1 && timeout > 50 && timeout <= 100);
     rt.retired.clear();
+
+    // A translation change the firmware handled during the pass ends the wait, as a state change
+    // the app may watch for (bread_app_translation_revision).
+    static uint32_t revision = 4;
+    rt.translation_revision = &revision; rt.pumped_revision = 4;
+    start = BrtRuntime::Clock::now();
+    assert(brt_poll_event(&rt, 300, &event) == 0 && since(start) >= 250);  // unchanged: waited out
+    revision = 5;
+    start = BrtRuntime::Clock::now();
+    assert(brt_poll_event(&rt, -1, &event) == 0 && since(start) < 50);
+    rt.translation_revision = nullptr;
 
     int pipe_fds[2]; assert(pipe(pipe_fds) == 0);
     bus_fd = pipe_fds[0]; bus_due = monotonic_usec_in(150);
