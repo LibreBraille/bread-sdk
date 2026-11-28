@@ -641,6 +641,31 @@ These apply the firmware's rules without a picker.
 | `bread_app_file_sort`, `bread_app_set_file_sort` | The file manager's sort order, `BREAD_SORT_NAME`, `_SIZE`, `_DATE` or `_TYPE`, shared with the stock file manager and editors. Setting it changes only that value in their settings file, atomically. The NLS eReader 3.1 file manager keeps an order of its own and ignores it. |
 | `bread_app_file_alias` | A path as the stock editors show and speak it: "storage/documents/a.txt", "storage/documents/" for a folder, "usb" for a medium's root. |
 
+## Device facts and encodings
+
+These calls (bread-app-runtime 0.4-3) report what the firmware knows about the
+device and which file encodings it offers. The application decides what to
+show the user, and when.
+
+### Device facts
+
+`bread_app_device` fills a `BreadDevice` (set `size` first): the EEPROM model
+id and the firmware's internal model name (`_APHQT40`, `_NLSBR20`...), the
+system language (`en_US`, `da_DK`), and the product and version from
+`/etc/sw-versions`.
+
+### Encodings list
+
+`bread_app_encodings(app, brf, list, capacity)` lists what the firmware's own
+encodings list offers for a text file (`brf` 0) or a BRF file (`brf` 1), for
+the system language, in the firmware's order (by value). Each entry has a
+`value`, the firmware's name for the encoding, and a `label` in the device's
+language. The list is read from the firmware, as the file picker's "select
+encoding" lists it, and the call returns 0 where the firmware has none. It
+returns the full count, so call once with capacity 0 to size the array. The
+strings stay valid until the next call for the same list, or
+`bread_app_close`.
+
 ## Building
 
 Applications are cross-compiled for ARM hard float and must use only glibc
@@ -785,6 +810,8 @@ The rest of this section describes the package for building it another way.
   file picker calls, the file helpers (`bread_app_file_name`,
   `bread_app_storage`, `bread_app_file_sort`, `bread_app_set_file_sort`,
   `bread_app_file_alias`) and `BREAD_EVENT_FILE`.
+- Use `bread-app-runtime (>= 0.4-3)` for `bread_app_device` and
+  `bread_app_encodings`.
 - An application that must also run on an older runtime can look the calls up
   with `dlsym` and probe a flag with `bread_app_surface` or
   `bread_app_push_surface`, which refuse an unknown flag with -1.

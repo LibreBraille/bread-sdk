@@ -4772,3 +4772,24 @@ extern "C" int brt_edit_field(BrtRuntime *self, uint32_t container, uint32_t id)
         });
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
+/* DEVICE FACTS. PlatformBaseApp::getSysLang and getModelNameInternal are const getters that return a
+ * reference to a std::string member (each is "add r0, r0, #offset; bx lr" on Braille Reader 2.6
+ * and NLS eReader 3.1). */
+static int app_string(BrtRuntime *self, const char *name, char *buffer, size_t size) {
+    try {
+        error.clear(); if (!self || (!buffer && size)) throw std::runtime_error("invalid device query");
+        self->check();
+        auto getter = reinterpret_cast<const std::string &(*)(const void *)>(dlsym(self->libraries[1], name));
+        if (!getter || !self->app) return -1;
+        const std::string &text = getter(self->app);
+        if (text.size() > INT32_MAX) throw std::runtime_error("device text too long");
+        if (size) { size_t k = std::min(text.size(), size - 1); std::memcpy(buffer, text.data(), k); buffer[k] = 0; }
+        return static_cast<int>(text.size());
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_system_language(BrtRuntime *self, char *buffer, size_t size) {
+    return app_string(self, "_ZNK15PlatformBaseApp10getSysLangB5cxx11Ev", buffer, size);
+}
+extern "C" int brt_model_name(BrtRuntime *self, char *buffer, size_t size) {
+    return app_string(self, "_ZNK15PlatformBaseApp20getModelNameInternalB5cxx11Ev", buffer, size);
+}
