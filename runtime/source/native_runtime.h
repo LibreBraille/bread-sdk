@@ -551,6 +551,29 @@ void brt_close(BrtRuntime *);
  * A deferred runtime may still pump native focus ACKs; app events are suppressed. */
 int brt_try_close(BrtRuntime *);
 const char *brt_error(void);
+/* FILE HELPERS, internal to the SDK's file picker (picker.c): the firmware's own rules and
+ * services, each -1 when this firmware lacks them (the picker then uses its built-in ones).
+ * brt_file_name_check: NAME as fileUtil::removeIllegalChars and fileUtil::isLegalFileName judge it,
+ * with Keypad's ExcludedCharacters defaults unless the firmware's ExcludedCharacters.xml loads:
+ * 0 acceptable, 1 empty (blank), 2 an illegal character, 3 an illegal name. */
+int brt_file_name_check(BrtRuntime *, const char *name);
+/* The storage media Baker has mounted: its getDevices XML (com.humanware.service.baker, /Hardware,
+ * hwcommon.hardware), like snprintf. Internal storage is never in it. */
+int brt_file_devices(BrtRuntime *, char *xml, size_t size);
+/* 1 if Baker signalled a medium coming or going (deviceDetect) since the last call, else 0. The
+ * first call starts watching. */
+int brt_file_devices_changed(BrtRuntime *);
+/* As brt_translate (braille), the plural form for N of an id whose catalog entry has one. */
+int brt_translate_plural(BrtRuntime *, const char *id, unsigned long n, char *buffer, size_t size);
+/* T (seconds since the epoch) in the user's date and time formats (the firmware's TimeManager), like snprintf. */
+int brt_file_date_time(BrtRuntime *, int64_t t, char *buffer, size_t size);
+/* The firmware's text encodings (Encodings::getEncodingsMap), or with BRAILLE its braille ones
+ * (getBrfEncodingsMap), in the stock editors' order: entry INDEX's message id in ID and encoding
+ * name in NAME (each cut to its size), 1; 0 past the last; -1 unavailable. */
+int brt_file_encodings(BrtRuntime *, int braille, size_t index, char *id, size_t id_size, char *name, size_t name_size);
+/* Put the cursor on text field ID of a list CONTAINER and start editing it, as a form does with its
+ * first field: now if CONTAINER is showing, else when it is next shown. */
+int brt_edit_field(BrtRuntime *, uint32_t container, uint32_t id);
 #ifdef __cplusplus
 }
 #endif

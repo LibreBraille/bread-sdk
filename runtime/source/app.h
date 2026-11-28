@@ -225,6 +225,8 @@ int bread_app_focus(BreadApp *,int activity);
  * it, without a report.
  * While a widget screen shows, a surface root is covered: bread_app_poll reports a state change
  * when it is uncovered, as for any focus change. */
+/* From bread-app-runtime 0.4-2 screen ids 0xFFFFFF00 to 0xFFFFFFFE are the file picker's own: every call
+ * that creates a screen refuses them with "reserved screen id". */
 enum {BREAD_SCREEN_MANUAL_BACK=1};
 int bread_app_push(BreadApp *,uint32_t screen,unsigned flags);
 /* A surface screen: the app draws it with bread_app_present and gets its keys from bread_app_poll,
@@ -290,9 +292,12 @@ uint32_t bread_app_top(BreadApp *);
  *   CHANGED    screen, value: a document's unsaved state, 1 changed / 0 clean, on each transition
  *              (typing, paste, bread_app_doc_set_changed); bread-app-runtime 0.4-1
  *   CURSOR     screen, value: a document's cursor (code points, saturating at INT32_MAX) after a
- *              key moved it; coalesced, the latest kept; 0.4-1 */
+ *              key moved it; coalesced, the latest kept; 0.4-1
+ *   FILE       screen, row: a file picker (BREAD_PICK_MANAGE) renamed (row BREAD_FILE_RENAMED) or
+ *              deleted (BREAD_FILE_DELETED) a file or folder; bread_app_file_change names it
+ *              (bread-app-runtime 0.4-2) */
 enum BreadEventKind{BREAD_EVENT_ACTIVATED=1,BREAD_EVENT_BACK,BREAD_EVENT_CLOSED,BREAD_EVENT_ANSWERED,BREAD_EVENT_FOCUSED,
- BREAD_EVENT_MENU,BREAD_EVENT_KEY,BREAD_EVENT_SYSTEM,BREAD_EVENT_CHANGED=9,BREAD_EVENT_CURSOR=10};
+ BREAD_EVENT_MENU,BREAD_EVENT_KEY,BREAD_EVENT_SYSTEM,BREAD_EVENT_CHANGED=9,BREAD_EVENT_CURSOR=10,BREAD_EVENT_FILE=11};
 typedef struct {enum BreadEventKind kind;uint32_t screen,row;int32_t value;} BreadEvent;
 /* 1 an event, 0 none. Read them all after each poll. A cursor move (FOCUSED, or a document's CURSOR)
  * replaces the one of its kind still queued for the same screen. Past 64 queued, superseded cursor moves and then keys are dropped (and
@@ -426,6 +431,105 @@ int bread_app_toast(BreadApp *,const char *text,int feedback,unsigned flags);
  * (SPEECH 1), in the device's language, like snprintf: see brt_translate. An unchanged result
  * means this firmware has no such id. */
 int bread_app_translate(BreadApp *,const char *id,int speech,char *buffer,size_t size);
+/* FILE HELPERS with the firmware's rules (bread-app-runtime 0.4-2).
+ * bread_app_file_name: whether NAME (a file or folder name, no '/') is acceptable as the stock
+ * editors judge it: BREAD_NAME_OK, BREAD_NAME_EMPTY (nothing but spaces), BREAD_NAME_INVALID_CHARACTER
+ * (it holds one of the firmware's illegal characters, such as ? * : / \ | < > "), BREAD_NAME_INVALID
+ * (a reserved name such as "con" or "LPT1.txt", only dots, or no name before the extension), or
+ * -1. */
+enum {BREAD_NAME_OK=0,BREAD_NAME_EMPTY=1,BREAD_NAME_INVALID_CHARACTER=2,BREAD_NAME_INVALID=3};
+int bread_app_file_name(BreadApp *,const char *name);
+/* The shared file manager sort order, BREAD_SORT_*: what the stock file manager and editors list files
+ * by (folders always come first, by name). bread_app_set_file_sort changes it for every application
+ * that shares it, as the stock "sort" does: 0, or -1. Braille Reader 2.6's editors share it; the NLS
+ * eReader 3.1 file manager keeps its own order and neither reads nor writes it. */
+enum {BREAD_SORT_NAME=0,BREAD_SORT_SIZE=1,BREAD_SORT_DATE=2,BREAD_SORT_TYPE=3};
+int bread_app_file_sort(BreadApp *);
+int bread_app_set_file_sort(BreadApp *,int order);
+/* Storage medium INDEX: 0 is internal storage, then the media Baker has mounted (USB sticks, SD
+ * cards), fetched afresh on each call. 1 with its root PATH (no trailing slash) and LABEL (a message
+ * id such as "Mess_USB", shown as "usb", or the volume label of a medium of another type), 0 past
+ * the last, -1 error. FLAGS (may be NULL) gets BREAD_PICKED_REMOVABLE and BREAD_PICKED_READ_ONLY. */
+enum {BREAD_PICKED_EXISTS=1,BREAD_PICKED_OVERWRITE=2,BREAD_PICKED_REMOVABLE=4,BREAD_PICKED_READ_ONLY=8};
+int bread_app_storage(BreadApp *,size_t index,char *path,size_t path_size,char *label,size_t label_size,unsigned *flags);
+/* PATH as the stock editors show and speak it, like snprintf: the medium's label, then the path
+ * below its root ("storage/documents/a.txt"), a folder with a trailing slash ("storage/documents/"),
+ * a medium's root as its label alone ("usb"). A path on no medium comes back as it is. */
+int bread_app_file_alias(BreadApp *,const char *path,char *buffer,size_t size);
+/* FILE PICKER (bread-app-runtime 0.4-2). The stock text and braille editors' file screens, built
+ * from the firmware's own rows, dialogs, choice lists and messages, pushed as SCREEN like any
+ * other screen. It is answered once with BREAD_EVENT_ANSWERED (value 1 chosen, 0 cancelled), then
+ * popped. The answer stays readable with bread_app_picked_path, bread_app_picked and
+ * bread_app_picked_text until the next bread_app_poll, as a value dialog's does. The picker never
+ * opens, reads or writes the chosen file: the application does. While it is open its own screens
+ * report nothing to the application but its answer, and bread_app_pop(SCREEN) closes it without
+ * one. One picker at a time; it needs room for 5 more screens on the stack.
+ *   MODE  BREAD_PICK_OPEN    folders first, then the files FILTER admits, then "go to parent";
+ *                            Enter on a folder opens it, on a file answers 1. Exit and "go to
+ *                            parent" go up a level, from a medium's root to the storage list
+ *                            (internal storage, then each USB stick or SD card), where Exit
+ *                            answers 0.
+ *         BREAD_PICK_FOLDER  folders only, "go to parent", then "select folder", which answers 1
+ *                            with the folder shown.
+ *         BREAD_PICK_SAVE    the stock Save As form: "filename" (a text field, editing when it
+ *                            opens), "save", "cancel", "change path" (a FOLDER browser starting at
+ *                            START) and the destination folder. Answers 1 with a path that is a
+ *                            legal name, on writable storage, and either new or confirmed for
+ *                            overwriting (BREAD_PICKED_EXISTS and BREAD_PICKED_OVERWRITE).
+ *                            "cancel", or Exit, answers 0. The application writes the file and
+ *                            shows "saved" (BREAD_TEXT_SAVED) itself.
+ *   START     the folder to open in (NULL: the documents folder), absolute. Pass the folder of the
+ *             file last opened or saved, as the stock editors do. A START that is on no storage
+ *             medium, or no longer exists, opens the documents folder instead.
+ *   SELECT    the name to put the cursor on in START (NULL: the first row).
+ *   FOLDER    SAVE's destination (NULL: the documents folder). Pass where the application last
+ *             browsed (an OPEN answer's BREAD_PICKED_FOLDER) to follow it, as the stock editors do.
+ *   NAME      SAVE's initial name (NULL: empty). Pass the current name without its extension.
+ *   EXTENSION SAVE: required, without the dot; appended unless the name already ends with it,
+ *             ignoring case.
+ *   FILTER    OPEN: NULL-terminated extensions without the dot, matched ignoring case; NULL admits
+ *             every file. A name with no extension is hidden whenever FILTER is set. Names that
+ *             start with "." or "~" are never shown.
+ *   FLAGS     BREAD_PICK_MANAGE: the browser's context menu (the context-menu key), as the stock
+ *             editors have it: info, rename, sort, where am i, select drive and delete, and their
+ *             shortcut keys. A rename or delete is reported as BREAD_EVENT_FILE (below).
+ *             BREAD_PICK_ENCODING: the menu also offers "select encoding" (the stock text editor's;
+ *             the braille editor has none), the firmware's text encodings (Encodings::getEncodingsMap:
+ *             "UTF-16", "UTF-8", "Windows-1252" on Braille Reader 2.6 in English) with the cursor
+ *             on ENCODING; the choice, an encoding name, is reported with BREAD_PICKED_ENCODING,
+ *             also when the picker is then cancelled. With BREAD_PICK_BRAILLE the firmware's
+ *             braille file encodings instead (getBrfEncodingsMap: "ISO-8859-15", "UTF-8").
+ *   ENCODING  with BREAD_PICK_ENCODING, the current encoding's name.
+ * Folders are listed by name, files in the user's file manager sort order (bread_app_file_sort).
+ * Set SIZE to sizeof(BreadPick); the fields this runtime does not know must be zero, and a size
+ * smaller than this runtime's BreadPick is refused. -1 (bread_app_error) for an invalid request, a
+ * picker already open, a full stack, or a reserved or duplicate id; otherwise 0 or 1 as
+ * bread_app_push. */
+enum {BREAD_PICK_OPEN=0,BREAD_PICK_FOLDER=1,BREAD_PICK_SAVE=2};
+enum {BREAD_PICK_MANAGE=1,BREAD_PICK_ENCODING=2,BREAD_PICK_BRAILLE=4};
+typedef struct {size_t size;unsigned mode,flags;const char *start,*select,*folder,*name,*extension;
+ const char *const *filter;const char *encoding;} BreadPick;
+int bread_app_pick_file(BreadApp *,uint32_t screen,const BreadPick *);
+/* The answered path, absolute (a file for OPEN and SAVE, a folder for FOLDER; "" when cancelled),
+ * like snprintf; -1 when SCREEN has no answer to read. */
+int bread_app_picked_path(BreadApp *,uint32_t screen,char *buffer,size_t size);
+/* The rest of the answer: FLAGS (BREAD_PICKED_EXISTS, and REMOVABLE and READ_ONLY for its medium),
+ * SORT (the sort order it listed by), FILE_SIZE and MODIFIED (seconds since the epoch) of an
+ * existing file. Set SIZE to sizeof(BreadPicked). 0, or -1. */
+typedef struct {size_t size;unsigned flags;unsigned sort;int64_t file_size,modified;} BreadPicked;
+int bread_app_picked(BreadApp *,uint32_t screen,BreadPicked *);
+/* BREAD_PICKED_FOLDER: the folder the browser was left in, also when cancelled ("" at the storage
+ * list), for the application to start the next picker in; BREAD_PICKED_NAME: the chosen name
+ * (for SELECT next time); BREAD_PICKED_ENCODING: the encoding chosen in the menu, or else ENCODING
+ * ("" without). Like snprintf; -1 as bread_app_picked_path. */
+enum {BREAD_PICKED_FOLDER=1,BREAD_PICKED_NAME=2,BREAD_PICKED_ENCODING=3};
+int bread_app_picked_text(BreadApp *,uint32_t screen,int what,char *buffer,size_t size);
+/* The file or folder a picker renamed or deleted while open (BREAD_EVENT_FILE), until the next
+ * bread_app_poll: its path FROM and, for a rename, its new path TO, like snprintf. Returns
+ * BREAD_FILE_RENAMED or BREAD_FILE_DELETED, 0 when there is none, -1 on error. Follow a renamed
+ * open document; mark a deleted one as having no file. */
+enum {BREAD_FILE_RENAMED=1,BREAD_FILE_DELETED=2};
+int bread_app_file_change(BreadApp *,uint32_t screen,char *from,size_t from_size,char *to,size_t to_size);
 /* 0 closed; 1 native handlers still unwinding, poll and retry. While the app is focused it first
  * asks for the main menu and waits for the firmware to pause it.
  * SAVING STATE. The runtime installs no signal handlers: the process keeps the default actions

@@ -2,6 +2,7 @@
 #include "app.h"
 #include "view.h"
 #include "translation.h"
+#include "picker.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -31,6 +32,7 @@ struct BreadApp {
   * can read them, together with the screen they returned to (a child keeps the native runtime from
   * destroying its parent). */
  struct {uint32_t id,parent;} answered[32];size_t answered_count;
+ BreadPicker *picker;   /* the file picker open on the stack, or answered until the next poll */
 };
 enum{SURFACE_SCREEN=1u<<30}; /* internal screen flag: the app draws it (bread_app_present) */
 static char last_error[512];
@@ -166,11 +168,15 @@ static int destroy(BreadApp *self,uint32_t id){
  * form or editor there is kept until the next poll for the app to read, and anything popped is
  * destroyed at once. */
 enum{KEEP_ANSWERED=1u<<31}; /* internal screen flag: kept to the next poll once answered */
+enum{PICKER_SCREEN=1u<<29}; /* internal screen flag: the file picker's SCREEN */
+static void picker_closed(BreadApp *self);
+static void picker_forget(BreadApp *self);
 static int unstack(BreadApp *self,size_t i,int answered){
  int result=0;
  while(self->depth>i){
   self->depth--;
   uint32_t id=self->stack[self->depth].id;
+  if(self->stack[self->depth].flags&PICKER_SCREEN)picker_closed(self);
   if(answered&&self->depth==i&&(self->stack[i].flags&KEEP_ANSWERED)&&self->answered_count<32){
    self->answered[self->answered_count].id=id;self->answered[self->answered_count++].parent=self->stack[i-1].id;
   }else if(destroy(self,id)<0)result=-1;
@@ -205,9 +211,11 @@ static int stale_focus(BreadApp *self,size_t k,const BreadEvent *out){
   if(queued(self,j)->kind==e->kind&&queued(self,j)->screen==e->screen)return 1;
  return 0;
 }
+static int picker_event(BreadApp *self,const BrtEvent *e,BreadEvent *out);
 static void take(BreadApp *self,const BrtEvent *e){
- int i=e->kind==BRT_EVENT_SYSTEM?0:stacked(self,e->container);if(i<0)return; /* popped by the app meanwhile */
  BreadEvent out={BREAD_EVENT_ACTIVATED,e->container,e->row,e->value};
+ if(self->picker&&bread_picker_owns(self->picker,e->container)){if(!picker_event(self,e,&out))return;goto report;}
+ int i=e->kind==BRT_EVENT_SYSTEM?0:stacked(self,e->container);if(i<0)return; /* popped by the app meanwhile */
  switch(e->kind){
   case BRT_EVENT_SYSTEM:out.kind=BREAD_EVENT_SYSTEM;break;
   case BRT_EVENT_ACTIVATED:break;
@@ -223,6 +231,7 @@ static void take(BreadApp *self,const BrtEvent *e){
    break;
   default:return;
  }
+ report:
  /* The cursor moving again on the same screen replaces the move of its kind still queued. */
  if(move(out.kind)&&self->event_count){
   BreadEvent *last=queued(self,self->event_count-1);
@@ -285,6 +294,7 @@ static int decode_text(BreadApp *self,BrtInput *input,const BrtState *state,uint
 int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
  if(!self||!input)return -1;
  forget_answered(self);
+ picker_forget(self);
  /* Always dispatch native callbacks, including while local text or a saved key
   * waits for a modal to finish. Leave new SDK inputs queued until then. */
  int ready=0;
@@ -299,6 +309,7 @@ int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
  uint64_t frame=0;
  if(ready&&brt_input_frame(self->native,&frame))frame=0;
  if(gather(self,0)<0){error(brt_error());return -1;}
+ if(self->picker)bread_picker_tick(self->picker);
  BrtState state;
  if(brt_state(self->native,&state))return -1;
  if(ready&&input->focus_epoch!=state.focus_epoch){ready=0;self->lost++;}
@@ -559,14 +570,15 @@ static int over(BreadApp *self,uint32_t screen,unsigned flags,int created){
  self->stack[self->depth].id=screen;self->stack[self->depth].flags=flags;self->depth++;
  return created|shown;
 }
-static int room(BreadApp *self){
+static int room(BreadApp *self,uint32_t screen){
  if(!self)return 0;
+ if(screen>=BREAD_PICKER_FIRST_ID&&screen<=BREAD_PICKER_LAST_ID){error("reserved screen id");return 0;}
  if(self->depth==sizeof self->stack/sizeof *self->stack){error("too many screens");return 0;}
  return 1;
 }
 static uint32_t top(BreadApp *self){return self->stack[self->depth-1].id;}
 int bread_app_push(BreadApp *self,uint32_t screen,unsigned flags){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  if(flags&~(unsigned)BREAD_SCREEN_MANUAL_BACK){error("invalid screen flags");return -1;}
  /* With a parent, the firmware itself closes the screen to it on Exit. Without one it is a root
   * like screen 0, whose Exit the firmware takes as leaving the app unless the list keeps it
@@ -579,41 +591,41 @@ int bread_app_push(BreadApp *self,uint32_t screen,unsigned flags){
  return over(self,screen,flags,created);
 }
 int bread_app_push_surface(BreadApp *self,uint32_t screen,unsigned flags){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  if(flags&~127u){error("invalid surface flags");return -1;}
  return over(self,screen,SURFACE_SCREEN|flags,brt_create_surface(self->native,screen,top(self),flags));
 }
 int bread_app_message(BreadApp *self,uint32_t screen,const char *text,unsigned timeout_ms,int feedback){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,0,brt_create_message(self->native,screen,top(self),text,timeout_ms,feedback));
 }
 int bread_app_ask(BreadApp *self,uint32_t screen,const char *question,const char *confirm,const char *cancel,int feedback){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,0,brt_create_question(self->native,screen,top(self),question,confirm,cancel,feedback));
 }
 int bread_app_ask_choice(BreadApp *self,uint32_t screen,const BrtRow *rows,size_t count,size_t initial){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,0,brt_create_ask_choice(self->native,screen,top(self),"bread choice",rows,count,initial));
 }
 int bread_app_document(BreadApp *self,uint32_t screen,const char *text){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,0,brt_create_document(self->native,screen,top(self),"bread document",text));
 }
 int bread_app_wait(BreadApp *self,uint32_t screen,const char *message,unsigned flags){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,0,brt_create_wait(self->native,screen,top(self),message,flags));
 }
 int bread_app_value(BreadApp *self,uint32_t screen,const char *label,const char *initial,const char *confirm,
  const char *cancel,unsigned flags){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,KEEP_ANSWERED,brt_create_value(self->native,screen,top(self),label,initial,confirm,cancel,flags));
 }
 int bread_app_form(BreadApp *self,uint32_t screen,const char *title,const char *confirm,const char *cancel){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,KEEP_ANSWERED,brt_create_form(self->native,screen,top(self),title,confirm,cancel));
 }
 int bread_app_editor(BreadApp *self,uint32_t screen,const char *label,const char *initial){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,KEEP_ANSWERED,brt_create_editor(self->native,screen,top(self),label,initial));
 }
 int bread_app_pop(BreadApp *self,uint32_t screen){
@@ -680,12 +692,13 @@ int bread_app_close(BreadApp *self){
   }
   int closed=brt_try_close(self->native);if(closed)return closed;
  }
+ if(self->picker)bread_picker_free(self->picker);
  bread_view_free(self->view);bread_translation_close(self->translation);free(self->events);free(self);return 0;
 }
 /* A document reports Exit as BACK and is never closed by the firmware, like a screen pushed with
  * BREAD_SCREEN_MANUAL_BACK, but it has a parent, which the native document needs. */
 int bread_app_doc(BreadApp *self,uint32_t screen,unsigned flags){
- if(!room(self))return -1;
+ if(!room(self,screen))return -1;
  return over(self,screen,0,brt_create_doc(self->native,screen,top(self),flags));
 }
 int bread_app_doc_set_text(BreadApp *self,uint32_t screen,const char *text,size_t size,size_t cursor,size_t display){
@@ -749,4 +762,88 @@ int bread_app_doc_bookmarks(BreadApp *self,uint32_t screen,BreadBookmark *list,s
 }
 int bread_app_doc_set_bookmarks(BreadApp *self,uint32_t screen,const BreadBookmark *list,size_t count){
  return self?failed(brt_doc_set_bookmarks(self->native,screen,(const BrtBookmark *)list,count)):-1;
+}
+/* FILE HELPERS AND THE FILE PICKER (picker.c). */
+static int picker_failed(int result){if(result<0)error(bread_picker_error());return result;}
+int bread_app_file_name(BreadApp *self,const char *name){
+ if(!self){error("invalid app");return -1;}
+ return picker_failed(bread_picker_name(bread_picker_platform(self->native),name));
+}
+int bread_app_file_sort(BreadApp *self){
+ if(!self){error("invalid app");return -1;}
+ return bread_picker_sort(bread_picker_platform(self->native));
+}
+int bread_app_set_file_sort(BreadApp *self,int order){
+ if(!self){error("invalid app");return -1;}
+ return picker_failed(bread_picker_set_sort(bread_picker_platform(self->native),order));
+}
+int bread_app_storage(BreadApp *self,size_t index,char *path,size_t path_size,char *label,size_t label_size,unsigned *flags){
+ if(!self){error("invalid app");return -1;}
+ return picker_failed(bread_picker_storage(bread_picker_platform(self->native),index,path,path_size,label,label_size,flags));
+}
+int bread_app_file_alias(BreadApp *self,const char *path,char *buffer,size_t size){
+ if(!self){error("invalid app");return -1;}
+ return picker_failed(bread_picker_alias(bread_picker_platform(self->native),path,buffer,size));
+}
+/* The picker's SCREEN leaves the stack (answered, popped, or a screen below it popped). */
+static void picker_closed(BreadApp *self){
+ if(!self->picker)return;
+ bread_picker_release(self->picker);
+ if(!bread_picker_answered(self->picker)){bread_picker_free(self->picker);self->picker=NULL;}
+}
+/* At each poll: an answered picker's result is gone. */
+static void picker_forget(BreadApp *self){
+ if(self->picker&&!bread_picker_is_open(self->picker)){bread_picker_free(self->picker);self->picker=NULL;}
+ else if(self->picker)bread_picker_forget_change(self->picker);
+}
+/* An event for the picker's screens: 1 OUT to report, 0 nothing. On its answer SCREEN is popped, as
+ * an answered dialog is. */
+static int picker_event(BreadApp *self,const BrtEvent *e,BreadEvent *out){
+ int result=bread_picker_take(self->picker,e,out);
+ if(result==2){
+  int i=stacked(self,bread_picker_screen(self->picker));
+  if(i>0){
+   if(brt_show_container(self->native,self->stack[i-1].id)<0)fprintf(stderr,"bread app: %s\n",brt_error());
+   if(unstack(self,(size_t)i,0)<0)fprintf(stderr,"bread app: %s\n",last_error);
+  }
+ }
+ return result!=0;
+}
+int bread_app_pick_file(BreadApp *self,uint32_t screen,const BreadPick *request){
+ if(!room(self,screen))return -1;
+ if(self->picker&&bread_picker_is_open(self->picker)){error("a file picker is already open");return -1;}
+ if(self->depth+5>sizeof self->stack/sizeof *self->stack){error("too many screens");return -1;}
+ if(stacked(self,screen)>=0){error("duplicate screen id");return -1;}
+ BreadPicker *picker;
+ int result=bread_picker_open(&picker,self->native,bread_picker_platform(self->native),screen,request);
+ if(result<0){error(bread_picker_error());return -1;}
+ if(self->picker)bread_picker_free(self->picker);
+ self->picker=picker;
+ self->stack[self->depth].id=screen;self->stack[self->depth].flags=PICKER_SCREEN;self->depth++;
+ return result;
+}
+/* The answered picker of SCREEN, or NULL (with the error). */
+static BreadPicker *answered_picker(BreadApp *self,uint32_t screen){
+ if(!self){error("invalid app");return NULL;}
+ if(!self->picker||!bread_picker_answered(self->picker)||bread_picker_screen(self->picker)!=screen){
+  error("no file picker answer to read");return NULL;
+ }
+ return self->picker;
+}
+int bread_app_picked_path(BreadApp *self,uint32_t screen,char *buffer,size_t size){
+ BreadPicker *picker=answered_picker(self,screen);
+ return picker?picker_failed(bread_picker_path(picker,buffer,size)):-1;
+}
+int bread_app_picked(BreadApp *self,uint32_t screen,BreadPicked *picked){
+ BreadPicker *picker=answered_picker(self,screen);
+ return picker?picker_failed(bread_picker_picked(picker,picked)):-1;
+}
+int bread_app_picked_text(BreadApp *self,uint32_t screen,int what,char *buffer,size_t size){
+ BreadPicker *picker=answered_picker(self,screen);
+ return picker?picker_failed(bread_picker_text(picker,what,buffer,size)):-1;
+}
+int bread_app_file_change(BreadApp *self,uint32_t screen,char *from,size_t from_size,char *to,size_t to_size){
+ if(!self){error("invalid app");return -1;}
+ if(!self->picker||bread_picker_screen(self->picker)!=screen)return 0;
+ return picker_failed(bread_picker_change(self->picker,from,from_size,to,to_size));
 }

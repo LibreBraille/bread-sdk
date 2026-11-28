@@ -227,10 +227,13 @@ class NativeFocusArguments(unittest.TestCase):
         app = work / 'app.o'
         subprocess.run(['gcc', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-I' + str(sdk),
                         '-c', str(ROOT / 'tests/runtime-focus-arguments-app.c'), '-o', str(app)], check=True)
+        picker = work / 'picker.o'
+        subprocess.run(['gcc', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-I' + str(sdk),
+                        '-c', str(sdk / 'picker.c'), '-o', str(picker)], check=True)
         cls.binary = work / 'focus-arguments'
         subprocess.run(['g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-subobject-linkage',
                         '-I' + str(sdk), str(ROOT / 'tests/runtime-focus-arguments.cpp'),
-                        str(sdk / 'native_keys.cpp'), str(app), '-rdynamic', '-ldl', '-pthread',
+                        str(sdk / 'native_keys.cpp'), str(app), str(picker), '-rdynamic', '-ldl', '-pthread',
                         '-o', str(cls.binary)], check=True)
 
     def group(self, name):

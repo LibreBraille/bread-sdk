@@ -127,6 +127,7 @@ struct SystemBus {
     Bool (*is_signal)(void*, const char*, const char*) = nullptr;
     void (*connection_close)(void*) = nullptr;
     void (*connection_unref)(void*) = nullptr;
+    void *(*send_with_reply_and_block)(void*, void*, int, void*) = nullptr;
     Bool (*get_unix_fd)(void*, int*) = nullptr;     // optional: only for waiting on it
     void *connection = nullptr;
     static constexpr const char *interface = "hwcommon.notification";
@@ -137,6 +138,15 @@ struct SystemBus {
     struct Answer { std::string app; bool yes; };
     std::vector<Answer> answers;
     std::vector<std::pair<uint32_t, std::string>> failed;   // id, why
+    /* Baker's deviceDetect signals (a medium came or went) since the file picker last asked, once it
+     * watches them. */
+    unsigned device_signals = 0; bool watching_devices = false;
+    void watch_devices() {
+        if (watching_devices) return;
+        if (!open()) throw std::runtime_error("storage media unavailable: no system bus");
+        add_match(connection, "type='signal',path='/Hardware',interface='hwcommon.hardware',member='deviceDetect'", nullptr);
+        watching_devices = true;
+    }
     bool open() {
         if (connection) return true;
         void *lib = dlopen("libdbus-1.so.3", RTLD_NOW);
@@ -157,6 +167,7 @@ struct SystemBus {
         load(read_write, "dbus_connection_read_write"); load(dispatch, "dbus_connection_dispatch");
         load(is_signal, "dbus_message_is_signal"); load(connection_close, "dbus_connection_close");
         load(connection_unref, "dbus_connection_unref");
+        load(send_with_reply_and_block, "dbus_connection_send_with_reply_and_block");
         get_unix_fd = reinterpret_cast<decltype(get_unix_fd)>(dlsym(lib, "dbus_connection_get_unix_fd"));
         if (!good) return false;
         connection = bus_get_private(1 /* DBUS_BUS_SYSTEM */, nullptr);
@@ -175,6 +186,7 @@ struct SystemBus {
     static int filter(void *, void *message, void *self) {
         auto bus = static_cast<SystemBus*>(self);
         Iter it{};
+        if (bus->is_signal(message, "hwcommon.hardware", "deviceDetect")) { ++bus->device_signals; return 1; }
         if (!bus->is_signal(message, interface, "modalDialogAnswer") || !bus->iter_init(message, &it))
             return 1;                                                      // DBUS_HANDLER_RESULT_NOT_YET_HANDLED
         Answer a{{}, false};
@@ -229,6 +241,23 @@ struct SystemBus {
             return true;
         }
         return false;
+    }
+    /* The storage media Baker has mounted, as its XML (com.humanware.service.baker, /Hardware,
+     * hwcommon.hardware getDevices), for the file picker. Waits up to a second for Baker. */
+    std::string devices() {
+        if (!open()) throw std::runtime_error("storage media unavailable: no system bus");
+        void *m = new_method_call("com.humanware.service.baker", "/Hardware", "hwcommon.hardware", "getDevices");
+        if (!m) throw std::runtime_error("getDevices failed");
+        void *reply = send_with_reply_and_block(connection, m, 1000, nullptr);
+        message_unref(m);
+        if (!reply) throw std::runtime_error("getDevices: no reply");
+        Iter it{}; const char *text = nullptr;
+        if (message_type(reply) != 3 /* DBUS_MESSAGE_TYPE_ERROR */ && iter_init(reply, &it) && iter_get_arg_type(&it) == 's')
+            iter_get_basic(&it, &text);
+        std::string result = text ? text : "";
+        message_unref(reply);
+        if (!text) throw std::runtime_error("getDevices failed");
+        return result;
     }
     /* Its socket, to wait on for replies and answers; -1 when it is not open. */
     int fd() {
@@ -357,6 +386,7 @@ struct BrtRuntime {
                                         // BACK and stays open) instead of letting the app close
         unsigned surface_flags = 0;     // a Surface: its BrtSurfaceFlags (it draws and keys like the
                                         // root in surface mode while it is current)
+        void *edit_on_focus = nullptr;  // brt_edit_field: a text field to start editing when shown
         std::vector<uint32_t> keys;     // brt_set_keys: key codes taken before the firmware
         unsigned key_flags = 0;         // brt_set_keys: BrtKeyFlags
         /* A Doc: its MultilineEditPrompt (the SpeakableDocument owns it), its BrtDocFlags, and the
@@ -1132,16 +1162,22 @@ struct BrtRuntime {
     }
     /* An editor container or a Doc, when it gets focus, puts its MultilineEditPrompt into edit mode
      * (the firmware's own editors do this on open), so it is ready to type into; it stays editing
-     * until closed. Idempotent: skipped when already editing. */
+     * until closed. Idempotent: skipped when already editing. A text field brt_edit_field named
+     * while its container was not showing starts editing the same way. */
     void enable_editor(void *container) {
         void *prompt = nullptr;
         {
             std::lock_guard<std::recursive_mutex> lock(ui_mutex);
             if (closing) return;
             auto node = node_of_native(container);
-            if (!node) return;
-            prompt = node->kind == ContainerKind::Editor ? node->editor : node->kind == ContainerKind::Doc ? node->doc_prompt : nullptr;
-            if (!prompt || static_cast<unsigned char*>(prompt)[profile->edit_mode]) return;   // already editing
+            if (node && node->edit_on_focus) {      // brt_edit_field while it was not showing
+                prompt = node->edit_on_focus; node->edit_on_focus = nullptr;
+                if (static_cast<unsigned char*>(prompt)[profile->edit_mode]) return;
+            } else {
+                if (!node) return;
+                prompt = node->kind == ContainerKind::Editor ? node->editor : node->kind == ContainerKind::Doc ? node->doc_prompt : nullptr;
+                if (!prompt || static_cast<unsigned char*>(prompt)[profile->edit_mode]) return;   // already editing
+            }
         }
         symbol<void(*)(void*)>(libraries[0], "_ZN10EditPrompt14enableEditModeEv")(prompt);
     }
@@ -2108,6 +2144,24 @@ struct BrtRuntime {
             if (last_focus == p) last_focus = nullptr;
         }
         keep_focus(node, spot);
+    }
+    /* brt_edit_field: the cursor on text field ID, editing it now if its container is showing, else
+     * when it is next shown (enable_editor). */
+    void edit_field_now(Container &node, uint32_t id) {
+        void *prompt = nullptr; size_t index = 0;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            for (const auto &text : node.texts) if (text.id == id) prompt = text.prompt;
+            if (!prompt) throw std::runtime_error("unknown text field id");
+            auto at = std::find(node.order.begin(), node.order.end(), prompt);
+            if (at == node.order.end()) throw std::runtime_error("unknown text field id");
+            index = static_cast<size_t>(at - node.order.begin());
+        }
+        set_cursor_now(node, index);
+        if (!visible(node)) { std::lock_guard<std::recursive_mutex> lock(ui_mutex); node.edit_on_focus = prompt; return; }
+        node.edit_on_focus = nullptr;
+        if (!static_cast<unsigned char*>(prompt)[profile->edit_mode])
+            symbol<void(*)(void*)>(libraries[0], "_ZN10EditPrompt14enableEditModeEv")(prompt);
     }
     /* removePrompt, then Container::addPrompt(prompt, TO) with the same prompt: on a form too,
      * where TO stays before its confirm and cancel rows. The cursor stays on its row. */
@@ -4583,3 +4637,138 @@ extern "C" int brt_try_close(BrtRuntime *self) {
     } catch (const std::exception &e) { error = e.what(); return -1; }
 }
 extern "C" void brt_close(BrtRuntime *self) { (void)brt_try_close(self); }
+/* FILE HELPERS for the SDK's file picker: the firmware's own rules and services, looked up when
+ * first used. Each answers -1 when this firmware lacks them, and picker.c falls back on its own. */
+namespace {
+constexpr const char *string_t = "NSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE";
+std::string mangled(const char *prefix, const char *suffix) { return std::string(prefix) + string_t + suffix; }
+/* ExcludedCharacters, which has no exported constructor: its illegal characters at +0 and its
+ * illegal words at +0x18, two std::strings, in at least 0x30 bytes (LOADXML fills both). */
+struct ExcludedCharacters { std::string characters, words; char spare[64]{}; };
+}
+extern "C" int brt_file_name_check(BrtRuntime *self, const char *name) {
+    try {
+        error.clear(); if (!self || !name) throw std::runtime_error("invalid file name");
+        self->check();
+        void *library = self->libraries[2];
+        auto legal = reinterpret_cast<bool(*)(const std::string&, const void*)>(
+            dlsym(library, mangled("_ZN8hwcommon8fileUtil15isLegalFileNameERK", "RK18ExcludedCharacters").c_str()));
+        auto remove = reinterpret_cast<std::string(*)(std::string, const void*)>(
+            dlsym(library, mangled("_ZN8hwcommon8fileUtil18removeIllegalCharsE", "RK18ExcludedCharacters").c_str()));
+        if (!legal || !remove) return -1;
+        /* Keypad's own defaults (keypad/ExcludedCharacters.cpp), unless the settings file loads. */
+        static ExcludedCharacters *table = nullptr;
+        if (!table) {
+            auto made = std::make_unique<ExcludedCharacters>();
+            made->characters = ":/\\|?*<>\"";
+            made->words = "CON,PRN,AUX,NUL,COM1,COM2,COM3,COM4,COM5,COM6,COM7,COM8,COM9,"
+                          "LPT1,LPT2,LPT3,LPT4,LPT5,LPT6,LPT7,LPT8,LPT9";
+            auto load = reinterpret_cast<int(*)(void*, std::string)>(
+                dlsym(library, mangled("_ZN18ExcludedCharacters7LOADXMLE", "").c_str()));
+            auto directory = reinterpret_cast<std::string(*)(bool, bool, bool)>(
+                dlsym(library, "_Z18GetConfigDirectoryB5cxx11bbb"));
+            if (load && directory) {
+                ExcludedCharacters loaded;
+                loaded.characters = made->characters; loaded.words = made->words;
+                if (load(&loaded, directory(true, false, false) + "ExcludedCharacters.xml") == 1) {
+                    made->characters = loaded.characters; made->words = loaded.words;
+                }
+            }
+            table = made.release();
+        }
+        std::string text(name);
+        if (text.find_first_not_of(" \t\n\r\v\f") == std::string::npos) return 1;
+        if (text.find('/') != std::string::npos || remove(text, table) != text) return 2;
+        return legal(text, table) ? 0 : 3;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_file_devices(BrtRuntime *self, char *xml, size_t size) {
+    try {
+        error.clear(); if (!self || (!xml && size)) throw std::runtime_error("invalid device query");
+        self->check();
+        std::string text = self->system_bus.devices();
+        if (text.size() > INT32_MAX) throw std::runtime_error("device list too long");
+        if (size) { size_t n = std::min(text.size(), size - 1); std::memcpy(xml, text.data(), n); xml[n] = 0; }
+        return static_cast<int>(text.size());
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_file_devices_changed(BrtRuntime *self) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid device query");
+        self->check();
+        self->system_bus.watch_devices();
+        self->system_bus.poll();
+        bool changed = self->system_bus.device_signals != 0;
+        self->system_bus.device_signals = 0;
+        return changed ? 1 : 0;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+/* ID's plural form for N, as dngettext("br", ID, ID, N) gives it (the firmware's plural ids have
+ * msgid == msgid_plural); when the catalog has none, ID as brt_translate shows it. */
+extern "C" int brt_translate_plural(BrtRuntime *self, const char *id, unsigned long n, char *buffer, size_t size) {
+    try {
+        error.clear(); if (!self || !id || (!buffer && size)) throw std::runtime_error("invalid translation");
+        self->check();
+        const char *plural = dngettext("br", id, id, n);
+        std::string text = plural && std::strcmp(plural, id) ? std::string(plural) : self->translate_now(id, false);
+        if (text.size() > INT32_MAX) throw std::runtime_error("translation too long");
+        if (size) { size_t k = std::min(text.size(), size - 1); std::memcpy(buffer, text.data(), k); buffer[k] = 0; }
+        return static_cast<int>(text.size());
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+/* T in the user's date and time formats, as the stock editors' info screen shows it:
+ * TimeManager::getDateString(T, false) + " " + getTimeString(T, false, true): the last flag gives
+ * the seconds ("01/02/20 03:04:05 am" on Braille Reader 2.6). */
+extern "C" int brt_file_date_time(BrtRuntime *self, int64_t t, char *buffer, size_t size) {
+    try {
+        error.clear(); if (!self || (!buffer && size)) throw std::runtime_error("invalid date query");
+        self->check();
+        void *library = self->libraries[2];
+        auto instance = reinterpret_cast<void*(*)()>(dlsym(library, "_ZN11TimeManager11getInstanceEv"));
+        auto date = reinterpret_cast<std::string(*)(void*, long, bool)>(dlsym(library, "_ZN11TimeManager13getDateStringB5cxx11Elb"));
+        auto clock = reinterpret_cast<std::string(*)(void*, long, bool, bool)>(dlsym(library, "_ZN11TimeManager13getTimeStringB5cxx11Elbb"));
+        if (!instance || !date || !clock) return -1;
+        void *manager = instance();
+        if (!manager) return -1;
+        std::string text = date(manager, static_cast<long>(t), false) + " " + clock(manager, static_cast<long>(t), false, true);
+        if (size) { size_t k = std::min(text.size(), size - 1); std::memcpy(buffer, text.data(), k); buffer[k] = 0; }
+        return static_cast<int>(text.size());
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+/* The firmware's text encodings, or its braille ones: Encodings::getEncodingsMap and
+ * getBrfEncodingsMap return a copy of a static std::map<std::string, std::string> (64-byte nodes,
+ * key at +0x10 and value at +0x28: the encoding's name, such as "UTF-8", and its message id,
+ * "Mess_UTF-8"), filled for the system language the first time. Entry INDEX in key order, the
+ * order the stock editors list them (Braille Reader 2.6 in English: UTF-16, UTF-8, Windows-1252;
+ * braille ISO-8859-15, then UTF-8 as Mess_DefaultBrfEncoding). */
+extern "C" int brt_file_encodings(BrtRuntime *self, int braille, size_t index, char *id, size_t id_size, char *name, size_t name_size) {
+    try {
+        error.clear(); if (!self || (!id && id_size) || (!name && name_size)) throw std::runtime_error("invalid encoding query");
+        self->check();
+        using Map = std::map<std::string, std::string>;
+        auto get = reinterpret_cast<Map(*)()>(dlsym(self->libraries[2], braille
+            ? "_ZN9Encodings18getBrfEncodingsMapB5cxx11Ev" : "_ZN9Encodings15getEncodingsMapB5cxx11Ev"));
+        if (!get) return -1;
+        Map map = get();
+        if (index >= map.size()) return 0;
+        auto at = std::next(map.begin(), static_cast<long>(index));
+        auto copy = [](const std::string &text, char *out, size_t size) {
+            if (!size) return;
+            size_t k = std::min(text.size(), size - 1); std::memcpy(out, text.data(), k); out[k] = 0;
+        };
+        copy(at->second, id, id_size); copy(at->first, name, name_size);
+        return 1;
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
+extern "C" int brt_edit_field(BrtRuntime *self, uint32_t container, uint32_t id) {
+    try {
+        error.clear(); if (!self) throw std::runtime_error("invalid text field");
+        self->check();
+        uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &) {
+            if (!self->projected(container, BrtRuntime::Kind::Text, id)) throw std::runtime_error("unknown text field id");
+        });
+        return self->enqueue_on(serial, [self, id](const std::shared_ptr<BrtRuntime::Container> &node) {
+            self->edit_field_now(*node, id);
+        });
+    } catch (const std::exception &e) { error = e.what(); return -1; }
+}
