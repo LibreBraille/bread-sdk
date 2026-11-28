@@ -622,6 +622,16 @@ int bread_app_doc_set_bookmarks(BreadApp *,uint32_t screen,const BreadBookmark *
  * Set SIZE to sizeof(BreadDevice). 0, or -1. */
 typedef struct {size_t size;int model;char name[16];char language[16];char product[32];char version[32];} BreadDevice;
 int bread_app_device(BreadApp *,BreadDevice *);
+/* ENCODINGS (bread-app-runtime 0.4-3): the encodings the firmware's own Encodings list offers for a
+ * text file (BRF 0) or a BRF file (BRF 1), for the system language, as the file picker's select
+ * encoding lists them, in the firmware's order (by value). VALUE is the firmware's name for the
+ * encoding ("UTF-8", "Windows-1252", "octobraille"; the BRF list's default BRF encoding is "UTF-8"
+ * and its "danish" is Windows-1252 text); LABEL is the firmware's message for it in the device's
+ * language, or VALUE where the firmware has none. Returns the count (which may exceed CAPACITY;
+ * call again with more), 0 where the firmware's list is unavailable, or -1. The strings stay valid
+ * until the next call for the same list, or bread_app_close. */
+typedef struct {const char *value,*label;} BreadEncoding;
+int bread_app_encodings(BreadApp *,int brf,BreadEncoding *,size_t capacity);
 #ifdef __cplusplus
 }
 #endif

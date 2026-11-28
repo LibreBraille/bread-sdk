@@ -1,5 +1,6 @@
-/* DEVICE FACTS: bread_app_device (app.h), through bread_device_query (device.h). Facts only: what
- * the firmware reports, with no decision about what an app shows. */
+/* DEVICE FACTS AND THE ENCODINGS LIST: bread_app_device and bread_app_encodings (app.h), through
+ * bread_device_query and bread_device_encodings (device.h). Facts only: what the firmware reports,
+ * with no decision about what an app shows. */
 #define _GNU_SOURCE
 #include "device.h"
 #include <stdio.h>
@@ -39,4 +40,33 @@ int bread_device_query(BrtRuntime *native,const char *versions,BreadDevice *devi
  (void)bread_device_firmware(versions?versions:"/etc/sw-versions",device->product,sizeof device->product,device->version,
   sizeof device->version);
  return 0;
+}
+
+/* THE ENCODINGS LIST: the firmware's own (brt_file_encodings: Encodings::getEncodingsMap or
+ * getBrfEncodingsMap), as the file picker lists it. Each entry's key is the encoding's name, its
+ * value the message id, and the map is ordered by key. Each label is the entry's message id (the
+ * picker's rows), shown in the device's language. */
+enum{LIST_MAX=16};   /* entries kept from the firmware's list, at most (the picker's ENCODINGS_MAX) */
+/* The strings handed out: kept until the next call for the same list, or bread_device_forget. */
+static struct {char *value[LIST_MAX],*label[LIST_MAX];size_t count;} lists[2];
+void bread_device_forget(void){
+ for(int l=0;l<2;l++){for(size_t i=0;i<lists[l].count;i++){free(lists[l].value[i]);free(lists[l].label[i]);}lists[l].count=0;}
+}
+int bread_device_encodings(BrtRuntime *native,int brf,BreadEncoding *out,size_t capacity){
+ if(!out&&capacity){bread_runtime_error("invalid encodings request");return -1;}
+ brf=brf!=0;
+ char ids[LIST_MAX][128],values[LIST_MAX][128];size_t n=0;
+ if(native)
+  while(n<LIST_MAX&&brt_file_encodings(native,brf,n,ids[n],sizeof ids[n],values[n],sizeof values[n])==1)n++;
+ for(size_t i=0;i<lists[brf].count;i++){free(lists[brf].value[i]);free(lists[brf].label[i]);}
+ lists[brf].count=0;
+ for(size_t i=0;i<n;i++){
+  char label[256];int k=native?brt_translate(native,ids[i],0,label,sizeof label):-1;
+  /* An id this firmware's catalog lacks comes back unchanged: show the value. */
+  const char *shown=k>0&&strcmp(label,ids[i])?label:values[i];
+  lists[brf].value[i]=strdup(values[i]);lists[brf].label[i]=strdup(shown);lists[brf].count=i+1;
+  if(!lists[brf].value[i]||!lists[brf].label[i]){bread_runtime_error("out of memory");return -1;}
+  if(i<capacity){out[i].value=lists[brf].value[i];out[i].label=lists[brf].label[i];}
+ }
+ return (int)n;
 }

@@ -1,7 +1,7 @@
-"""Device facts (device.c): bread_app_device.
+"""Device facts and the encodings list (device.c): bread_app_device and bread_app_encodings.
 
-tests/device-test.c runs device.c over a fake firmware (a model name and a system language) under
-the sanitizers."""
+tests/device-test.c runs device.c over a fake firmware (model name, system language, its own
+encodings lists and message catalog) under the sanitizers."""
 from pathlib import Path
 import os
 import shutil
@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @unittest.skipUnless(os.name == 'posix' and shutil.which('gcc'), 'requires Linux C toolchain')
 class Device(unittest.TestCase):
-    def test_device(self):
+    def test_device_and_encodings(self):
         sdk = ROOT / 'runtime/source'
         with tempfile.TemporaryDirectory() as temporary:
             binary = Path(temporary) / 'device-test'

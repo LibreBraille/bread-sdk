@@ -694,6 +694,7 @@ int bread_app_close(BreadApp *self){
   int closed=brt_try_close(self->native);if(closed)return closed;
  }
  if(self->picker)bread_picker_free(self->picker);
+ bread_device_forget();
  bread_view_free(self->view);bread_translation_close(self->translation);free(self->events);free(self);return 0;
 }
 /* A document reports Exit as BACK and is never closed by the firmware, like a screen pushed with
@@ -848,9 +849,13 @@ int bread_app_file_change(BreadApp *self,uint32_t screen,char *from,size_t from_
  if(!self->picker||bread_picker_screen(self->picker)!=screen)return 0;
  return picker_failed(bread_picker_change(self->picker,from,from_size,to,to_size));
 }
-/* DEVICE FACTS (device.c). */
+/* DEVICE FACTS AND THE ENCODINGS LIST (device.c). */
 void bread_runtime_error(const char *text){error(text);}
 int bread_app_device(BreadApp *self,BreadDevice *device){
  if(!self){error("invalid app");return -1;}
  return bread_device_query(self->native,NULL,device);
+}
+int bread_app_encodings(BreadApp *self,int brf,BreadEncoding *out,size_t capacity){
+ if(!self){error("invalid app");return -1;}
+ return bread_device_encodings(self->native,brf,out,capacity);
 }
