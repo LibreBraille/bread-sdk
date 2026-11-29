@@ -331,7 +331,8 @@ struct BrtRuntime {
     std::array<void*,6> focus_table{};
     std::array<void*,53> primary_table{};  // >= 2 + profile->primary_slots (44/50/51)
     struct Toggle { void *prompt; uint32_t id; Shared ref; };
-    /* value is the last committed text (Enter in edit mode, or brt_set_text), not keystrokes. */
+    /* value is the last committed text (Enter in edit mode, moving off the field while editing,
+     * or brt_set_text), not keystrokes. */
     struct Text { void *prompt; uint32_t id; std::string value; Shared ref; };
     struct Choice { void *prompt; uint32_t id; size_t index; Shared ref; };
     struct Progress { void *prompt; uint32_t id; Shared ref; };
@@ -501,6 +502,11 @@ struct BrtRuntime {
     unsigned native_depth = 0, focus_transition = 0;
     uint64_t focus_epoch = 0;
     uint64_t key_serial = 0;    // counts the keys the runtime's container hooks handle
+    /* Text fields onDiscard left during the key root_key hands the firmware (keys_held), with what
+     * was typed: keep_typed keeps it or puts the committed value back once the key is done. */
+    struct Left { void *prompt; std::string typed; };
+    std::vector<Left> left_fields;
+    unsigned keys_held = 0;
     uint64_t focus_serial = 0;
     /* Baker's launch argument, parsed by the firmware, for the resume whose
      * focus_serial is argument_serial. Like native onFocusGetWithArgument it is
@@ -802,7 +808,11 @@ struct BrtRuntime {
                 handled = node && self->app_key(node, event, false);
                 if (!handled) try { handled = node && self->message_key(node, event); } catch (...) { handled = false; }
                 if (!handled) {
-                    handled = self->original_root_key(container, event);
+                    void *editing = node ? self->editing_text(*node) : nullptr;
+                    { std::lock_guard<std::recursive_mutex> lock(self->ui_mutex); ++self->keys_held; }
+                    try { handled = self->original_root_key(container, event); }
+                    catch (...) { self->keep_typed(node, editing); throw; }
+                    self->keep_typed(node, editing);
                     if (node) self->after_native_key(node, container, handled, event);
                     if (!handled && node) handled = self->menu_key(node, event);
                     if (!handled && node) handled = self->app_key(node, event, true);
@@ -1407,22 +1417,74 @@ struct BrtRuntime {
         if (counted) finish_native();
     }
     /* Exit while editing cancels: after the stock body leaves edit mode, put back the last
-     * committed value, so the display and brt_text_value agree. Not reported. */
+     * committed value, so the display and brt_text_value agree. Not reported. The firmware also
+     * leaves editing this way when the cursor moves off the field; during a key root_key hands the
+     * firmware, which of the two it was is known only after the key, so keep_typed decides. */
     static void root_discard(void *container, void *prompt) noexcept {
         auto self = instance;
         if (!self) return;
+        std::string typed; bool held = false;
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
+            held = self->keys_held && self->text_of(prompt);
+        }
+        if (held) try { typed = self->editor_value(prompt); } catch (...) { held = false; }
         try { self->original_discard(container, prompt); } catch (...) {}
         std::string value; bool found = false;
         {
             std::lock_guard<std::recursive_mutex> lock(self->ui_mutex);
             if (self->closing) return;
-            for (const auto &node : self->nodes) {
-                for (const auto &text : node->texts) if (text.prompt == prompt) { found = true; value = text.value; break; }
-                if (found) break;
-            }
+            if (held) try { self->left_fields.push_back({prompt, std::move(typed)}); return; } catch (...) {}
+            if (auto text = self->text_of(prompt)) { found = true; value = text->value; }
         }
         if (!found) return;
         try { self->text_set_value(prompt, value); self->refresh(prompt); } catch (...) {}
+    }
+    /* The runtime's text field whose prompt is PROMPT, or null. Under ui_mutex. */
+    Text *text_of(const void *prompt) {
+        for (const auto &node : nodes) for (auto &text : node->texts) if (text.prompt == prompt) return &text;
+        return nullptr;
+    }
+    /* NODE's text field being edited, or null. */
+    void *editing_text(const Container &node) {
+        std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+        for (const auto &text : node.texts) if (static_cast<unsigned char*>(text.prompt)[profile->edit_mode]) return text.prompt;
+        return nullptr;
+    }
+    /* After a key root_key handed the firmware. A field that stopped editing with the cursor moved
+     * off it (onDiscard or not) keeps what was typed as its value, as a form does; one still under
+     * the cursor was cancelled (Exit), and the committed value goes back. Not reported: the field
+     * was not confirmed. EDITING is NODE's field that was being edited before the key. */
+    void keep_typed(const std::shared_ptr<Container> &node, void *editing) noexcept {
+        std::vector<Left> left;
+        {
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            --keys_held; left.swap(left_fields);
+            if (closing) return;
+        }
+        void *focus = nullptr; bool known = false;
+        if (node) try { focus = focused_prompt(*node); known = true; } catch (...) {}
+        auto moved_off = [&](void *prompt) {   /* one of NODE's fields, the cursor elsewhere */
+            if (!known || prompt == focus) return false;
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            return std::any_of(node->texts.begin(), node->texts.end(), [&](const Text &t) { return t.prompt == prompt; }) &&
+                   !static_cast<unsigned char*>(prompt)[profile->edit_mode];
+        };
+        for (auto &l : left) {
+            std::string value; bool keep = moved_off(l.prompt), found = false;
+            {
+                std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+                if (auto text = text_of(l.prompt)) { found = true; if (keep) text->value = l.typed; else value = text->value; }
+            }
+            if (found && !keep) try { text_set_value(l.prompt, value); refresh(l.prompt); } catch (...) {}
+            if (l.prompt == editing) editing = nullptr;
+        }
+        /* Left without onDiscard: what it shows is what was typed. */
+        if (editing && moved_off(editing)) try {
+            std::string typed = editor_value(editing);
+            std::lock_guard<std::recursive_mutex> lock(ui_mutex);
+            if (auto text = text_of(editing)) text->value = typed;
+        } catch (...) {}
     }
     /* A choice's value-changed std::function (key thread, from MultipleValuePrompt::onChangeValue
      * after it stored the new selection). The std::any is the one given to addValue: the index. */
