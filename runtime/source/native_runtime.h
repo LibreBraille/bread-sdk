@@ -385,7 +385,8 @@ int brt_set_toggle(BrtRuntime *, uint32_t container, uint32_t id, int state);
 /* A text field is a native EditPrompt row, "label: value", appended like a toggle. Enter starts
  * editing (typing goes straight to the firmware's editor); Enter again commits, leaves edit
  * mode, reports the row id and moves to the next row (the firmware's form behavior); Exit while
- * editing cancels and restores the last committed value. It is built by the firmware's
+ * editing cancels and restores the last committed value. Moving off the field while editing
+ * keeps what was typed as its value, without reporting it. It is built by the firmware's
  * EditPromptBuilder, so it is the device's own text input: typed on a braille or QWERTY
  * keyboard, or entered with arrow-key character wheels or multitap on a device without one. */
 enum BrtTextFlags {
@@ -406,7 +407,8 @@ int brt_add_multiline(BrtRuntime *, uint32_t container, uint32_t id, const char 
  * field was being edited. */
 int brt_set_text(BrtRuntime *, uint32_t container, uint32_t id, const char *value);
 /* The last committed value (UTF-8): copies up to SIZE-1 bytes and a NUL into BUFFER (which may
- * be NULL when SIZE is 0) and returns the full length, or -1. Uncommitted typing is not seen. */
+ * be NULL when SIZE is 0) and returns the full length, or -1. Typing in the field still being
+ * edited is not seen; typing the user moved off the field with is. */
 int brt_text_value(BrtRuntime *, uint32_t container, uint32_t id, char *buffer, size_t size);
 /* A choice row is a native MultipleValuePrompt, "label: option". Enter opens the firmware's list
  * of the COUNT options with the current one focused; choosing one closes it and reports the

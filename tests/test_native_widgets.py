@@ -7,7 +7,8 @@ half.
 
 It covers the per-firmware ABI facts, request validation, the value getters, and queueing while a
 native callback is in flight. A commit (the root Container's onValidate override) records the
-value as UTF-8 and reports the row before running the stock body, a choice's value-changed
+value as UTF-8 and reports the row before running the stock body, typing is kept when a key moves
+the cursor off the field being edited and put back when Exit cancels it, a choice's value-changed
 callback records the index, and an uncharacterized firmware refuses both widgets.
 """
 from pathlib import Path
@@ -44,6 +45,29 @@ static void fake_validate(void *container, void *prompt, const std::wstring *val
     ++validated; seen_container = container; seen_prompt = prompt; seen_value = value;
 }
 static void fake_discard(void *, void *) { ++discarded; }
+/* One fake EditPrompt's shown text and the fake Container's cursor, for the key tests. */
+static std::string shown;
+static int cursor;
+std::string fake_get_value(void *) __asm__("_ZN10EditPrompt8getValueB5cxx11Ev");
+std::string fake_get_value(void *) { return shown; }
+void fake_put_value(void *, const std::string &, bool) __asm__("_ZN10EditPrompt8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb");
+void fake_put_value(void *, const std::string &value, bool) { shown = value; }
+void fake_refresh(void *) __asm__("_ZN6Prompt14refreshDisplayEv");
+void fake_refresh(void *) {}
+int fake_current_index(const void *) __asm__("_ZNK9Container15getCurrentIndexEv");
+int fake_current_index(const void *) { return cursor; }
+/* The firmware's key handling, for a field being edited: KEY_MOVE leaves edit mode through the
+ * validator's onDiscard and moves the cursor to the next row, KEY_EXIT cancels through onDiscard
+ * and stays, KEY_LEAVE leaves edit mode without onDiscard and moves. */
+enum { KEY_MOVE, KEY_EXIT, KEY_LEAVE };
+static int firmware_key;
+static unsigned char *editing_field;
+static bool fake_root_key(void *container, const void *) {
+    editing_field[0xa5] = 0;
+    if (firmware_key != KEY_LEAVE) BrtRuntime::root_discard(container, editing_field);
+    if (firmware_key != KEY_EXIT) cursor = 1;
+    return true;
+}
 static const bread_native::Profile *find(const char *name) {
     for (const auto &candidate : bread_native::profiles) if (!std::strcmp(candidate.name, name)) return &candidate;
     return nullptr;
@@ -166,6 +190,35 @@ int main() {
     set_value_throws = false;
     assert(runtime.events.size() == 1 && runtime.events[0].kind == BRT_EVENT_ANSWERED && runtime.events[0].value == 0);
     runtime.events.clear();
+    runtime.nodes.pop_back();
+
+    // A form's text field being edited: typing kept when the cursor moves off the field (with or
+    // without the firmware's onDiscard), put back by Exit, which leaves the cursor on it.
+    auto form = std::make_shared<BrtRuntime::Container>();
+    form->kind = BrtRuntime::ContainerKind::List; form->id = 34; form->serial = 78;
+    form->native = Shared(new int(0), [](void *p) { delete static_cast<int*>(p); });
+    unsigned char name[288] = {0}, save_row = 0;
+    editing_field = name;
+    form->texts.push_back({name, 1, "draft", {}});
+    form->order = {name, &save_row};
+    runtime.nodes.push_back(form);
+    runtime.profile = nls31;
+    runtime.running = true;
+    runtime.original_root_key = fake_root_key;
+    const uint32_t thumb[5] = {2, 1, 0, 609, 0};
+    for (int key : {KEY_MOVE, KEY_LEAVE, KEY_EXIT}) {
+        form->texts[0].value = "draft"; shown = "letter"; cursor = 0; name[0xa5] = 1;   // typed, not committed
+        firmware_key = key;
+        int before = discarded;
+        BrtRuntime::root_key(form->native.get(), thumb);
+        assert(discarded == before + (key == KEY_LEAVE ? 0 : 1));
+        const char *expected = key == KEY_EXIT ? "draft" : "letter";
+        assert(shown == expected);                                                   // displayed
+        assert(brt_text_value(&runtime, 34, 1, buffer, sizeof buffer) == static_cast<int>(std::strlen(expected)) &&
+               !std::strcmp(buffer, expected));                                      // what save reads
+    }
+    assert(runtime.events.empty());                                                  // not reported
+    runtime.running = false;
     runtime.nodes.pop_back();
     runtime.libraries[0] = nullptr;
     BrtRuntime::instance = nullptr;
