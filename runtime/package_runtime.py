@@ -9,7 +9,7 @@ import tarfile
 import tempfile
 
 BASE = Path(__file__).resolve().parent
-VERSION = '0.4-3'
+VERSION = '0.4-4'
 ARCHITECTURE = 'armv7-3.2'
 
 
