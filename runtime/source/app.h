@@ -255,7 +255,8 @@ int bread_app_wait(BreadApp *,uint32_t screen,const char *message,unsigned flags
 /* The firmware's value dialog (see brt_create_value): one text field, then CONFIRM and CANCEL rows;
  * answered 1 or 0, then popped. FLAGS as for text fields. An answered value dialog, form or editor
  * stays readable (bread_app_value_text, its widgets' values, bread_app_editor_text) until the next
- * bread_app_poll or until the screen it returned to closes, whichever is first: popping that
+ * bread_app_poll after its event was read (bread_app_event; from 0.4-5 an event can arrive a poll
+ * later, see there) or until the screen it returned to closes, whichever is first: popping that
  * screen, or that screen closing in the same poll, destroys it, and reading it then fails. */
 int bread_app_value(BreadApp *,uint32_t screen,const char *label,const char *initial,const char *confirm,
  const char *cancel,unsigned flags);
