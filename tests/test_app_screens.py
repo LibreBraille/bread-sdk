@@ -121,6 +121,18 @@ int main(void) {
     assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_ANSWERED && e.screen == 11);
     assert(bread_app_event(app, &e) == 0);
     assert(bread_app_poll_fds(app, fds, 4, &timeout) == 0 && timeout == -1);
+    /* The answered dialog outlives the polls its held event waited through: it is destroyed at the
+       first poll after the event was read. */
+    app = fresh();
+    assert(bread_app_value(app, 11, "Name", "", "OK", "Cancel", 0) == 0);
+    native(BRT_EVENT_ANSWERED, 11, 1);
+    fake_depth = 2;
+    assert(bread_app_poll(app, 0, &input) == 0 && bread_app_event(app, &e) == 0);   /* read after each poll */
+    assert(bread_app_poll(app, 0, &input) == 0 && bread_app_event(app, &e) == 0 && find(11) >= 0);
+    fake_depth = 0;
+    assert(bread_app_poll(app, 0, &input) == 0 && find(11) >= 0);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_ANSWERED && find(11) >= 0);
+    assert(bread_app_poll(app, 0, &input) == 0 && find(11) < 0 && destroy_failures == 0);
 
     /* More events than 64, none of them droppable: all are taken in one poll and arrive in order.
        Nothing is lost and reads never fail. */
