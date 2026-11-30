@@ -262,7 +262,9 @@ int bread_app_value(BreadApp *,uint32_t screen,const char *label,const char *ini
  const char *cancel,unsigned flags);
 int bread_app_value_text(BreadApp *,uint32_t screen,char *buffer,size_t size);
 /* The firmware's form (see brt_create_form): add widgets to SCREEN (bread_app_add_text and the
- * others), then it shows CONFIRM and CANCEL rows; answered 1 or 0, then popped. */
+ * others) and, from bread-app-runtime 0.4-6, action rows (bread_app_insert_row), then it shows
+ * CONFIRM and CANCEL rows; answered 1 or 0, then popped. Enter on an action row is
+ * BREAD_EVENT_ACTIVATED and the form stays open. */
 int bread_app_form(BreadApp *,uint32_t screen,const char *title,const char *confirm,const char *cancel);
 /* The firmware's full-screen text editor (see brt_create_editor): opens editing INITIAL; Exit
  * finishes and pops it. Read the text (as of when it was left) with bread_app_editor_text, as long

@@ -270,8 +270,10 @@ int brt_doc_bookmark_remove(BrtRuntime *, uint32_t container, int number);
 int brt_doc_bookmarks(BrtRuntime *, uint32_t container, BrtBookmark *, size_t capacity);
 int brt_doc_set_bookmarks(BrtRuntime *, uint32_t container, const BrtBookmark *, size_t count);
 /* The firmware's FormDialog: the widgets the app adds to it (brt_add_text, brt_add_toggle,
- * brt_add_choice, brt_add_status with its id, in order; not action rows), then a CONFIRM row and a
- * CANCEL row. Shown with a text field first, it opens editing it. Committing a field reports it
+ * brt_add_choice, brt_add_status with its id, in order) and, from runtime 0.4-6, action rows
+ * (brt_insert_row, at any index among them), then a CONFIRM row and a CANCEL row. Enter on an
+ * action row reports it (ACTIVATED) and the form stays open, its fields as the user left them, so
+ * the app can open something over it (a dialog, an editor) and come back. Shown with a text field first, it opens editing it. Committing a field reports it
  * and moves to the next, as in any list. From runtime 0.3-7 its widgets can be removed and moved
  * (brt_remove_row, brt_move_row) and the cursor put on its confirm and cancel rows (brt_set_cursor
  * with the number of widgets, and one more). The confirm row answers 1; the cancel row or Exit
@@ -355,8 +357,8 @@ int brt_perkins(BrtRuntime *, int on);
  * comes back unchanged, so an unchanged result means the id is not available. */
 int brt_translate(BrtRuntime *, const char *id, int speech, char *buffer, size_t size);
 /* ROWS AND WIDGETS of a list container (the root, or one from brt_create_container) or, widgets
- * only, appended, of a form (brt_create_form). Rows are addressed by display index: action rows
- * and widgets together, in the order shown. */
+ * appended, and action rows inserted one at a time (0.4-6), of a form (brt_create_form). Rows are
+ * addressed by display index: action rows and widgets together, in the order shown. */
 /* Replace every row; toggles, text fields and choices are removed too. The cursor keeps its
  * position, clamped. */
 int brt_set_rows(BrtRuntime *, uint32_t container, const BrtRow *, size_t);
