@@ -296,8 +296,7 @@ int main() {
     assert(brt_create_form(&rt, 63, 0, "Settings", "Save", "Cancel") == 1);
     assert(brt_add_toggle(&rt, 63, 1, "Wifi", "On", "Off", 0) == -1 || rt.profile->toggle_bytes);   // widgets: yes
     BrtRow form_row{1, "Row"};
-    assert(brt_set_rows(&rt, 63, &form_row, 1) == -1 && std::string(brt_error()) == "a form holds widgets only, added in order");
-    assert(brt_insert_row(&rt, 63, 0, 2, "Row") == -1);
+    assert(brt_set_rows(&rt, 63, &form_row, 1) == -1 && std::string(brt_error()) == "a form's rows are inserted one at a time");
     {   // widgets can be removed and moved (0.3-7); the cursor reaches the confirm and cancel rows
         size_t widgets = brt_add_status(&rt, 63, 3, "Ready", 0) == 1 ? 1 : 0;
         widgets += brt_add_text(&rt, 63, 4, "Name", "", 0) == 1;
@@ -306,6 +305,12 @@ int main() {
         if (widgets >= 2) assert(brt_move_row(&rt, 63, 0, widgets - 1) == 1);
         assert(brt_remove_row(&rt, 63, 0) == (widgets ? 1 : -1));
         assert(brt_move_row(&rt, 63, 0, widgets) == -1);
+        // action rows (0.4-5): inserted among the widgets, before the confirm and cancel rows
+        if (widgets) --widgets;                // the one removed
+        assert(brt_insert_row(&rt, 63, widgets + 1, 2, "Row") == -1);
+        assert(brt_insert_row(&rt, 63, 0, 2, "Notes") == 1);
+        assert(brt_set_cursor(&rt, 63, widgets + 2) == 1 && brt_set_cursor(&rt, 63, widgets + 3) == -1);
+        assert(brt_set_label(&rt, 63, 0, "Notes: 2 lines") == 1);
     }
     assert(nls31->multiline_bytes == 376);
     assert(brt_create_editor(&rt, 65, BRT_NO_PARENT, "Notes", "hi") == -1);   // needs a parent
