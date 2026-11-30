@@ -361,9 +361,9 @@ int bread_app_state(BreadApp *self,BrtState *state){return self?brt_state(self->
 int bread_app_poll_fds(BreadApp *self,struct pollfd *fds,size_t cap,int *timeout_ms){
  if(!self){error("invalid app");return -1;}
  int n=brt_poll_fds(self->native,fds,cap,timeout_ms);if(n<0){error(brt_error());return -1;}
- /* Text or a key held here goes out at the next poll once the firmware has settled; until then
-  * the runtime wakes when a callback finishes. */
- if(self->has_queued||self->pending_read<self->pending_count){
+ /* Text, a key or widget events held here go out at the next poll once the firmware has settled;
+  * until then the runtime wakes when a callback finishes. */
+ if(self->has_queued||self->pending_read<self->pending_count||self->event_count){
   BrtState state;if(!brt_state(self->native,&state)&&!state.native_depth&&!state.focus_transition)*timeout_ms=0;
  }
  return n;
@@ -643,6 +643,13 @@ int bread_app_event(BreadApp *self,BreadEvent *event){
   fprintf(stderr,"bread app: %zu widget events dropped\n",self->events_dropped);self->events_dropped=0;
  }
  if(!self->event_count)return 0;
+ /* Taken at once (the stack never lags), but handed out only once the firmware has settled: inside
+  * a firmware callback it refuses the app's speech and sounds, so an app answering an event then
+  * would go unheard. The app is woken when the callback finishes, as for held keys. Anything that
+  * woke it meanwhile (a timer, its own descriptors, the runtime's own housekeeping) leaves the
+  * events where they are. */
+ BrtState state;
+ if(!brt_state(self->native,&state)&&(state.native_depth||state.focus_transition))return 0;
  *event=self->events[0];
  memmove(self->events,self->events+1,--self->event_count*sizeof *self->events);return 1;
 }

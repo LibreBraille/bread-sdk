@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROGRAM = r'''
 #include "app.c"
 #include <assert.h>
+#include <poll.h>
 
 /* Fake containers: id -> parent (BRT_NO_PARENT for none); the root, 0, always exists. */
 static struct { uint32_t id, parent; int can_back; } live[64];
@@ -67,6 +68,8 @@ int brt_poll_event(BrtRuntime *r, int ms, BrtEvent *e) {
 int brt_state(BrtRuntime *r, BrtState *s) {
     (void)r; memset(s, 0, sizeof *s); s->focused = 1; s->root_current = 1; s->native_depth = (unsigned)fake_depth; return 0;
 }
+/* No descriptors, nothing due: the wait is until the runtime wakes. */
+int brt_poll_fds(BrtRuntime *r, struct pollfd *fds, size_t cap, int *timeout_ms) { (void)r; (void)fds; (void)cap; *timeout_ms = -1; return 0; }
 int brt_lost(BrtRuntime *r, uint64_t *lost, uint64_t *overflows) { (void)r; *lost = 0; if (overflows) *overflows = 0; return 0; }
 static int opened_activity;
 static char opened_name[128];
@@ -100,6 +103,24 @@ int main(void) {
     assert(bread_app_poll(app, -1, &input) == 0 && first_event_ms == -1);
     app = fresh();
     assert(bread_app_poll(app, -1, &input) == 0 && first_event_ms == 0);   /* after brt_poll_input's wait */
+
+    /* Events reported during a firmware callback are taken at once (the answered dialog is off the
+       stack) but handed out only once it has finished, when the firmware takes the app's speech
+       and sounds again. Until then the wait is the runtime's, which it ends when the callback
+       finishes; then nothing more is waited for. */
+    app = fresh();
+    assert(bread_app_value(app, 11, "Name", "", "OK", "Cancel", 0) == 0);
+    native(BRT_EVENT_ANSWERED, 11, 1);
+    fake_depth = 2;
+    assert(bread_app_poll(app, 0, &input) == 0 && queued_count == 0 && bread_app_top(app) == 0);
+    assert(bread_app_event(app, &e) == 0);
+    struct pollfd fds[4]; int timeout = 5;
+    assert(bread_app_poll_fds(app, fds, 4, &timeout) == 0 && timeout == -1);
+    fake_depth = 0;
+    assert(bread_app_poll_fds(app, fds, 4, &timeout) == 0 && timeout == 0);
+    assert(bread_app_event(app, &e) == 1 && e.kind == BREAD_EVENT_ANSWERED && e.screen == 11);
+    assert(bread_app_event(app, &e) == 0);
+    assert(bread_app_poll_fds(app, fds, 4, &timeout) == 0 && timeout == -1);
 
     /* More events than 64, none of them droppable: all are taken in one poll and arrive in order.
        Nothing is lost and reads never fail. */

@@ -301,7 +301,10 @@ enum BreadEventKind{BREAD_EVENT_ACTIVATED=1,BREAD_EVENT_BACK,BREAD_EVENT_CLOSED,
 typedef struct {enum BreadEventKind kind;uint32_t screen,row;int32_t value;} BreadEvent;
 /* 1 an event, 0 none. Read them all after each poll. A cursor move (FOCUSED, or a document's CURSOR)
  * replaces the one of its kind still queued for the same screen. Past 64 queued, superseded cursor moves and then keys are dropped (and
- * logged); other events, and each screen's latest cursor position, are always kept. */
+ * logged); other events, and each screen's latest cursor position, are always kept.
+ * From bread-app-runtime 0.4-5, events that came during a firmware callback are handed out once it
+ * has finished (0 until then), when the firmware takes the app's speech and sounds again; the app
+ * is woken then. */
 int bread_app_event(BreadApp *,BreadEvent *);
 /* ROWS AND WIDGETS of a list screen (the widget root, or one from bread_app_push); see the
  * matching brt_* calls in native_runtime.h. Live: they apply to a showing screen at once. */

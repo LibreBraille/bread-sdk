@@ -411,6 +411,14 @@ superseded cursor moves and then keys are dropped and logged. Closes, answers,
 Exit, activations, menu and system events, and each screen's latest cursor
 position, are always kept, past 64 if need be.
 
+From runtime 0.4-5, an event that comes while the firmware is still handling a
+key (its callback still running) waits until it has finished: the firmware
+refuses an application's speech and sounds until then, so an answer to the
+event, such as a spoken word or an error tone, would go unheard. The runtime
+wakes the application when the callback finishes. Before 0.4-5, an application
+woken during the callback for some other reason, such as a timer or one of its
+own descriptors, got the event early and its answer could be lost.
+
 | Event | When |
 | --- | --- |
 | `BREAD_EVENT_ACTIVATED` | Enter on an action row, a toggle flipped, a text field committed or a choice changed. |
@@ -812,6 +820,9 @@ The rest of this section describes the package for building it another way.
   `bread_app_file_alias`) and `BREAD_EVENT_FILE`.
 - Use `bread-app-runtime (>= 0.4-3)` for `bread_app_device` and
   `bread_app_encodings`.
+- Use `bread-app-runtime (>= 0.4-5)` for events handed out only once the
+  firmware has finished a key, so that speech and sounds in answer to them are
+  heard.
 - An application that must also run on an older runtime can look the calls up
   with `dlsym` and probe a flag with `bread_app_surface` or
   `bread_app_push_surface`, which refuse an unknown flag with -1.
