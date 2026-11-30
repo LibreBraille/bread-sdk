@@ -1309,8 +1309,9 @@ struct BrtRuntime {
         events.push_back(event);
         if (!in_callback) wake();
     }
-    /* An action row (any container). On a list it is reported; choosing a row of an askChoice
-     * dialog answers and closes it; Enter on a message dismisses it like any other key. */
+    /* An action row (any container). On a list or a form it is reported (a form stays open, so its
+     * fields keep what the user set); choosing a row of an askChoice dialog answers and closes it;
+     * Enter on a message dismisses it like any other key. */
     static bool activate(void *prompt) noexcept {
         auto self = instance;
         if (!self) return false;
@@ -1324,7 +1325,7 @@ struct BrtRuntime {
                 if (node) break;
             }
             if (!node) return false;
-            if (node->kind == ContainerKind::List) {
+            if (node->kind == ContainerKind::List || node->kind == ContainerKind::Form) {
                 try { self->report({BRT_EVENT_ACTIVATED, node->id, id, 0}); return true; }
                 catch (...) { return false; }
             }
@@ -1769,7 +1770,7 @@ struct BrtRuntime {
         Spot spot;
         if (node.kind == ContainerKind::Form && row_count(node) > 0) spot = cursor_spot(node);
         spot.focus = nullptr;
-        if (node.kind == ContainerKind::Form)    /* before its confirm and cancel rows */
+        if (node.kind == ContainerKind::Form && index >= row_count(node))    /* before its confirm and cancel rows */
             symbol<Shared(*)(void*,Shared)>(libraries[0], "_ZN10FormDialog9addPromptESt10shared_ptrI6PromptE")
                 (node.native.get(), prompt);
         else if (index == SIZE_MAX)
@@ -3334,7 +3335,7 @@ extern "C" int brt_set_rows(BrtRuntime *self, uint32_t container, const BrtRow *
         auto copy = copy_rows(rows, count);
         self->check();
         uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
-            if (node.kind == ContainerKind::Form) throw std::runtime_error("a form holds widgets only, added in order");
+            if (node.kind == ContainerKind::Form) throw std::runtime_error("a form's rows are inserted one at a time");
             /* A new row set clears the container's widgets too, so it supersedes its queued widget
              * updates. */
             self->pending.erase(std::remove_if(self->pending.begin(), self->pending.end(),
@@ -3468,7 +3469,7 @@ extern "C" int brt_insert_row(BrtRuntime *self, uint32_t container, size_t index
         error.clear(); if (!self || !label) throw std::runtime_error("invalid row");
         self->check();
         uint64_t serial = on_list(self, container, [&](BrtRuntime::ProjectedContainer &node) {
-            if (node.kind == ContainerKind::Form) throw std::runtime_error("a form holds widgets only, added in order");
+            /* A form's action rows go among its widgets, before its confirm and cancel rows. */
             if (index > node.items.size() || node.items.size() >= MAX_ROWS) throw std::runtime_error("invalid row");
             node.items.insert(node.items.begin() + static_cast<long>(index), {Kind::Action, id, 0});
         });

@@ -411,6 +411,14 @@ superseded cursor moves and then keys are dropped and logged. Closes, answers,
 Exit, activations, menu and system events, and each screen's latest cursor
 position, are always kept, past 64 if need be.
 
+From runtime 0.4-5, an event that comes while the firmware is still handling a
+key (its callback still running) waits until it has finished: the firmware
+refuses an application's speech and sounds until then, so an answer to the
+event, such as a spoken word or an error tone, would go unheard. The runtime
+wakes the application when the callback finishes. Before 0.4-5, an application
+woken during the callback for some other reason, such as a timer or one of its
+own descriptors, got the event early and its answer could be lost.
+
 | Event | When |
 | --- | --- |
 | `BREAD_EVENT_ACTIVATED` | Enter on an action row, a toggle flipped, a text field committed or a choice changed. |
@@ -451,9 +459,9 @@ pushed to handle Exit itself.
 | `bread_app_message` | Shows one row of text, dismissed by a key or after a timeout. |
 | `bread_app_ask` | Shows the firmware's question dialog with a confirm and a cancel row. |
 | `bread_app_ask_choice` | Shows a list of choices. Choosing one answers with its row. |
-| `bread_app_value` | Shows a dialog with one text field. Read it with `bread_app_value_text` when its answer arrives: it stays readable until the next poll, or until the screen it returned to closes, whichever is first. |
-| `bread_app_form` | Shows a dialog holding the widgets the application adds to it. Their values stay readable after the answer as a value dialog's do. From runtime 0.3-7, widgets can be removed and moved while it shows, and `bread_app_cursor` reaches its confirm and cancel rows (the number of widgets, and one more). |
-| `bread_app_editor` | Shows the firmware's full-screen text editor. Read its text with `bread_app_editor_text` when it closes: like a value dialog's answer, it stays readable until the next poll, or until the screen it returned to closes. |
+| `bread_app_value` | Shows a dialog with one text field. Read it with `bread_app_value_text` when its answer arrives: it stays readable until the next poll after the answer arrives, or until the screen it returned to closes, whichever is first. |
+| `bread_app_form` | Shows a dialog holding the widgets the application adds to it. Their values stay readable after the answer as a value dialog's do. From runtime 0.3-7, widgets can be removed and moved while it shows, and `bread_app_cursor` reaches its confirm and cancel rows (the number of widgets, and one more). From 0.4-5 it also takes action rows, inserted with `bread_app_insert_row` among its widgets and relabelled with `bread_app_label`: Enter on one is `BREAD_EVENT_ACTIVATED` and the form stays open with its fields as the user left them, so the application can open something over it, such as an editor for a long field, and come back. |
+| `bread_app_editor` | Shows the firmware's full-screen text editor. Read its text with `bread_app_editor_text` when it closes: like a value dialog's answer, it stays readable until the next poll after it closes, or until the screen it returned to closes. |
 | `bread_app_document` | Shows long read-only text in the firmware's document reader. |
 | `bread_app_wait` | Shows the firmware's wait screen while the application works. `BRT_WAIT_PERCENT` adds a percentage and `BRT_WAIT_STEP` a step. Update the message with `bread_app_set_wait`, the percentage with `bread_app_progress` and the step with `bread_app_step`. Pop it when the work is done. Exit closes it, which the application may treat as cancelling. |
 | `bread_app_push_surface` | Pushes a screen that the application draws with `bread_app_present` and takes keys for. Widget and surface applications can both push one. Its flags are those of `bread_app_surface`, fixed while it is open, and typing on it works as on the root (see [Typing](#typing)). |
@@ -812,6 +820,10 @@ The rest of this section describes the package for building it another way.
   `bread_app_file_alias`) and `BREAD_EVENT_FILE`.
 - Use `bread-app-runtime (>= 0.4-3)` for `bread_app_device` and
   `bread_app_encodings`.
+- Use `bread-app-runtime (>= 0.4-5)` for events handed out only once the
+  firmware has finished a key, so that speech and sounds in answer to them are
+  heard, and for action rows in a form (`bread_app_insert_row` on a
+  `bread_app_form` screen).
 - An application that must also run on an older runtime can look the calls up
   with `dlsym` and probe a flag with `bread_app_surface` or
   `bread_app_push_surface`, which refuse an unknown flag with -1.

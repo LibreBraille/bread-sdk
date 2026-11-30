@@ -255,13 +255,16 @@ int bread_app_wait(BreadApp *,uint32_t screen,const char *message,unsigned flags
 /* The firmware's value dialog (see brt_create_value): one text field, then CONFIRM and CANCEL rows;
  * answered 1 or 0, then popped. FLAGS as for text fields. An answered value dialog, form or editor
  * stays readable (bread_app_value_text, its widgets' values, bread_app_editor_text) until the next
- * bread_app_poll or until the screen it returned to closes, whichever is first: popping that
+ * bread_app_poll after its event was read (bread_app_event; from 0.4-5 an event can arrive a poll
+ * later, see there) or until the screen it returned to closes, whichever is first: popping that
  * screen, or that screen closing in the same poll, destroys it, and reading it then fails. */
 int bread_app_value(BreadApp *,uint32_t screen,const char *label,const char *initial,const char *confirm,
  const char *cancel,unsigned flags);
 int bread_app_value_text(BreadApp *,uint32_t screen,char *buffer,size_t size);
 /* The firmware's form (see brt_create_form): add widgets to SCREEN (bread_app_add_text and the
- * others), then it shows CONFIRM and CANCEL rows; answered 1 or 0, then popped. */
+ * others) and, from bread-app-runtime 0.4-5, action rows (bread_app_insert_row), then it shows
+ * CONFIRM and CANCEL rows; answered 1 or 0, then popped. Enter on an action row is
+ * BREAD_EVENT_ACTIVATED and the form stays open. */
 int bread_app_form(BreadApp *,uint32_t screen,const char *title,const char *confirm,const char *cancel);
 /* The firmware's full-screen text editor (see brt_create_editor): opens editing INITIAL; Exit
  * finishes and pops it. Read the text (as of when it was left) with bread_app_editor_text, as long
@@ -301,7 +304,10 @@ enum BreadEventKind{BREAD_EVENT_ACTIVATED=1,BREAD_EVENT_BACK,BREAD_EVENT_CLOSED,
 typedef struct {enum BreadEventKind kind;uint32_t screen,row;int32_t value;} BreadEvent;
 /* 1 an event, 0 none. Read them all after each poll. A cursor move (FOCUSED, or a document's CURSOR)
  * replaces the one of its kind still queued for the same screen. Past 64 queued, superseded cursor moves and then keys are dropped (and
- * logged); other events, and each screen's latest cursor position, are always kept. */
+ * logged); other events, and each screen's latest cursor position, are always kept.
+ * From bread-app-runtime 0.4-5, events that came during a firmware callback are handed out once it
+ * has finished (0 until then), when the firmware takes the app's speech and sounds again; the app
+ * is woken then. */
 int bread_app_event(BreadApp *,BreadEvent *);
 /* ROWS AND WIDGETS of a list screen (the widget root, or one from bread_app_push); see the
  * matching brt_* calls in native_runtime.h. Live: they apply to a showing screen at once. */

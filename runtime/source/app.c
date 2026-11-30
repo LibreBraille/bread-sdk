@@ -34,6 +34,7 @@ struct BreadApp {
   * destroying its parent). */
  struct {uint32_t id,parent;} answered[32];size_t answered_count;
  BreadPicker *picker;   /* the file picker open on the stack, or answered until the next poll */
+ int events_held;       /* bread_app_event held events for a firmware callback: keep answers until they are read */
 };
 enum{SURFACE_SCREEN=1u<<30}; /* internal screen flag: the app draws it (bread_app_present) */
 static char last_error[512];
@@ -294,8 +295,9 @@ static int decode_text(BreadApp *self,BrtInput *input,const BrtState *state,uint
 }
 int bread_app_poll(BreadApp *self,int ms,BrtInput *input){
  if(!self||!input)return -1;
- forget_answered(self);
- picker_forget(self);
+ /* An answer stays readable until the app has had its event: events held for a firmware
+  * callback (bread_app_event) keep the answered screens until they are read. */
+ if(!self->events_held){forget_answered(self);picker_forget(self);}
  /* Always dispatch native callbacks, including while local text or a saved key
   * waits for a modal to finish. Leave new SDK inputs queued until then. */
  int ready=0;
@@ -361,9 +363,9 @@ int bread_app_state(BreadApp *self,BrtState *state){return self?brt_state(self->
 int bread_app_poll_fds(BreadApp *self,struct pollfd *fds,size_t cap,int *timeout_ms){
  if(!self){error("invalid app");return -1;}
  int n=brt_poll_fds(self->native,fds,cap,timeout_ms);if(n<0){error(brt_error());return -1;}
- /* Text or a key held here goes out at the next poll once the firmware has settled; until then
-  * the runtime wakes when a callback finishes. */
- if(self->has_queued||self->pending_read<self->pending_count){
+ /* Text, a key or widget events held here go out at the next poll once the firmware has settled;
+  * until then the runtime wakes when a callback finishes. */
+ if(self->has_queued||self->pending_read<self->pending_count||self->event_count){
   BrtState state;if(!brt_state(self->native,&state)&&!state.native_depth&&!state.focus_transition)*timeout_ms=0;
  }
  return n;
@@ -643,8 +645,17 @@ int bread_app_event(BreadApp *self,BreadEvent *event){
   fprintf(stderr,"bread app: %zu widget events dropped\n",self->events_dropped);self->events_dropped=0;
  }
  if(!self->event_count)return 0;
+ /* Taken at once (the stack never lags), but handed out only once the firmware has settled: inside
+  * a firmware callback it refuses the app's speech and sounds, so an app answering an event then
+  * would go unheard. The app is woken when the callback finishes, as for held keys. Anything that
+  * woke it meanwhile (a timer, its own descriptors, the runtime's own housekeeping) leaves the
+  * events where they are. */
+ BrtState state;
+ if(!brt_state(self->native,&state)&&(state.native_depth||state.focus_transition)){self->events_held=1;return 0;}
  *event=self->events[0];
- memmove(self->events,self->events+1,--self->event_count*sizeof *self->events);return 1;
+ memmove(self->events,self->events+1,--self->event_count*sizeof *self->events);
+ if(!self->event_count)self->events_held=0;
+ return 1;
 }
 #define NATIVE(call) return self?failed(call):-1
 int bread_app_rows(BreadApp *self,uint32_t screen,const BrtRow *rows,size_t count){NATIVE(brt_set_rows(self->native,screen,rows,count));}
