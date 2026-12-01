@@ -9,12 +9,21 @@
 # wrapped too, but only when its hash is one the preload pins; it then opens
 # registry-claimed file types. The preload stays inert in executables it does
 # not pin, so unknown firmware stays stock.
+#
+# SystemSettings is wrapped with the Settings host (bread-settings.so) when it
+# is a pinned build. The host adds the rows that settings.d entries and plugins
+# ask for (docs/settings.md).
 lib=/opt/lib/bread-menuext/bread-menuext.so
+settings_lib=/opt/lib/bread-menuext/bread-settings.so
 run=/run/bread-menuext
 # Stock /usr/bin/filemanager builds pinned in menuext.cpp (NLS 3.0.1, NLS 3.1.0, 2.6).
 filemanager_sha='03afe62d19eda785807ae716c45e43629a93c327c816713fc826c073d33554f4
 2e1ac52c67d789e5f789af281dc1b4da0b18edcd12386856df1c68fb033148f1
 654f7090728f71162d962fe68bcaaee24b200239dbd1738fb0f23d2e6351e189'
+# Stock /usr/bin/SystemSettings builds pinned in settings.cpp (NLS 3.0.1, NLS 3.1.0, 2.6).
+settings_sha='c7301b9d81b2998a09199b25e184c7fb87c009701805e2311634b0c75e2cd675
+7287b6d576609d171dc0bd334e4df6b49bac9a4c83ac7879db3f8b0937e26a0e
+5e438bda7d1cf709e6d74d4a398a9b059bb9312bd5b30c47e82acc4a6cc3a21d'
 log() { logger -t bread-menuext "$*" 2>/dev/null || :; }
 
 is_bound() { grep -q " $1 " /proc/mounts 2>/dev/null; }
@@ -53,28 +62,54 @@ case "$1" in
         mkdir -p "$run/bin" || exit 0
         chmod 755 "$run" "$run/bin"
 
-        # Preload-wrap baker and appmenu; filemanager only when the stock binary
-        # is a pinned build.
-        for name in baker appmenu filemanager; do
-            target=/usr/bin/$name wrapper=$run/wrap-$name copy=$run/bin/$name
+        # The Settings host gets the same load check; failing it only keeps
+        # SystemSettings stock.
+        settings_ok=0
+        if [ -f "$settings_lib" ]; then
+            loader_log=$(mktemp "$run-loader.XXXXXX") || loader_log=
+            if [ -n "$loader_log" ] && LD_BIND_NOW=1 LD_PRELOAD="$settings_lib" /bin/bash -c ':' 2>"$loader_log" \
+                && [ ! -s "$loader_log" ]; then
+                settings_ok=1
+            else
+                log 'Settings host cannot load on this firmware; Settings stays stock'
+            fi
+            [ -z "$loader_log" ] || rm -f "$loader_log"
+        fi
+
+        # Preload-wrap baker and appmenu; filemanager and SystemSettings only
+        # when the stock binary is a pinned build.
+        for name in baker appmenu filemanager SystemSettings; do
+            target=/usr/bin/$name wrapper=$run/wrap-$name copy=$run/bin/$name preload=$lib
             if [ -f "$wrapper" ] && cmp -s "$target" "$wrapper"; then continue; fi
-            if [ "$name" = filemanager ]; then
+            case $name in
+                filemanager) pinned=$filemanager_sha ;;
+                SystemSettings)
+                    [ "$settings_ok" = 1 ] || continue
+                    # enhanced-speech-settings before 0.7 binds SystemSettings itself.
+                    if [ -e /opt/lib/enhanced-speech-settings/launcher ]; then
+                        log 'enhanced-speech-settings manages Settings; Settings host not started'
+                        continue
+                    fi
+                    pinned=$settings_sha preload=$settings_lib ;;
+                *) pinned= ;;
+            esac
+            if [ -n "$pinned" ]; then
                 got=$(sha256sum "$target" 2>/dev/null | cut -d' ' -f1)
-                case " $(echo $filemanager_sha) " in
+                case " $(echo $pinned) " in
                     *" ${got:-none} "*) ;;
-                    *) log "filemanager ${got:-missing} not pinned; stays stock"; continue ;;
+                    *) log "$name ${got:-missing} not pinned; stays stock"; continue ;;
                 esac
             fi
             cp -p "$target" "$copy.new" && cmp -s "$target" "$copy.new" && mv -f "$copy.new" "$copy" \
                 || { rm -f "$copy.new"; log "cannot copy $target; $name stays stock"; continue; }
             printf '#!/bin/sh\nLD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}%s"\nexport LD_PRELOAD\nexec %s "$@"\n' \
-                "$lib" "$copy" >"$wrapper"
+                "$preload" "$copy" >"$wrapper"
             chmod 755 "$wrapper"
             mount --bind "$wrapper" "$target" || log "cannot bind $target; $name stays stock"
         done
         ;;
     stop)
-        for name in baker appmenu filemanager; do
+        for name in baker appmenu filemanager SystemSettings; do
             if [ -f "$run/wrap-$name" ] && cmp -s "/usr/bin/$name" "$run/wrap-$name"; then
                 umount "/usr/bin/$name" 2>/dev/null || :
             fi

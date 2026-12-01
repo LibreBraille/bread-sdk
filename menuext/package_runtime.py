@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import tarfile
 
 BASE = Path(__file__).resolve().parent
-VERSION = '0.3-2'
+VERSION = '0.4-1'
 INIT = b'''#!/bin/sh
 # Bread menu extension: managed startup dispatcher.
 [ -f /opt/lib/bread-menuext/boot-hook ] || exit 0
@@ -29,19 +29,20 @@ def archive(files):
     return gzip.compress(output.getvalue(), compresslevel=9, mtime=0)
 
 
-def payload_files(library):
+def payload_files(library, settings):
     prefix = 'opt/lib/bread-menuext/'
     files = {
         prefix + 'bread-menuext.so': (Path(library).read_bytes(), 0o755),
         prefix + 'boot-hook': ((BASE / 'package/boot-hook').read_bytes().replace(b'\r\n', b'\n'), 0o755),
         prefix + 'bread-menu': ((BASE / 'package/bread-menu').read_bytes().replace(b'\r\n', b'\n'), 0o755),
+        prefix + 'bread-settings.so': (Path(settings).read_bytes(), 0o755),
         'etc/init.d/S61bread-menuext': (INIT, 0o755),
     }
     return files
 
 
-def build_ipk(library, output):
-    files = payload_files(library)
+def build_ipk(library, output, settings):
+    files = payload_files(library, settings)
     control = f'''Package: bread-menuext
 Version: {VERSION}
 Depends: bread-app-runtime (>= 0.3-4)
@@ -50,7 +51,7 @@ Section: libs
 Priority: optional
 Reboot-Required: yes
 Maintainer: Braille unlocker contributors
-Description: Shared Bread menu activity registry and guarded boot runtime.
+Description: Shared Bread menu activity registry, Settings host and guarded boot runtime.
 Installed-Size: {sum(len(data) for data, _ in files.values())}
 '''.encode()
     output = Path(output)
@@ -66,6 +67,7 @@ Installed-Size: {sum(len(data) for data, _ in files.values())}
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--library', type=Path, default=BASE / 'bin/arm/bread-menuext.so')
+    parser.add_argument('--settings', type=Path, required=True, help='the Settings host, bread-settings.so')
     parser.add_argument('--output', type=Path, default=BASE / f'dist/bread-menuext_{VERSION}_armv7-3.2.ipk')
     args = parser.parse_args()
-    print(build_ipk(args.library, args.output))
+    print(build_ipk(args.library, args.output, args.settings))

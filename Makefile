@@ -29,7 +29,7 @@ MENUEXT_PAYLOAD = $(MENUEXT)/package_runtime.py $(wildcard $(MENUEXT)/package/*)
 .PHONY: all test clean
 .DELETE_ON_ERROR:
 
-all: $(DIST)/libbread-app.so $(DIST)/bread-menuext.so $(RUNTIME_IPK) $(MENUEXT_IPK)
+all: $(DIST)/libbread-app.so $(DIST)/bread-menuext.so $(DIST)/bread-settings.so $(RUNTIME_IPK) $(MENUEXT_IPK)
 
 $(OBJ)/imports/libdl.so.2: build/target-imports.py
 	$(PYTHON) build/target-imports.py $(OBJ)/imports
@@ -66,11 +66,22 @@ $(DIST)/bread-menuext.so: $(MENUEXT_SOURCES) $(OBJ)/glibc-compat.o $(OBJ)/menuex
 	$(READELF) -h -A -d --version-info $@ >$(OBJ)/menuext.elf.txt
 	$(PYTHON) $(MENUEXT)/tests/check_versions.py $(OBJ)/menuext.elf.txt
 
+# The Settings host: preloaded only into a pinned SystemSettings.
+$(DIST)/bread-settings.so: $(MENUEXT_SOURCES) $(OBJ)/glibc-compat.o $(OBJ)/imports/libdl.so.2 build/check-target-abi.py build/elf_info.py $(MENUEXT)/tests/check_versions.py
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -fPIC -fvisibility=hidden $(ARMFLAGS) \
+	    -I$(MENUEXT)/source -shared $(MENUEXT)/source/settings.cpp \
+	    $(OBJ)/glibc-compat.o $(WRAP) \
+	    -Wl,-soname,bread-settings.so -Wl,-z,now \
+	    $(IMPORTS) -Wl,--no-as-needed -l:libdl.so.2 -l:libpthread.so.0 -Wl,--as-needed -o $@
+	$(PYTHON) build/check-target-abi.py --policy providers $@ >$(OBJ)/bread-settings.abi.json
+	$(READELF) -h -A -d --version-info $@ >$(OBJ)/settings.elf.txt
+	$(PYTHON) $(MENUEXT)/tests/check_versions.py $(OBJ)/settings.elf.txt
+
 $(RUNTIME_IPK): $(DIST)/libbread-app.so runtime/package_runtime.py $(SDK)/bread-app-run
 	$(PYTHON) runtime/package_runtime.py --library $< --output $@
 
-$(MENUEXT_IPK): $(DIST)/bread-menuext.so $(MENUEXT_PAYLOAD)
-	$(PYTHON) $(MENUEXT)/package_runtime.py --library $< --output $@
+$(MENUEXT_IPK): $(DIST)/bread-menuext.so $(DIST)/bread-settings.so $(MENUEXT_PAYLOAD)
+	$(PYTHON) $(MENUEXT)/package_runtime.py --library $< --settings $(DIST)/bread-settings.so --output $@
 
 test: all
 	$(PYTHON) -m unittest discover -s tests -p 'test_*.py'
