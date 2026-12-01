@@ -714,6 +714,7 @@ extensions=.md|.org
 | `name` | Baker's internal name for the activity, shown in its logs. | 1-64 characters from letters, digits, space and `._-+()`. |
 | `exec` | The command Baker runs to start the application, and the command in the generated launcher. Baker adds no arguments. | Absolute path, run through `/bin/sh`, no shell metacharacters. Start it with `/opt/bin/bread-app-run`, which checks that native applications may start on this boot. |
 | `menu` | Adds a main-menu item with this label. Without it, the application has no menu entry. | Same characters as `name`. Requires `service`. |
+| `group` | Puts the menu item in a main-menu folder instead of the main list. See [Menu folders](#menu-folders). | Optional. Same characters as `name`. Requires `menu` and bread-menuext 0.4-2; older versions reject the whole file. |
 | `service` | The D-Bus service the application owns, `com.humanware.app.<service>`. Baker delivers focus and file paths to it. It also names the generated files. | `[a-z][a-z0-9_]`, at most 48 characters, unique. The program passes the full name to `bread_app_open`. Without `menu`, only the D-Bus policy is generated. |
 | `extensions` | File types the application opens from the file manager. The file manager lists these files and launches the application with the file's path. | Optional. `\|`-separated, such as `.md\|.org`. Each is `.` and 1-15 characters from `a-z0-9_+-`, compared case-insensitively. At most 32. |
 | `extensions_mode` | Decides what happens when a stock application already opens the type. `fallback` leaves those types to the stock application; `override` takes them. | Optional, `fallback` by default. Requires `extensions`. |
@@ -725,6 +726,26 @@ the menu and from a `.md` or `.org` file.
 An unknown key, a repeated key or any invalid value rejects the whole file.
 Check one with `/bin/sh /opt/lib/bread-menuext/bread-menu check FILE`.
 
+### Menu folders
+
+`group` names the folder an item goes in:
+
+- If the reader's menu already has a folder with that `menuName`, the item goes
+  at the end of it. The firmware's own folders are named by message id, so
+  `group=Mess_AppOnlineServiceMenu` puts the item in "online services".
+- Any other value makes a folder with that label, such as
+  `group=development tools`, placed before the clock. Every app with the same
+  `group` shares it. `bread-menu` marks the folder with a
+  `<!-- bread-menu -->` comment and removes it once nothing is left in it.
+- A message id whose folder this model's menu lacks puts the item in the main
+  list, since only the firmware makes those folders.
+
+Changing or dropping `group` moves the item on the next `bread-menu sync`.
+Otherwise an item stays where it is, so one the user moved by hand stays
+there. Folders hold items only, one level deep. When the clock is itself inside
+a folder, items without an existing folder go next to the clock instead of
+into a new folder.
+
 `bread-menu` generates these files from `menu` and `service`. `<dash>` is the
 service name with `_` replaced by `-`.
 
@@ -733,7 +754,7 @@ service name with `_` replaced by `-`.
 | `/usr/bin/bread-<dash>` | Launcher that runs `exec`, with the activity number in `BREAD_ACTIVITY`, `com.humanware.app.<service>` in `BREAD_SERVICE` and `name` in `BREAD_APP_NAME` (the last two from bread-menuext 0.3-2), as Baker's own launches by activity number do. |
 | `/mnt/profile/appsConfigs/<service>.xml` | Activity configuration naming the launcher. |
 | `/etc/dbus-1/system.d/<dash>.conf` | Lets the application own its service name. |
-| `appmenu.xml` and `userprofile/appmenu.xml` | One row before the clock in the reader's product. |
+| `appmenu.xml` and `userprofile/appmenu.xml` | One row in the reader's product: before the clock, or in its `group` folder. |
 
 A registry file with `service` and no `menu` gets the D-Bus policy and no menu
 entry. Use it for an application that another application opens, the way

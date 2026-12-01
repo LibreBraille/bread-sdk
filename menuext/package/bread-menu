@@ -114,6 +114,8 @@ function check(   v, list, rest, bar, item, n, seen) {
     if (hmenu && !hsvc) return "menu without service"
     if (hmenu && menu == "") return "bad menu"
     if (hsvc && svc == "") return "bad service"
+    if (hgroup && !hmenu) return "group without menu"
+    if (hgroup && !label_ok(group)) return "bad group"
     # Without id= bread-menu sync allocates the activity number.
     idn = ""
     if ("id" in got) {
@@ -168,7 +170,7 @@ $0 == "" || substr($0, 1, 1) == "#" { next }
     eq = index($0, "=")
     if (!eq) { why = "malformed line"; next }
     key = substr($0, 1, eq - 1); val = substr($0, eq + 1)
-    if (key != "id" && key != "app_id" && key != "name" && key != "exec" && key != "extensions" && key != "extensions_mode" && key != "menu" && key != "service") {
+    if (key != "id" && key != "app_id" && key != "name" && key != "exec" && key != "extensions" && key != "extensions_mode" && key != "menu" && key != "service" && key != "group") {
         gsub(/[^ -~]/, "?", key); why = "unknown key " key; next
     }
     if (key in got) { why = "duplicate key " key; next }
@@ -180,17 +182,18 @@ $0 == "" || substr($0, 1, 1) == "#" { next }
     else if (key == "extensions") { ext = val; hext = 1 }
     else if (key == "extensions_mode") { mode = val; hmode = 1 }
     else if (key == "menu") { menu = val; hmenu = 1 }
+    else if (key == "group") { group = val; hgroup = 1 }
     else { svc = val; hsvc = 1 }
 }
 END {
     if (why == "") why = check()
     if (why != "") { print "reject: " why; exit 1 }
-    print "ok"; print idn; print app; print name; print ex; print menu; print svc
+    print "ok"; print idn; print app; print name; print ex; print menu; print svc; print group
 }'
 
-# parse_conf FILE: sets c_id c_app_id c_name c_exec c_menu c_service, or c_why.
+# parse_conf FILE: sets c_id c_app_id c_name c_exec c_menu c_service c_group, or c_why.
 parse_conf() {
-    c_why= c_id= c_app_id= c_name= c_exec= c_menu= c_service=
+    c_why= c_id= c_app_id= c_name= c_exec= c_menu= c_service= c_group=
     if [ -L "$1" ] || [ ! -e "$1" ] || [ ! -r "$1" ]; then c_why='cannot open'; return 1; fi
     if [ ! -f "$1" ] || ! secure_path "$1"; then c_why='not a private regular file'; return 1; fi
     case "$f_size" in ''|*[!0-9]*) c_why='unreadable or too large'; return 1 ;; esac
@@ -204,7 +207,7 @@ parse_conf() {
         n=$((n+1))
         case $n in
             2) c_id=$c_line ;; 3) c_app_id=$c_line ;; 4) c_name=$c_line ;;
-            5) c_exec=$c_line ;; 6) c_menu=$c_line ;; 7) c_service=$c_line ;;
+            5) c_exec=$c_line ;; 6) c_menu=$c_line ;; 7) c_service=$c_line ;; 8) c_group=$c_line ;;
         esac
     done <<EOF
 $c_out
@@ -607,7 +610,7 @@ load_dir() {
                 '$1 == k && $3 == "yes" && (($5 != "" && $5 == id) || $6 == app) { f = 1 } END { exit !f }' "$registry"; then
                 ld_valid=dup
             fi
-            printf '%s|%s|%s||%s|%s|%s|%s|%s|%s\n' "$ld_kind" "$ld_name" "$ld_valid" "$c_id" "$c_app_id" "$c_exec" "$c_menu" "$c_service" "$c_name" >>"$registry"
+            printf '%s|%s|%s||%s|%s|%s|%s|%s|%s|%s\n' "$ld_kind" "$ld_name" "$ld_valid" "$c_id" "$c_app_id" "$c_exec" "$c_menu" "$c_service" "$c_name" "$c_group" >>"$registry"
         else
             # Its app_id, if it names one, still holds its activity number.
             ld_app=
@@ -629,7 +632,7 @@ FILENAME == table {
     }
     next
 }
-{ n++; for (i = 1; i <= 10; i++) r[n, i] = $i }
+{ n++; for (i = 1; i <= 11; i++) r[n, i] = $i }
 END {
     for (i = 1; i <= n; i++) {
         if (r[i, 1] == "etc" && r[i, 3] == "yes" && r[i, 5] == "") { r[i, 3] = "no"; r[i, 4] = "system registry entries need id=" }
@@ -655,7 +658,7 @@ END {
         # Managed /opt entries are reported with the other invalid ones.
         if (r[i, 3] == "no" && r[i, 4] ~ /^(id [0-9]+ is allocated|no free activity number|system registry)/ && !(r[i, 1] == "opt" && r[i, 9] != ""))
             print "conf " r[i, 2] " invalid " r[i, 4] > refused
-        s = r[i, 1]; for (j = 2; j <= 10; j++) s = s "|" r[i, j]; print s
+        s = r[i, 1]; for (j = 2; j <= 11; j++) s = s "|" r[i, j]; print s
     }
 }'
 : >"$work/ids"
@@ -694,10 +697,10 @@ done
 set -f
 is_tracked() { grep -qx "$1" "$work/tracked"; }
 
-# desired: service|file|id|app_id|exec|menu|name   (sync only)
+# desired: service|file|id|app_id|exec|menu|name|group   (sync only)
 : >"$work/desired"
 if [ "$command" = sync ]; then
-    while IFS='|' read -r r_kind r_file r_valid r_why r_id r_app_id r_exec r_menu r_service r_name; do
+    while IFS='|' read -r r_kind r_file r_valid r_why r_id r_app_id r_exec r_menu r_service r_name r_group; do
         if [ "$r_valid" = no ] || [ "$r_valid" = dir ]; then
             # Only an entry that looks managed is ours to report.
             if [ "$r_valid" = no ] && [ "$r_kind" = opt ] && grep -Eq '^(menu|service)=' "$optreg/$r_file" 2>/dev/null; then
@@ -709,7 +712,7 @@ if [ "$command" = sync ]; then
         if [ "$r_kind" = etc ]; then report "conf $r_file skipped managed entries must be in /opt/etc/bread-menu/apps.d"; skipped=1; continue; fi
         if [ "$r_valid" = dup ]; then report "conf $r_file skipped duplicate id or app_id"; skipped=1; continue; fi
         if [ "$clash" = 1 ]; then continue; fi
-        printf '%s|%s|%s|%s|%s|%s|%s\n' "$r_service" "$r_file" "$r_id" "$r_app_id" "$r_exec" "$r_menu" "$r_name" >>"$work/candidates"
+        printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$r_service" "$r_file" "$r_id" "$r_app_id" "$r_exec" "$r_menu" "$r_name" "$r_group" >>"$work/candidates"
     done <"$registry"
     # One conf per service: the one already tracked for it, else the first.
     if [ -f "$work/candidates" ]; then
@@ -898,8 +901,58 @@ stage_delete() {
 
 # --- Menus.
 
+# The menu file is read twice. The first pass finds where the row belongs; the
+# second classifies or rewrites. The main list is wherever the clock row is, and
+# rows there go before the clock. A row with a group goes at the end of the
+# top-level folder whose menuName is the group. When there is none, a group that
+# is a firmware message id (Mess_...) leaves the row in the main list, since only
+# the firmware makes those folders; any other group gets a new folder before the
+# clock, marked as bread-menu's (only when the clock is at the top level, so
+# folders stay one level deep). Places are compared as depth:name.
+# With strict=0 (the app's group has not changed) a row already in the menu stays
+# where it is, as before groups: the user may have moved it.
 menu_awk='
-BEGIN { inproduct=0; selected=0; versions=0; opened=0; closed=0; found=0; clocks=0; ours=0; exact=0; olds=0; bad=0 }
+function folder_of(line,   v) {
+    if (!match(line, /menuName="[^"]*"/)) return ""
+    return substr(line, RSTART + 10, RLENGTH - 11)
+}
+function ours_line() { return index($0, "id=\"" app_id "\"") > 0 }
+function track() {
+    if (selected && /<menu[ \t>]/) {
+        if ($0 !~ /^[ \t]*<menu([ \t][^<>]*)?>[ \t]*(<!--[^<>]*-->[ \t]*)?$/) bad=1
+        stack[++depth] = folder_of($0)
+    }
+}
+function context() { return depth ":" (depth ? stack[depth] : "") }
+function untrack() { if (selected && /<\/menu>/) { if (depth == 0) bad=1; else depth-- } }
+function creating() { return group != "" && !have && group !~ /^Mess_/ && clockdepth == 0 }
+function want() {
+    if (group == "") return clockctx
+    if (have || creating()) return "1:" group
+    return clockctx
+}
+function moving() { return mode == "insert" || (mode == "replace" && !inplace) }
+function emit_row() {
+    if (placed) return
+    placed=1
+    if (creating()) { print "<menu menuName=\"" group "\"><!-- bread-menu -->"; print entry; print "</menu>" }
+    else print entry
+}
+BEGIN { inproduct=0; selected=0; versions=0; opened=0; closed=0; found=0; clocks=0; ours=0; exact=0; olds=0; bad=0; depth=0; have=0; inplace=0; placed=0; clockctx="0:"; clockdepth=0 }
+FNR == 1 {
+    pass++; inproduct=0; selected=0; depth=0
+    if (pass == 2) inplace = rowseen && (!strict || rowctx == want())
+}
+pass == 1 {
+    if (/<product/) { inproduct=1; selected=($0 ~ ("id=\"" model "\"")) }
+    track()
+    if (selected && /<menu[ \t>]/ && depth == 1 && group != "" && folder_of($0) == group) have=1
+    if (selected && /<app id="com[.]humanware[.]clock"/) { clockctx=context(); clockdepth=depth }
+    if (selected && ours_line() && ($0 == entry || (old != "" && $0 == old))) { rowseen=1; rowctx=context() }
+    untrack()
+    if (/<\/product>/) { inproduct=0; selected=0 }
+    next
+}
 /<version>/ { value=$0; gsub(/^[ \t]*<version>|<\/version>[ \t]*$/, "", value); if (value!=menu_version) bad=1; versions++ }
 /<appmenu>/ { if ($0 !~ /^[ \t]*<appmenu>[ \t]*$/) bad=1; opened++ }
 /<\/appmenu>/ { if ($0 !~ /^[ \t]*<\/appmenu>[ \t]*$/) bad=1; closed++ }
@@ -908,17 +961,26 @@ BEGIN { inproduct=0; selected=0; versions=0; opened=0; closed=0; found=0; clocks
     inproduct=1; selected=($0 ~ ("id=\"" model "\"")); if(selected)found++;
 }
 /<app[ \t]/ { if (selected && $0 !~ /^[ \t]*<app [^<>]*\/>[ \t]*(<!--[ \t]*nls-editor:(Keypad|Keybrf)[ \t]*-->[ \t]*)?$/) bad=1 }
-selected && index($0, "id=\"" app_id "\"") {
+{ track() }
+selected && ours_line() {
     ours++
-    if ($0 == entry) exact++
-    else if (old != "" && $0 == old) { olds++; if (mode == "replace") { print entry; next } }
+    if ($0 == entry && (!strict || context() == want())) exact++
+    else if ($0 == entry || (old != "" && $0 == old)) {
+        olds++
+        if (mode == "replace") {
+            if (inplace) { print entry; placed=1 }
+            next
+        }
+    }
 }
 selected && /<app id="com[.]humanware[.]clock"/ {
-    clocks++;
-    if (mode == "insert") print entry;
+    clocks++
+    if (moving() && (creating() || want() == clockctx)) emit_row()
 }
+selected && /<\/menu>/ && moving() && have && depth == 1 && context() == "1:" group { emit_row() }
 mode != "classify" { print }
-/<\/product>/ { if (!inproduct || $0 !~ /^[ \t]*<\/product>[ \t]*$/) bad=1; inproduct=0;selected=0 }
+{ untrack() }
+/<\/product>/ { if (!inproduct || $0 !~ /^[ \t]*<\/product>[ \t]*$/ || depth) bad=1; inproduct=0;selected=0; depth=0 }
 END {
     if (bad || versions!=1 || opened!=1 || closed!=1 || found!=1 || clocks!=1 || inproduct) bad=1
     if (mode == "classify") {
@@ -927,12 +989,38 @@ END {
         exit 0
     }
     if (bad) exit 1
-    if (mode == "insert" && ours) exit 1
-    if (mode == "replace" && olds != 1) exit 1
+    if (mode == "insert" && (ours || !placed)) exit 1
+    if (mode == "replace" && (olds != 1 || !placed)) exit 1
 }'
 menu_run() {
-    # menu_run MODE FILE APP_ID ENTRY OLD
-    awk -v mode="$1" -v model="$env_model" -v menu_version="$env_menu" -v app_id="$3" -v entry="$4" -v old="$5" "$menu_awk" "$2"
+    # menu_run MODE FILE APP_ID ENTRY OLD GROUP STRICT
+    awk -v mode="$1" -v model="$env_model" -v menu_version="$env_menu" -v app_id="$3" -v entry="$4" -v old="$5" \
+        -v group="${6:-}" -v strict="${7:-0}" "$menu_awk" "$2" "$2"
+}
+# Empty folders bread-menu made, in the selected product, go. One pass takes the
+# innermost; prune_menu repeats until nothing changes.
+prune_awk='
+/<product/ { selected=($0 ~ ("id=\"" model "\"")) }
+held != "" {
+    if ($0 ~ /^[ \t]*<\/menu>[ \t]*$/) { held=""; next }
+    print held; held=""
+}
+selected && /^[ \t]*<menu[ \t][^<>]*>[ \t]*<!--[ \t]*bread-menu[ \t]*-->[ \t]*$/ { held=$0; next }
+{ print }
+/<\/product>/ { selected=0 }
+END { if (held != "") print held }'
+prune_menu() {
+    # A sync that only removes apps detects no environment; the recorded one names the model.
+    pm_model=$env_model
+    if [ -z "$pm_model" ] && env_valid "$state/env"; then pm_model=$(sed -n "s/^model=//p" "$state/env"); fi
+    [ -n "$pm_model" ] || return 0
+    pm_n=0
+    while [ "$pm_n" -lt 8 ]; do
+        awk -v model="$pm_model" "$prune_awk" "$1" >"$1.next" || return 1
+        if cmp -s "$1.next" "$1"; then rm -f "$1.next"; return 0; fi
+        mv -f "$1.next" "$1" || return 1
+        pm_n=$((pm_n+1))
+    done
 }
 
 # Sources each menu is classified and rebuilt from. An absent user menu is
@@ -1078,11 +1166,17 @@ plan_app() {
         old_app_id=$(cat "$T/app_id" 2>/dev/null)
         [ "$old" != "$R" ] || old=
     fi
+    # A row moves only when the group changed; otherwise it stays where it is.
+    a_strict=0
+    if [ "$a_tracked" = 1 ]; then
+        [ "$(cat "$T/group" 2>/dev/null)" = "$r_group" ] || a_strict=1
+    elif [ -n "$r_group" ]; then a_strict=1
+    fi
     if [ -z "$a_why" ] && [ "$a_rows" = 1 ]; then
         for k in 5 6; do
             eval "src=\$menu_src_$k"
             if [ -z "$src" ]; then a_why='root menu is missing'; break; fi
-            set -- $(menu_run classify "$src" "$r_app_id" "$R" "$old")
+            set -- $(menu_run classify "$src" "$r_app_id" "$R" "$old" "$r_group" "$a_strict")
             m_struct=${1:-bad} m_row=${2:-other}
             case "$m_row" in
                 exact) ;;
@@ -1117,12 +1211,13 @@ plan_app() {
         [ "$a_rows" = 1 ] || a_changed=1
     fi
     while IFS='|' read -r k action; do
-        printf '%s|%s|%s|%s|%s\n' "$k" "$action" "$r_app_id" "$R" "$old" >>"$work/menuops"
+        printf '%s|%s|%s|%s|%s|%s|%s\n' "$k" "$action" "$r_app_id" "$R" "$old" "$r_group" "$a_strict" >>"$work/menuops"
     done <"$a_menu"
     cat "$a_ops" >>"$work/ops"
     printf '%s\n' "$r_id" >"$N/activity"
     printf '%s\n' "$r_app_id" >"$N/app_id"
     [ "$a_rows" = 0 ] || printf '%s\n' "$R" >"$N/row"
+    [ "$a_rows" = 0 ] || [ -z "$r_group" ] || printf '%s\n' "$r_group" >"$N/group"
     printf '%s\n' "$r_file" >"$N/conf"
     : >"$N/installed"
     mv "$N" "$work/next/apps/$S" || fail 'cannot stage state'
@@ -1138,7 +1233,7 @@ plan_app() {
 }
 
 if [ "$command" = sync ]; then
-    while IFS='|' read -r r_service r_file r_id r_app_id r_exec r_menu r_name; do
+    while IFS='|' read -r r_service r_file r_id r_app_id r_exec r_menu r_name r_group; do
         if [ "$env_ok" = 1 ]; then plan_app; continue; fi
         if is_tracked "$r_service"; then
             cp -R "$state/apps/$r_service" "$work/next/apps/$r_service" || fail 'cannot copy state'
@@ -1205,16 +1300,17 @@ done
 set -f
 apply_menu_ops() {
     # apply_menu_ops K FILE: rewrites FILE in place.
-    while IFS='|' read -r mo_a mo_b mo_c mo_d mo_e; do
+    while IFS='|' read -r mo_a mo_b mo_c mo_d mo_e mo_f mo_g; do
         if [ "$mo_a" = remove-id ]; then
             awk -v mode=remove -v app_id="$mo_b" "$remove_awk" "$2" >"$2.next" || return 1
         elif [ "$mo_a" = "$1" ]; then
-            menu_run "$mo_b" "$2" "$mo_c" "$mo_d" "$mo_e" >"$2.next" || return 1
+            menu_run "$mo_b" "$2" "$mo_c" "$mo_d" "$mo_e" "$mo_f" "$mo_g" >"$2.next" || return 1
         else
             continue
         fi
         mv -f "$2.next" "$2" || return 1
     done <"$work/menuops"
+    prune_menu "$2"
 }
 synth_now=0
 if [ -n "$menu_src_5" ] && [ -s "$work/menuops" ]; then
