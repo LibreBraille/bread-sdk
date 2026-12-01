@@ -97,7 +97,7 @@ works.
 | `build/` | Build helpers: glibc compatibility shims, firmware import stubs and the ELF ABI checker. |
 | `third_party/dbus-armhf-headers/` | Debian's armhf D-Bus headers, used to build the runtime. |
 | `tests/` | Tests and their fixtures. |
-| `docs/` | Application developer guide. |
+| `docs/` | Application developer guide and firmware internals. |
 
 ## License
 
