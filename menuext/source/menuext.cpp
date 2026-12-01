@@ -430,10 +430,11 @@ bool check_entry(const std::string *id, Entry &e, std::string &why) {
 bool parse_text(const std::string &text, Entry &e, std::string &why) {
     e = Entry();
     if (text.find('\0') != std::string::npos) { why = "NUL byte"; return false; }
-    static const char *const keys[] = {"id", "app_id", "name", "exec", "extensions", "extensions_mode", "menu", "service"};
-    constexpr unsigned count = sizeof keys / sizeof *keys, extensions_key = 4, mode_key = 5, menu_key = 6, service_key = 7;
+    static const char *const keys[] = {"id", "app_id", "name", "exec", "extensions", "extensions_mode", "menu", "service", "group"};
+    constexpr unsigned count = sizeof keys / sizeof *keys, extensions_key = 4, mode_key = 5, menu_key = 6, service_key = 7,
+                       group_key = 8;
     std::string id, extensions, mode;
-    std::string *values[count] = {&id, &e.app_id, &e.name, &e.exec, &extensions, &mode, &e.menu, &e.service};
+    std::string *values[count] = {&id, &e.app_id, &e.name, &e.exec, &extensions, &mode, &e.menu, &e.service, &e.group};
     unsigned seen = 0;
     for (size_t start = 0, end; start < text.size(); start = end + 1) {
         if ((end = text.find('\n', start)) == std::string::npos) end = text.size();
@@ -451,6 +452,10 @@ bool parse_text(const std::string &text, Entry &e, std::string &why) {
     if (menu && !service) { why = "menu without service"; return false; }
     if (menu && e.menu.empty()) { why = "bad menu"; return false; }
     if (service && e.service.empty()) { why = "bad service"; return false; }
+    if (seen & 1u << group_key) {
+        if (!menu) { why = "group without menu"; return false; }
+        if (e.group.empty() || e.group.size() > 64 || !valid_chars(e.group, " ._-+()")) { why = "bad group"; return false; }
+    }
     return check_entry(seen & 1u ? &id : nullptr, e, why) &&
            parse_extensions(seen & 1u << extensions_key ? &extensions : nullptr, seen & 1u << mode_key ? &mode : nullptr, e, why);
 }

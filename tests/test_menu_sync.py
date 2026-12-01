@@ -898,6 +898,198 @@ class ServiceOnly(SyncBase):
         self.assert_installed('braille_shell', BS_ROW)
 
 
+# A menu with the stock "online services" folder.
+ONLINE = 'Mess_AppOnlineServiceMenu'
+FOLDER_MENU = ('<version>0.60</version>\n<appmenu>\n<product id="_APHQT40">\n'
+               '<app id="com.humanware.clock"/>\n'
+               f'<menu menuName="{ONLINE}">\n<app id="com.humanware.bookshare"/>\n</menu>\n'
+               '<app id="com.humanware.user_guide"/>\n</product>\n</appmenu>\n')
+TOOLS = '<menu menuName="tools"><!-- bread-menu -->'
+
+
+class Groups(SyncBase):
+    def menus(self):
+        return [self.read(m) for m in ('mnt/profile/appmenu.xml', 'mnt/profile/userprofile/appmenu.xml')]
+
+    @each_shell
+    def test_a_stock_group_puts_the_row_at_the_end_of_that_folder(self):
+        self.fresh(menu=FOLDER_MENU)
+        self.conf('package-manager.conf', PM + f'group={ONLINE}\n')
+        self.sync()
+        for menu in self.menus():
+            lines = menu.splitlines()
+            folder = lines.index(f'<menu menuName="{ONLINE}">')
+            self.assertEqual(lines[folder + 1:folder + 4], ['<app id="com.humanware.bookshare"/>', PM_ROW, '</menu>'])
+            self.assertEqual(lines.count(PM_ROW), 1)
+        self.assertIn('app package_manager installed', self.status())
+
+    @each_shell
+    def test_a_new_group_makes_one_marked_folder_its_apps_share(self):
+        self.conf('package-manager.conf', PM + 'group=tools\n')
+        self.conf('braille-shell.conf', BS + 'group=tools\n')
+        self.sync()
+        for menu in self.menus():
+            lines = menu.splitlines()
+            self.assertEqual(lines.count(TOOLS), 1)
+            folder = lines.index(TOOLS)
+            self.assertEqual(set(lines[folder + 1:folder + 3]), {PM_ROW, BS_ROW})
+            self.assertEqual(lines[folder + 3], '</menu>')
+            self.assertEqual(lines[folder + 4], '<app id="com.humanware.clock"/>')
+        before = self.snapshot()
+        self.sync()
+        self.assertEqual(self.snapshot(), before, 'a second sync writes nothing')
+
+    @each_shell
+    def test_a_stock_group_this_model_lacks_puts_the_row_in_the_main_list(self):
+        self.conf('package-manager.conf', PM + f'group={ONLINE}\n')
+        self.sync()
+        for menu in self.menus():
+            lines = menu.splitlines()
+            self.assertNotIn('<menu', menu)
+            self.assertEqual(lines[lines.index(PM_ROW) + 1], '<app id="com.humanware.clock"/>')
+        before = self.snapshot()
+        self.sync()
+        self.assertEqual(self.snapshot(), before)
+
+    @each_shell
+    def test_changing_the_group_moves_the_row_and_drops_the_empty_folder(self):
+        self.fresh(menu=FOLDER_MENU)
+        self.conf('package-manager.conf', PM + 'group=tools\n')
+        self.sync()
+        self.conf('package-manager.conf', PM + f'group={ONLINE}\n')
+        self.sync()
+        for menu in self.menus():
+            lines = menu.splitlines()
+            self.assertNotIn(TOOLS, lines)
+            self.assertEqual(lines.count(PM_ROW), 1)
+            self.assertEqual(lines[lines.index(PM_ROW) + 1], '</menu>')
+        self.conf('package-manager.conf', PM)
+        self.sync()
+        for menu in self.menus():
+            lines = menu.splitlines()
+            self.assertEqual(lines[lines.index(PM_ROW) + 1], '<app id="com.humanware.clock"/>')
+            self.assertIn('<menu menuName="Mess_AppOnlineServiceMenu">\n<app id="com.humanware.bookshare"/>\n</menu>',
+                          menu, 'the stock folder stays even when empty of our rows')
+
+    @each_shell
+    def test_removing_the_last_app_of_a_new_group_removes_its_folder(self):
+        self.conf('package-manager.conf', PM + 'group=tools\n')
+        self.conf('braille-shell.conf', BS + 'group=tools\n')
+        self.sync()
+        (self.root / APPS_D / 'braille-shell.conf').unlink()
+        self.sync()
+        for menu in self.menus():
+            self.assertIn(f'{TOOLS}\n{PM_ROW}\n</menu>\n', menu)
+        (self.root / APPS_D / 'package-manager.conf').unlink()
+        self.sync()
+        self.assertEqual(self.read('mnt/profile/appmenu.xml'), MENU)
+
+    @each_shell
+    def test_a_folder_the_user_added_rows_to_stays(self):
+        self.conf('package-manager.conf', PM + 'group=tools\n')
+        self.sync()
+        for name in ('mnt/profile/appmenu.xml', 'mnt/profile/userprofile/appmenu.xml'):
+            text = self.read(name).replace(f'{TOOLS}\n', f'{TOOLS}\n<app id="com.example.mine"/>\n')
+            (self.root / name).write_text(text)
+        (self.root / APPS_D / 'package-manager.conf').unlink()
+        self.sync()
+        for menu in self.menus():
+            self.assertIn(f'{TOOLS}\n<app id="com.example.mine"/>\n</menu>\n', menu)
+
+    @each_shell
+    def test_group_needs_menu_and_a_label(self):
+        for extra, why in (('group=tools\n', 'group without menu'), ('group=a<b\n', 'bad group')):
+            with self.subTest(why=why):
+                text = BS_SERVICE + extra if why == 'group without menu' else PM + extra
+                path = self.conf('entry.conf', text)
+                result = self.run_menu('check', str(path), root=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(why, result.stdout + result.stderr)
+
+
+class GroupEdges(SyncBase):
+    def menus(self):
+        return [self.read(m) for m in ('mnt/profile/appmenu.xml', 'mnt/profile/userprofile/appmenu.xml')]
+
+    def write_menus(self, text):
+        for name in ('mnt/profile/appmenu.xml', 'mnt/profile/userprofile/appmenu.xml'):
+            (self.root / name).write_text(text)
+
+    @each_shell
+    def test_stock_folder_lines_with_attributes_or_comments_are_accepted(self):
+        self.fresh(menu=('<version>0.60</version>\n<appmenu>\n<product id="_APHQT40">\n'
+                         '<app id="com.humanware.clock"/>\n'
+                         '<menu menuName="Mess_X" icon="a"> <!-- stock -->\n<app id="com.humanware.b"/>\n</menu>\n'
+                         '</product>\n</appmenu>\n'))
+        self.conf('package-manager.conf', PM)
+        self.conf('braille-shell.conf', BS + 'group=Mess_X\n')
+        self.sync()
+        for menu in self.menus():
+            lines = menu.splitlines()
+            self.assertEqual(lines[lines.index(PM_ROW) + 1], '<app id="com.humanware.clock"/>')
+            self.assertEqual(lines[lines.index(BS_ROW) + 1], '</menu>')
+
+    @each_shell
+    def test_a_clock_inside_a_folder_is_the_main_list_and_gets_no_nested_folder(self):
+        self.fresh(menu=('<version>0.60</version>\n<appmenu>\n<product id="_APHQT40">\n'
+                         '<menu menuName="Mess_Main">\n<app id="com.humanware.clock"/>\n</menu>\n'
+                         '</product>\n</appmenu>\n'))
+        self.conf('package-manager.conf', PM)
+        self.conf('braille-shell.conf', BS + 'group=tools\n')
+        self.sync()
+        for menu in self.menus():
+            self.assertEqual(menu.count('<menu'), 1, 'no folder inside Mess_Main')
+            lines = menu.splitlines()
+            clock = lines.index('<app id="com.humanware.clock"/>')
+            self.assertEqual(set(lines[clock - 2:clock]), {PM_ROW, BS_ROW})
+            self.assertEqual(lines[clock - 3], '<menu menuName="Mess_Main">')
+        before = self.snapshot()
+        self.sync()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIn('app package_manager ok', self.status())
+
+    @each_shell
+    def test_a_row_the_user_moved_stays_until_its_group_changes(self):
+        self.fresh(menu=FOLDER_MENU)
+        self.conf('package-manager.conf', PM)
+        self.sync()
+        moved = FOLDER_MENU.replace('<app id="com.humanware.bookshare"/>\n',
+                                    f'<app id="com.humanware.bookshare"/>\n{PM_ROW}\n')
+        self.write_menus(moved)
+        self.sync()
+        self.assertEqual(self.menus(), [moved, moved])
+        self.assertIn('app package_manager ok', self.status())
+        self.conf('package-manager.conf', PM + 'group=tools\n')
+        self.sync()
+        for menu in self.menus():
+            self.assertIn(f'{TOOLS}\n{PM_ROW}\n</menu>\n', menu)
+            self.assertEqual(menu.count(PM_ROW), 1)
+
+    @each_shell
+    def test_nested_empty_marked_folders_all_go(self):
+        self.conf('package-manager.conf', PM + 'group=tools\n')
+        self.sync()
+        nested = self.read('mnt/profile/appmenu.xml').replace(
+            f'{TOOLS}\n', '<menu menuName="outer"><!-- bread-menu -->\n' f'{TOOLS}\n').replace(
+            f'{PM_ROW}\n</menu>\n', f'{PM_ROW}\n</menu>\n</menu>\n')
+        self.write_menus(nested)
+        (self.root / APPS_D / 'package-manager.conf').unlink()
+        self.sync()
+        self.assertEqual(self.menus(), [MENU, MENU])
+
+    @each_shell
+    def test_folders_of_other_models_are_left_alone(self):
+        other = '<product id="_OTHER">\n<menu menuName="spare"><!-- bread-menu -->\n</menu>\n</product>\n'
+        self.fresh(menu=MENU.replace('</appmenu>', other + '</appmenu>'))
+        self.conf('package-manager.conf', PM + 'group=tools\n')
+        self.sync()
+        (self.root / APPS_D / 'package-manager.conf').unlink()
+        self.sync()
+        for menu in self.menus():
+            self.assertIn(other, menu)
+            self.assertNotIn(TOOLS, menu)
+
+
 class Environments(SyncBase):
     @each_shell
     def test_nls_3_0_1(self):
@@ -1503,6 +1695,9 @@ class ParserParity(unittest.TestCase):
     (or BREAD_MENU_PARSE_HARNESS); skips when it does not offer that command."""
 
     CASES = [
+        PM + 'group=tools\n', PM + 'group=Mess_AppOnlineServiceMenu\n', PM + 'group=\n', PM + 'group=a<b\n',
+        PM + 'group=' + 'g' * 64 + '\n', PM + 'group=' + 'g' * 65 + '\n', BS_SERVICE + 'group=tools\n',
+        PM + 'group=tools\ngroup=more\n', PM.replace('service=package_manager', 'service=') + 'group=a<b\n',
         BS, PM, BS_SERVICE, BS.replace(BS_APP, 'org.bread.menutest.1002'), BS.replace('id=1004\n', ''), BS.replace('id=1004', 'id='),
         BS.replace('id=1004', 'id=1500'), BS.replace('id=1004', 'id=1001'), PM.replace(PM_APP, 'org.example.pm'),
         BS.replace('id=1004', 'id=01004'), BS.replace('id=1004', 'id=999'), BS.replace('id=1004', 'id=2000'),

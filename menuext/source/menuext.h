@@ -25,6 +25,7 @@ struct Entry {
     std::vector<std::string> extensions;  // lowercase, dot-prefixed; empty: no file types
     bool override_extensions = false;     // extensions_mode=override
     std::string menu, service;            // bread-menu sync keys; service is also passed at launch
+    std::string group;                    // bread-menu sync: the main-menu folder for the row
 };
 struct Result { size_t maps, inserted, rejected; };
 
