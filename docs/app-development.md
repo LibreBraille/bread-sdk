@@ -2,10 +2,10 @@
 
 Native applications run on the reader alongside the stock ones. They show text
 on the braille display, take keys from the reader's keyboard, appear in the main
-menu, and can open files from the file manager. Cellshock's
-[Package Manager](https://github.com/LibreBraille/cellshock/tree/main/packages/package-manager)
-is a complete example built from the reader's own widgets, and its
-[Braille Shell](https://github.com/LibreBraille/cellshock/tree/main/packages/braille-shell)
+menu, and can open files from the file manager.
+[Package Manager](https://github.com/LibreBraille/package-manager)
+is a complete example built from the reader's own widgets, and
+[Braille Shell](https://github.com/LibreBraille/braille-shell)
 is a complete example that draws its own display.
 
 An application needs:
@@ -677,8 +677,7 @@ strings stay valid until the next call for the same list, or
 ## Building
 
 Applications are cross-compiled for ARM hard float and must use only glibc
-symbols up to 2.26 (see
-[Native runtime](https://github.com/LibreBraille/cellshock/blob/main/docs/building.md#native-runtime)).
+symbols up to 2.26 (see [Native libraries](firmware.md#native-libraries)).
 Build the way Cellshock's `build/build-development-tools.sh` builds Package
 Manager:
 
@@ -756,9 +755,8 @@ The `extensions` key claims file types. With the default
 `extensions_mode=fallback`, the application claims only types that no stock
 application opens on the reader's model. With `override`, it also takes types
 from the stock application. The file manager lists the claimed files and opens
-them in the application. Cellshock's
-[file manager notes](https://github.com/LibreBraille/cellshock/blob/main/docs/research.md#file-manager)
-describe the mechanism.
+them in the application. [File manager](firmware.md#file-manager) describes
+the mechanism.
 
 The application gets no command-line argument for the file. Instead, the focus
 change that follows the launch carries the path:
@@ -781,9 +779,8 @@ to the application from the menu or a native dialog carries no argument.
 ## Packaging
 
 Package the program and its registry file as an Entware ipk for `armv7-3.2`.
-Cellshock's `packages/package-manager/package_app.py` and
-`packages/braille-shell/package_app.py` build theirs with the shared
-`archive()` helper.
+Package Manager and Braille Shell build theirs with the `package_app.py` in
+each repository.
 
 [breadpkg](https://github.com/LibreBraille/breadpkg) does most of this for
 you. Its `menu` step takes the registry keys from `package.yaml`, checks
