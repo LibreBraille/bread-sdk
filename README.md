@@ -7,7 +7,8 @@ the stock ones. It builds two Entware packages for the reader:
   `libbread-app.so` to reach the reader's display, keys, menus and widgets
   through `app.h`.
 - `bread-menuext` is the menu extension. It adds a main-menu entry for each
-  registered application and lets the file manager open their file types.
+  registered application, lets the file manager open their file types, and
+  lets packages add switches and pages to the stock Settings app.
 
 [Cellshock](https://github.com/LibreBraille/cellshock) bundles both packages in
 its unlock image and installs them on the reader.
@@ -38,7 +39,8 @@ unlock installs in `/usr/lib/bread-boot`.
 | Path | Contents |
 | --- | --- |
 | `/opt/lib/bread-menuext/bread-menuext.so` | Preload library for Baker, appmenu and the file manager. |
-| `/opt/lib/bread-menuext/boot-hook` | Starts Baker, appmenu and the file manager with the preload at boot. |
+| `/opt/lib/bread-menuext/bread-settings.so` | Settings host, preloaded into SystemSettings ([Extending Settings](docs/settings.md)). |
+| `/opt/lib/bread-menuext/boot-hook` | Starts Baker, appmenu, the file manager and Settings with their preloads at boot. |
 | `/opt/lib/bread-menuext/bread-menu` | Generates menu entries from registry files. |
 | `/etc/init.d/S61bread-menuext` | Starts the boot hook. |
 

@@ -37,6 +37,14 @@ class MenuExtensionPins(unittest.TestCase):
         listed = hook.split("filemanager_sha='", 1)[1].split("'", 1)[0].split()
         self.assertEqual(set(listed), set(FILEMANAGER), 'boot hook and preload must pin the same file managers')
 
+    def test_boot_hook_wraps_the_settings_builds_the_host_pins(self):
+        source = (ROOT / 'menuext/source/settings.cpp').read_text()
+        host = set(re.findall(r'#define \w+_SETTINGS_EXECUTABLE_SHA256 "([0-9a-f]{64})"', source))
+        self.assertEqual(len(host), 3)
+        hook = (ROOT / 'menuext/package/boot-hook').read_text()
+        listed = hook.split("settings_sha='", 1)[1].split("'", 1)[0].split()
+        self.assertEqual(set(listed), host, 'boot hook and Settings host must pin the same SystemSettings')
+
 
 # The reader shells: dash-like sh, bash --posix (the Mantis /bin/sh) and BusyBox sh.
 SHELLS = ([['sh']] + ([['bash', '--posix']] if shutil.which('bash') else [])
